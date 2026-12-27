@@ -3,6 +3,7 @@ import { $, i, ib, h, hosts, page, api, currentHost, toast, standalone, sshLabel
 export const tabs = []
 let sequence = 0,
   chosen = '',
+  focusRequest,
   observer,
   player
 const palettes = {
@@ -98,6 +99,7 @@ function status() {
     bar.replaceChildren()
     return
   }
+  const focused = $('button:focus', bar)?.dataset
   const online = t.state === 'open',
     lost = t.state === 'closed'
   const destination = t.host.workspace
@@ -110,6 +112,10 @@ function status() {
  <span class="spacer"></span>${t.record ? `<span class="audit-type" title="${t.tracked ? 'Bash 命令与终端输出' : '当前仅记录终端输出，后台任务始终逐条记录'}">${t.tracked ? 'Bash 命令' : '仅输出'} · ${t.limited ? '回放已满' : '回放'}</span>` : ''}${t.record ? `<button data-act="detail" title="查看终端记录" data-id="${h(t.record)}">${i('FileClock', 14)} 记录 #${h(t.record)}</button>` : ''}
  <span class="size">${t.term.cols} × ${t.term.rows}</span><span class="encoding">UTF-8</span>`
   if (remoteOpen(t)) showLatency(t)
+  if (focused) {
+    const button = $('button[data-act="' + focused.act + '"]', bar)
+    if (button?.dataset.id === focused.id) button.focus({ preventScroll: true })
+  }
 }
 const compactTabs = matchMedia('(max-width: 665px)')
 function revealTab() {
@@ -209,25 +215,36 @@ export function layout() {
   status()
   refreshLatency()
 }
-export function fit() {
+// Reflow and reconnect notifications are passive. Only an explicit visit to
+// this terminal may move keyboard input into it, even if opening takes time.
+export function fit(focus = false) {
+  const t = current()
+  if (!t) return
+  if (focus) focusRequest = { tab: t, from: document.activeElement }
   requestAnimationFrame(() => {
-    const t = current()
-    if (!t || page !== 'terminal' || t.node.hidden || !t.node.clientWidth) return
+    if (t !== current() || page !== 'terminal' || t.node.hidden || !t.node.clientWidth) return
     t.fit.fit()
     status()
-    if (t.state === 'open' && !$('#dialog').open && !$('.shell')?.classList.contains('mobile-open'))
-      t.term.focus()
+    if (focusRequest?.tab !== t || t.state === 'connecting') return
+    const { from } = focusRequest
+    focusRequest = null
+    if (t.state === 'open' && !$('#dialog').open && !$('.shell')?.classList.contains('mobile-open') &&
+        (document.activeElement === from || document.activeElement === document.body)) t.term.focus()
   })
+}
+export function pauseInput() {
+  focusRequest = null
+  current()?.term.blur()
 }
 export function activate(uid) {
   chosen = uid
   layout()
-  fit()
+  fit(true)
 }
 export function full() {
   $('.shell').classList.toggle('focus')
   layout()
-  fit()
+  fit(true)
 }
 export function sendSize(size) {
   fontSize = Number(size)
@@ -306,7 +323,7 @@ function attach(t) {
         t.limited = true
         toast(msg.message)
       }
-      status()
+      if (t === current()) status()
     } else if (msg.state === 'open') {
       t.state = 'open'
       if (term.cols !== cols || term.rows !== rows)
@@ -337,10 +354,6 @@ export function reconnect(uid) {
   attach(t)
 }
 export function openTerminal(host) {
-  if (tabs.length >= 16) {
-    toast('最多同时打开 16 个终端')
-    return
-  }
   const node = document.createElement('div')
   node.className = 'screen'
   $('#screens').append(node)
@@ -379,16 +392,22 @@ function dispose(t) {
   t.term.dispose()
   t.node.remove()
 }
-export function closeTab(uid) {
+export function closeTab(uid, byUser = false) {
   const idx = tabs.findIndex((t) => t.uid === uid)
   if (idx < 0) return
   const [t] = tabs.splice(idx, 1)
   dispose(t)
-  if (chosen === uid) chosen = tabs[Math.min(idx, tabs.length - 1)]?.uid || ''
+  if (chosen === uid) {
+    focusRequest = null
+    chosen = tabs[Math.min(idx, tabs.length - 1)]?.uid || ''
+    if (!byUser && chosen && page === 'terminal')
+      toast(t.host.name + ' 已关闭，请选中终端后继续输入')
+  }
   layout()
-  fit()
+  fit(byUser)
 }
 export function disposeAll() {
+  focusRequest = null
   clearTimeout(latencyTimer)
   observer?.disconnect()
   observer = null
@@ -404,6 +423,13 @@ export function disposeReplay() {
     player.term?.dispose()
     player = null
   }
+}
+function decodeFrame(data) {
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(data)
+  const raw = atob(data)
+  const bytes = new Uint8Array(raw.length)
+  for (let j = 0; j < raw.length; j++) bytes[j] = raw.charCodeAt(j)
+  return bytes
 }
 export async function playRecording(id) {
   const root = $('#player')
@@ -449,7 +475,7 @@ export async function playRecording(id) {
   for (const [index, frame] of data.entries()) {
     if (index) duration += Math.max(10, Math.min(1200, frame.ms - data[index - 1].ms))
     frame.time = duration
-    frame.data = Uint8Array.from(atob(frame.data), (x) => x.charCodeAt(0))
+    frame.data = decodeFrame(frame.data)
   }
   const toggle = $('#replay', root)
   const range = $('input', root)

@@ -4,6 +4,7 @@ import {
   openTerminal,
   tabs,
   activate,
+  pauseInput,
   closeTab,
   fit,
   sendSize,
@@ -85,7 +86,9 @@ let toastTimer,
   records = [],
   filterTimer,
   requestNumber = 0,
+  recordRevision = 0,
   countRequest = 0,
+  countRefreshPending = false,
   watchOffset = 0,
   modalTimer,
   activeTarget = '',
@@ -211,6 +214,8 @@ export async function api(path, body, method = body ? 'POST' : 'GET') {
 }
 function showError(el, err) {
   if (err.name === 'AbortError' || !el.isConnected) return
+  // A toast outside a modal is blurred by its backdrop.
+  if (el === dialog && !$('.error', el)) $('.body', el)?.insertAdjacentHTML('beforeend', errorBox)
   const error = $('.error', el)
   if (error && error.isConnected) {
     error.textContent = err.message
@@ -261,7 +266,9 @@ function modal(title, html, cls = '', icon = '') {
   }
   const focus = $('input:not([type=hidden]):not([readonly]):not(:disabled),textarea', dialog)
     || $('[data-act=close]', dialog)
-  focus.focus({ preventScroll: true })
+  // Let touch users check the target before the keyboard covers the form.
+  if (!focus.matches('textarea') || !matchMedia('(any-pointer: coarse)').matches)
+    focus.focus({ preventScroll: true })
   dialog.scrollTop = 0
 }
 function dismiss() {
@@ -279,7 +286,8 @@ function dismiss() {
     queuedTaskLink = ''
     if (loggedIn && !location.hash) {
       history.replaceState(null, '', link)
-      openLinkedTask()
+      // Let the action closing the dialog finish its own navigation first.
+      queueMicrotask(openLinkedTask)
     }
   }
 }
@@ -323,10 +331,7 @@ async function copy(text) {
     return true
   } catch {
     const message = '浏览器不允许自动复制，请选中内容手动复制'
-    const body = $('.body', dialog)
-    if (!body) return toast(message)
-    if (!$('.error', body)) body.insertAdjacentHTML('beforeend', errorBox)
-    showError(body, Error(message))
+    showError(dialog.open ? dialog : root, Error(message))
   }
 }
 
@@ -379,7 +384,7 @@ function loginView(setup) {
     if (setup && password !== confirm) throw Error('两次输入的密码不一致')
     const auth = await api('login', { username: named ? username.trim() : undefined, password, setup: code })
     adminName = auth.username || ''
-    await workspace()
+    await workspace().catch((err) => workspaceError(err, setup ? '初始化已完成。' : '已登录。'))
   })
 }
 function logoutUI() {
@@ -494,7 +499,7 @@ function openLinkedTask() {
 window.addEventListener('hashchange', openLinkedTask)
 function refreshWorkspace() {
   if (document.hidden || !loggedIn) return
-  updateCounts()
+  if (!countRefreshPending) updateCounts()
   if (spaceLimit && !spaceRefreshPending) syncSpaces().catch(() => {})
 }
 document.addEventListener('visibilitychange', () => {
@@ -506,7 +511,7 @@ if (updates) updates.onmessage = ({ data }) => {
   if (!loggedIn) return
   if (data === 'logout') logoutUI()
   if (data === 'hosts') syncHosts().catch((e) => showError(root, e))
-  if (data === 'tokens' && page === 'tokens') refreshTokens()
+  if (data === 'tokens' && page === 'tokens') refreshTokens(true)
 }
 const compactScreen = matchMedia('(max-width: 820px)')
 function syncSidebar() {
@@ -541,7 +546,10 @@ async function updateCounts() {
       watchOffset += watch.length
       if (watch.length) query = '?' + new URLSearchParams({ watch: JSON.stringify(watch) })
     }
-    const c = await api('counts' + query)
+    countRefreshPending = true
+    const c = await api('counts' + query).finally(() => {
+      if (request === countRequest) countRefreshPending = false
+    })
     const badge = $('#counts')
     if (!badge || request !== countRequest) return
     badge.hidden = !c.pending && !c.running
@@ -578,7 +586,7 @@ function go(id, state = '') {
   if (id === 'terminal') {
     $('#content').replaceChildren()
     layout()
-    fit()
+    fit(true)
   } else if (id === 'tokens') {
     $('#content').replaceChildren()
     refreshTokens()
@@ -598,7 +606,8 @@ export function currentHost(id) {
     const current = row.dataset.host === id
     row.classList.toggle('current', current)
     row.classList.toggle('connected', connected.has(row.dataset.host))
-    $('.host-main', row).setAttribute('aria-current', current)
+    const button = $('.host-main', row)
+    if (button.getAttribute('aria-current') !== String(current)) button.setAttribute('aria-current', current)
   }
   if (changed) revealHost()
 }
@@ -679,10 +688,32 @@ function refreshTargets() {
     target.dispatchEvent(new Event('change'))
   }
 }
+// These writes return the saved public host (or confirm its removal).
+// Apply it immediately. A failed list refresh must not invite another write,
+// and a list request started before the write must not undo the result.
+function savedTarget(id, saved) {
+  const original = findHost(id)
+  if (!original && !saved) return
+  const next = saved && original ? hosts.map((x) => x.id === id ? saved : x) : hosts.filter((x) => x.id !== id)
+  if (saved && !original) next.push(saved)
+  if ((saved || original).workspace) {
+    spaceVersion++
+    spaceRefreshPending = false
+    applySpaces(next.filter((x) => x.workspace))
+  } else {
+    hostVersion++
+    applyHosts(next.filter((x) => !x.workspace))
+    updates?.postMessage('hosts')
+    syncHosts().catch(() => {})
+  }
+}
 async function syncHosts() {
   const seq = ++hostVersion
   const remote = (await api('hosts')).filter((x) => !x.workspace)
   if (!loggedIn || seq !== hostVersion) return
+  applyHosts(remote)
+}
+function applyHosts(remote) {
   if (JSON.stringify(remote) === JSON.stringify(hosts.filter((x) => !x.workspace))) return
   hosts = [...remote, ...spaces()]
   for (const t of [...tabs]) {
@@ -695,18 +726,28 @@ async function syncHosts() {
   layout()
   refreshTargets()
 }
-function connect(id, fresh = false) {
+const terminalLimit = 16
+function connect(id, fresh = false, saved = '') {
   const host = findHost(id)
   if (!host) return
   if (!ready(host)) return manageSpace(id)
-  if (dialog.open) dismiss()
-  go('terminal')
-  const old = tabs.find((t) => t.host.id === id && t.state !== 'closed')
-  if (old && !fresh) {
-    activate(old.uid)
+  const old = !fresh && tabs.find((t) => t.host.id === id && t.state !== 'closed')
+  if (!old && tabs.length >= terminalLimit) {
+    // Keep a search in place, but never leave an already saved form active.
+    if (saved && dialog.open) dismiss()
+    pauseInput()
+    const message = `最多同时打开 ${terminalLimit} 个终端，请先关闭一个再连接。`
+    if (dialog.open) {
+      showError(dialog, Error(message))
+      $('#jump-search')?.focus({ preventScroll: true })
+    } else toast(saved ? saved + '。' + message : message)
     return
   }
-  openTerminal(host)
+  if (dialog.open) dismiss()
+  go('terminal')
+  if (old) activate(old.uid)
+  else openTerminal(host)
+  if (saved) toast(saved)
 }
 function palette() {
   modal(
@@ -775,6 +816,10 @@ function palette() {
     if (!keepSelection) matches.scrollTop = 0
     select(previous ? found.findIndex((x) => x.id === previous) : 0)
   }
+  results.onclick = (event) => {
+    const item = event.target.closest('button')
+    if (item) select([...results.children].indexOf(item))
+  }
   input.oninput = () => draw()
   input.addEventListener('targetschange', () => draw(true))
   input.onkeydown = (e) => {
@@ -827,11 +872,14 @@ async function syncSpaces() {
   })
   if (seq !== spaceVersion || !loggedIn) return
   serverOffset = data.now - Date.now()
+  applySpaces(data.items)
+}
+function applySpaces(items) {
   const before = spaces()
-  const changed = JSON.stringify(before) !== JSON.stringify(data.items)
+  const changed = JSON.stringify(before) !== JSON.stringify(items)
   const old = before.map((x) => x.id)
-  const removed = old.filter((id) => !data.items.some((x) => x.id === id))
-  hosts = [...hosts.filter((x) => !x.workspace), ...data.items]
+  const removed = old.filter((id) => !items.some((x) => x.id === id))
+  hosts = [...hosts.filter((x) => !x.workspace), ...items]
   for (const t of [...tabs]) {
     if (!t.host.workspace) continue
     const updated = findHost(t.host.id)
@@ -844,7 +892,7 @@ async function syncSpaces() {
     renderSpaces()
     $('#cloud .current')?.scrollIntoView({ block: 'nearest' })
   }
-  for (const x of data.items) {
+  for (const x of items) {
     const sub = $('#cloud [data-host="' + x.id + '"] small')
     if (sub) {
       const label = spaceLabel(x.workspace)
@@ -867,9 +915,9 @@ async function syncSpaces() {
   }
 }
 function newSpace() {
-  if (!spaceLimit) return toast('未启用 CloudShell 管理服务')
+  if (!spaceLimit) throw Error('未启用 CloudShell 管理服务')
   if (spaces().length >= spaceLimit)
-    return toast('已达到 ' + spaceLimit + ' 个空间的上限，请先删除不再使用的空间')
+    throw Error('已达到 ' + spaceLimit + ' 个空间的上限，请先删除不再使用的空间')
   formModal(
     '新建 CloudShell',
     `
@@ -887,29 +935,22 @@ function newSpace() {
     <div id="space-tip"></div>`,
     '创建并打开',
     async (data, form) => {
-      const submit = $('[type=submit]', form)
-      submit.textContent = '正在创建…'
-      try {
-        const x = await api('workspaces', {
-          name: data.name.trim(),
-          mode: data.mode,
-          ttlMinutes: data.mode === 'temporary' ? Number(data.ttlMinutes) : 0,
-          cpu: Number(data.cpu),
-          memory: Number(data.memory),
-          network: !!data.network,
-        })
-        await syncSpaces()
-        if (!form.isConnected) return
-        connect(x.id)
-        toast(x.name + ' 已创建')
-      } finally {
-        submit.textContent = '创建并打开'
-      }
+      const x = await api('workspaces', {
+        name: data.name.trim(),
+        mode: data.mode,
+        ttlMinutes: data.mode === 'temporary' ? Number(data.ttlMinutes) : 0,
+        cpu: Number(data.cpu),
+        memory: Number(data.memory),
+        network: !!data.network,
+      })
+      savedTarget(x.id, x)
+      if (form.isConnected) connect(x.id, false, x.name + ' 已创建')
     },
     'space-form',
     '',
     'Cloud',
   )
+  $('#form').dataset.wait = '正在创建…'
   const explain = () => {
     const temp = $('[name=mode]:checked').value === 'temporary'
     $('#ttl').hidden = !temp
@@ -968,16 +1009,14 @@ async function spaceAction(id, op) {
   const run = async (confirm) => {
     const version = dialogVersion
     const path = 'workspaces/' + id
-    if (remove) await api(path, { confirm }, 'DELETE')
-    else await api(path + '/' + op, {})
+    const saved = remove ? await api(path, { confirm }, 'DELETE') : await api(path + '/' + op, {})
     for (const t of [...tabs]) if (t.host.id === id) closeTab(t.uid)
-    await syncSpaces()
+    savedTarget(id, remove ? null : saved)
     if (!loggedIn || version !== dialogVersion) return
     dismiss()
-    if (!remove && op !== 'stop') connect(id)
-    toast(
-      x.name + ' 已' + { start: '启动', stop: '停止', restart: '重启', rebuild: '重建', delete: '删除' }[op],
-    )
+    const message = x.name + ' 已' + { start: '启动', stop: '停止', restart: '重启', rebuild: '重建', delete: '删除' }[op]
+    if (!remove && op !== 'stop') connect(id, false, message)
+    else toast(message)
   }
   if (op === 'start') return run()
   const label = { stop: '停止', restart: '重启', rebuild: '重建', delete: '删除' }[op]
@@ -1043,12 +1082,11 @@ function hostForm(id) {
         return
       }
       const saved = await api('hosts', v)
-      updates?.postMessage('hosts')
-      await syncHosts()
+      savedTarget(saved.id, saved)
       if (!form.isConnected) return
+      if (!editing) return connect(saved.id, false, '主机已添加')
       dismiss()
-      if (!editing) connect(saved.id)
-      toast(editing ? '主机已更新' : '主机已添加')
+      toast('主机已更新')
     },
     '',
     editing ? btn('Trash2', '删除', 'removehost', id, 'danger push') : '',
@@ -1088,8 +1126,7 @@ function removeHost(id) {
     '删除',
     async () => {
       await api('hosts/' + id, { revokeGrants: true }, 'DELETE')
-      updates?.postMessage('hosts')
-      await syncHosts()
+      savedTarget(id)
       toast('主机已移除')
     },
   )
@@ -1166,8 +1203,7 @@ function taskForm(previous) {
       )
   }
   select.onchange()
-  if (target) $('[name=command]').focus()
-  else select.focus()
+  if (!target) select.focus()
 }
 function taskTargets(value) {
   return (value ? '' : '<option value="" disabled selected>请选择执行目标</option>') + hostOptions(value, true)
@@ -1193,14 +1229,11 @@ function listPage(id, state) {
  <select id="state" aria-label="状态"><option value="">全部状态</option>${options(states, state)}</select></div>
  <div class="table"><div class="thead row"><span>${jobs ? '任务 / 命令' : '操作记录'}</span><span>目标</span><span>发起方</span><span>状态</span><span>开始时间</span><span></span></div><div id="rows"></div></div>
  <div class="more" hidden>${btn('ChevronDown', '加载更多', 'more')}</div></section>`
-  for (const b of all('.filters select')) b.onchange = () => {
-    clearTimeout(filterTimer)
-    refreshRows()
-  }
+  for (const b of all('.filters select')) b.onchange = () => refreshRows()
   $('#query').oninput = () => {
     clearTimeout(filterTimer)
     requestNumber++
-    loadingRows = true
+    loadingRows = 'manual'
     $('.more').hidden = true
     filterTimer = setTimeout(() => refreshRows(), 220)
   }
@@ -1208,7 +1241,10 @@ function listPage(id, state) {
 }
 async function refreshRows(quiet = false, more = false) {
   const jobs = page === 'tasks'
-  if (!$('#rows') || ((quiet || more) && loadingRows)) return
+  const rows = $('#rows')
+  // Don't supersede a slow poll with the next poll. Manual actions still take priority.
+  if (!rows || (quiet && loadingRows) || (more && loadingRows === 'manual')) return
+  if (!quiet && !more) clearTimeout(filterTimer)
   const q = new URLSearchParams({
     kind: $('#kind')?.value || '',
     q: $('#query').value,
@@ -1220,30 +1256,49 @@ async function refreshRows(quiet = false, more = false) {
   if (more && (!nextCursor || key !== filterKey)) return
   if (more) q.set('before', nextCursor)
   const seq = ++requestNumber
-  loadingRows = !quiet
+  loadingRows = quiet ? 'poll' : 'manual'
   if (filterKey !== key) {
     records = []
     nextCursor = null
     paginated = false
-    $('#rows').innerHTML = loading('正在读取记录…')
+    rows.innerHTML = loading('正在读取记录…')
     $('.more').hidden = true
   }
+  // Preserve rows already changed by a detail action. A late page may
+  // append older rows, but a refresh must not undo that change.
+  const snapshot = records
+  const revision = recordRevision
+  const stale = () => seq !== requestNumber || !rows.isConnected || (!more && records !== snapshot)
   try {
     const list = await api((jobs ? 'tasks?' : 'events?') + q)
-    if (seq !== requestNumber || !$('#rows')) return
+    if (stale()) return
+    // A direct approval link can finish before its row has ever rendered.
+    if (revision !== recordRevision && records === snapshot) {
+      loadingRows = false
+      return refreshRows(quiet, more)
+    }
     filterKey = key
     // A live state filter can remove every visible row. Keep the server
     // cursor independent of the remaining rows and keep watching all pages.
     nextCursor = list.length >= 50 ? list.at(-1).id : null
     paginated = more
     $('.more').hidden = !nextCursor
-    if (quiet && $('#rows .record, #rows .no-records') && JSON.stringify(list) === JSON.stringify(records)) return
-    records = more ? records.concat(list) : list
-    renderRows()
+    if (more && records.length) {
+      records = records.concat(list)
+      rows.insertAdjacentHTML('beforeend', list.map(recordHTML).join(''))
+      return
+    }
+    // Streaming output advances updated without changing any visible column.
+    const visible = (v) => active(v) ? { ...v, updated: 0 } : v
+    const same = list.length > 0 && list.length === records.length &&
+      JSON.stringify(list.map(visible)) === JSON.stringify(records.map(visible))
+    records = list
+    if (same || (quiet && !list.length && rows.querySelector('.no-records'))) return
+    renderRows(quiet)
   } catch (e) {
-    if (seq === requestNumber && (!quiet || !records.length)) {
+    if (!stale() && (!quiet || !records.length)) {
       if (records.length) toast(e.message)
-      else $('#rows').innerHTML = empty('Unplug', '未能读取记录', e.message, btn('RefreshCw', '重试', 'refresh'))
+      else rows.innerHTML = empty('Unplug', '未能读取记录', e.message, btn('RefreshCw', '重试', 'refresh'))
     }
   } finally {
     if (seq === requestNumber) loadingRows = false
@@ -1265,7 +1320,7 @@ function focusRecord(saved) {
   const el = rows.find((b) => b.dataset.id === saved.id) || rows[Math.min(saved.index, rows.length - 1)] || $('#query')
   el?.focus({ preventScroll: true })
 }
-function renderRows() {
+function renderRows(quiet = false) {
   const jobs = page === 'tasks'
   const q = new URLSearchParams(filterKey)
   const rows = $('#rows')
@@ -1280,15 +1335,33 @@ function renderRows() {
     focusRecord(focused)
     return
   }
-  rows.innerHTML = records.map((v) => {
-    const duration = jobs && v.updated > v.at && !active(v) && v.state !== 'pending'
-      ? ' · ' + seconds(v.updated - v.at) : ''
-    const detail = v.detail || kinds[v.kind]
-    const label = v.label || '工作台'
-    const split = label.lastIndexOf(' · ')
-    const target = split > 0 ? label.slice(0, split) : label
-    const address = split > 0 ? label.slice(split + 3) : ''
-    return `<button class="row record" data-act="detail" data-id="${v.id}">
+  // A first-page poll can prepend newer tasks while the user reads older ones.
+  const content = $('#content')
+  let anchor
+  if (quiet && content.scrollTop) {
+    const top = content.getBoundingClientRect().top
+    if (rows.getBoundingClientRect().top < top)
+      anchor = all('.record', rows).find((el) => el.getBoundingClientRect().bottom > top)
+  }
+  const y = anchor?.getBoundingClientRect().top
+  rows.innerHTML = records.map(recordHTML).join('')
+  if (anchor) {
+    const el = $('[data-id="' + anchor.dataset.id + '"]', rows)
+    if (el) content.scrollTop += el.getBoundingClientRect().top - y
+  }
+  focusRecord(focused)
+}
+function recordHTML(v) {
+  const jobs = page === 'tasks'
+  const stamp = date(v.at)
+  const duration = jobs && v.updated > v.at && !active(v) && v.state !== 'pending'
+    ? ' · ' + seconds(v.updated - v.at) : ''
+  const detail = v.detail || kinds[v.kind]
+  const label = v.label || '工作台'
+  const split = label.lastIndexOf(' · ')
+  const target = split > 0 ? label.slice(0, split) : label
+  const address = split > 0 ? label.slice(split + 3) : ''
+  return `<button class="row record" data-act="detail" data-id="${v.id}">
       <div class="record-main">
         ${jobs ? '' : `<span class="record-icon">${i(kindIcons[v.kind] || 'FileText', 17)}</span>`}
         <div><span class="cmdline">${h(detail)}</span>
@@ -1298,9 +1371,7 @@ function renderRows() {
         <span class="record-target" title="${h(label)}">${h(target)}${address ? `<small>${h(address)}</small>` : ''}</span>
         <span class="record-actor" title="${h(v.actor + ' · ' + v.source)}">${h(v.actor)}<small>${h(v.source)}</small></span>
       </span>
-      ${status(v.state)}<span class="date" title="${date(v.at)}">${compact(v.at)}</span>${i('ChevronRight', 15)}</button>`
-  }).join('')
-  focusRecord(focused)
+      ${status(v.state)}<span class="date" title="${stamp}">${stamp.slice(5, 16)}</span>${i('ChevronRight', 15)}</button>`
 }
 const dl = (items) => `<dl>${items.map(([k, v]) => `<dt>${h(k)}</dt><dd>${h(v)}</dd>`).join('')}</dl>`
 async function showDetail(id, collection = 'events') {
@@ -1336,7 +1407,7 @@ async function displayDetail(v, previousOutput) {
     `<div class="body">
  <div class="detail-line">${status(v.state)}<time>${date(v.at)}</time>${!active(v) && !pending && v.updated > v.at ? `<span>${i('Clock3', 14)}${job ? '总耗时 ' : ''}${seconds(v.updated - v.at)}</span>` : ''}</div>
  ${dl([['目标', v.label || '工作台'], ['发起方', v.actor + ' · ' + v.source], ...(v.owner && v.owner !== 'admin' ? [['令牌 ID', v.owner]] : []), ['来源 IP', v.ip || '—'], ...(v.timeout ? [['执行超时', v.timeout + ' 秒']] : []), ...(v.code != null ? [['退出码', v.code]] : [])])}
- ${pending ? info('请核对执行目标和下方的完整命令，批准后将立即提交执行。', 'TriangleAlert') : ''}
+ ${pending ? info('请核对目标和完整命令。批准后将立即提交执行。', 'TriangleAlert') : ''}
  ${command ? `<div class="log-panel">
    <div class="log-section">
      <div class="log-heading">${i('Terminal', 16)}${pending ? '待审批命令' : '执行命令'}${ib('Copy', '复制命令', 'copycode', 'cmdview')}</div>
@@ -1368,10 +1439,13 @@ async function displayDetail(v, previousOutput) {
   if (term) await playRecording(v.id)
   if (job && (active(v) || v.state === 'pending')) {
     const version = dialogVersion
+    const error = $('.error', dialog)
+    let pollError = ''
     const check = async () => {
       try {
         const b = await api('events/' + id)
         if (version !== dialogVersion) return
+        if (pollError && error.textContent === pollError) error.hidden = true
         if (v.state !== b.state) {
           updateRecords([b])
           return displayDetail(b, output)
@@ -1383,7 +1457,12 @@ async function displayDetail(v, previousOutput) {
           output.scrollTop = top ?? output.scrollHeight
         }
       } catch (e) {
-        if (version === dialogVersion) showError(dialog, e)
+        // Keep the reader's scroll position and any unrelated action error.
+        if (version === dialogVersion && error.hidden) {
+          pollError = e.message + ' 正在自动重试。'
+          error.textContent = pollError
+          error.hidden = false
+        }
       }
       if (version === dialogVersion) modalTimer = setTimeout(check, 1500)
     }
@@ -1391,22 +1470,29 @@ async function displayDetail(v, previousOutput) {
   }
 }
 function updateRecords(changes) {
-  if (!$('#rows')) return
+  const rows = $('#rows')
+  if (!rows || !changes.length) return
+  recordRevision++
   const byID = new Map(changes.map((v) => [v.id, v]))
   const state = $('#state').value
-  let changed = false
-  const next = records.filter((row) => {
+  const changed = []
+  const next = records.filter((row, index) => {
     const v = byID.get(row.id)
     if (!v || v.updated < row.updated || (v.state === row.state && v.code == row.code)) return true
-    changed = true
-    if (state && v.state !== state) return false
-    Object.assign(row, { state: v.state, updated: v.updated, code: v.code })
-    return true
+    const keep = !state || v.state === state
+    changed.push([rows.children[index], keep ? row : null])
+    if (keep) Object.assign(row, { state: v.state, updated: v.updated, code: v.code })
+    return keep
   })
-  if (changed) {
-    records = next
-    renderRows()
+  if (!changed.length) return
+  records = next
+  if (!records.length) return renderRows()
+  const focused = focusedRecord()
+  for (const [el, row] of changed) {
+    if (row) el.outerHTML = recordHTML(row)
+    else el.remove()
   }
+  focusRecord(focused)
 }
 async function taskAction(action, id) {
   // A hash change can precede its event. Never act on the previous task.
@@ -1414,30 +1500,44 @@ async function taskAction(action, id) {
   const output = $('#output', dialog)
   const version = ++dialogVersion
   clearTimeout(modalTimer)
-  const controls = all('footer button:not([data-act=close])', dialog)
-  controls.forEach((el) => (el.disabled = true))
+  for (const button of all('footer button:not([data-act=close])', dialog)) button.disabled = true
+  let result, failure
   try {
-    let v = await api('tasks/' + id + '/' + action, {})
-    // A cancel acknowledgment contains only metadata, even on a retry.
-    if (action === 'cancel' && version === dialogVersion)
-      v = await api('tasks/' + id).catch(() => v)
-    updateRecords([v])
-    if (version === dialogVersion) await displayDetail(v, output)
+    result = await api('tasks/' + id + '/' + action, {})
   } catch (err) {
-    if (version !== dialogVersion) return
-    // Another tab may already have handled the request. Resume polling
-    // from the latest state, without replaying the original POST.
-    const latest = await api('events/' + id).catch(() => null)
-    if (version !== dialogVersion) return
-    if (latest) {
-      updateRecords([latest])
-      await displayDetail(latest, output)
-    }
-    showError(dialog, err)
-  } finally {
-    controls.forEach((el) => (el.disabled = false))
+    failure = err
   }
+  if (result) updateRecords([result])
+  if (version !== dialogVersion) return
   updateCounts()
+  if (result && action !== 'cancel') return displayDetail(result, output)
+
+  // A decision may have taken effect even if its response was lost. A cancel
+  // response contains only metadata. Keep the original dialog and lock its
+  // actions until a read succeeds. Never retry the mutation.
+  const verify = async () => {
+    if (version !== dialogVersion) return
+    const latest = await api((result ? 'tasks/' : 'events/') + id).catch(() => null)
+    if (version !== dialogVersion) return
+    if (!latest) {
+      const message = result ? '已收到取消请求，正在重新读取任务详情。'
+        : '操作结果尚未确认，正在自动查询，请勿重复提交。'
+      if ($('.error', dialog).textContent !== message) {
+        const badge = $('.detail-line .status', dialog)
+        if (result) badge.outerHTML = status(result.state)
+        else badge.innerHTML = i('Clock3', 14) + '状态确认中'
+        if (action !== 'cancel') $('.note.warning', dialog)?.remove()
+        showError(dialog, Error(message))
+      }
+      modalTimer = setTimeout(verify, 1500)
+      return
+    }
+    updateRecords([latest])
+    await displayDetail(latest, output)
+    const unchanged = action === 'cancel' ? ['running', 'queued'].includes(latest.state) : latest.state === 'pending'
+    if (failure && unchanged) showError(dialog, failure)
+  }
+  await verify()
 }
 const tools = {
   codex: ['Codex', 'codex mcp add aissh -- aissh mcp'],
@@ -1462,7 +1562,7 @@ function tokenRow(t, expanded) {
     <div class="emptyicon">${i('KeyRound', 21)}</div>
     <div class="token-name"><strong>${h(t.name)}</strong><small>ID · <code>${h(t.id)}</code></small></div>
     <div class="token-mode">
-      <span class="permission${t.auto ? ' auto' : ''}">${i(t.auto ? 'Zap' : 'ShieldCheck', 15)}${t.auto ? '自动执行' : '逐次审批'}</span>
+      <span class="permission${t.auto ? ' auto' : ''}">${i(t.auto ? 'Zap' : 'ShieldCheck', 15)}${t.auto ? '自动执行' : '逐条审批'}</span>
       <small class="${expired ? 'expired' : ''}" title="${date(t.expires)}">${expired ? '已过期' : date(t.expires).slice(0, 10) + ' 到期'}</small>
     </div>
     <div class="last-use">上次调用<small title="${date(t.used)}">${t.used ? compact(t.used) : '未使用'}</small></div>
@@ -1472,24 +1572,29 @@ function tokenRow(t, expanded) {
       <ul>${targets.map((x) => `<li>${h(x.name)}<code>${h(x.detail)}</code></li>`).join('')}</ul>
     </details></div>`
 }
-async function refreshTokens() {
+async function refreshTokens(changed = false) {
   if (page !== 'tokens') return
   const seq = ++tokenRequest
   const content = $('#content')
-  if (!$('.tokenlist')) content.innerHTML = loading('正在读取令牌…')
+  const panel = $('.tokenlist')
+  const expanded = () => new Set(all('.grants[open]').map((el) => el.dataset.token))
+  const preserved = changed ? expanded() : null
+  // Retire old controls immediately after a confirmed change. A concurrent
+  // visibility refresh may replace this request, but not the loading state.
+  if (!panel || changed) (panel || content).innerHTML = loading('正在读取令牌…')
   let list
   try {
     list = await api('tokens')
   } catch (e) {
     if (seq !== tokenRequest || page !== 'tokens') return
-    if ($('.tokenlist')) showError(root, e)
-    else content.innerHTML = empty('Unplug', '未能读取令牌', e.message, btn('RefreshCw', '重试', 'refreshTokens'))
+    if (panel && !$('.loading', panel)) showError(root, e)
+    else (panel || content).innerHTML = empty('Unplug', '未能读取令牌', e.message, btn('RefreshCw', '重试', 'refreshTokens'))
     return
   }
   if (seq !== tokenRequest || page !== 'tokens') return
   const selected = $('.clients [aria-pressed=true]')?.dataset.id || 'codex'
   const enabled = list.filter((x) => !x.revoked)
-  const opened = new Set(all('.grants[open]').map((el) => el.dataset.token))
+  const opened = preserved || expanded()
   $('#content').innerHTML = `<section class="wrap narrow">
  ${pageTitle('AI 接入', '为每个工具单独创建令牌，指定可访问的目标。', btn('Plus', '创建令牌', 'newtoken', '', 'primary'))}
  <div class="tokenlist">${
@@ -1522,7 +1627,7 @@ function newToken(selected = '') {
  ${field('有效期', `<select name="days">${options({ 1: '1 天', 7: '7 天', 30: '30 天', 90: '90 天', 365: '1 年' }, '30')}</select>`)}</div>
  <div class="grant-heading"><span class="section-label" id="targets-label">授权目标</span><small role="status" id="targets-count"></small></div>
  <div class="checks" role="group" aria-labelledby="targets-label"></div>
- ${field('执行权限', `<select name="mode"><option value="review">逐次审批（推荐）</option><option value="auto">自动执行</option></select>`)}
+ ${field('执行权限', `<select name="mode"><option value="review">逐条审批（推荐）</option><option value="auto">自动执行</option></select>`)}
  <div id="warning"></div>`,
     '创建令牌',
     async (data, form) => {
@@ -1535,7 +1640,7 @@ function newToken(selected = '') {
         auto: data.mode === 'auto',
       })
       updates?.postMessage('tokens')
-      if (page === 'tokens') refreshTokens()
+      if (page === 'tokens') refreshTokens(true)
       if (!form.isConnected) return
       modal(
         '保存访问令牌',
@@ -1552,9 +1657,10 @@ function newToken(selected = '') {
   $('#form').dataset.wait = '正在创建…'
   const checks = $('.checks', dialog)
   function countTargets() {
-    $('#targets-count').textContent = '已选 ' + all('input:checked', checks).length
+    $('#targets-count').textContent = '已选 ' + all('input:checked', checks).length + ' / ' + checks.childElementCount
   }
   function showTargets(selectedIds) {
+    const focused = $('input:focus', checks)?.value
     const top = checks.scrollTop
     checks.innerHTML = hosts.map((x) => {
       const available = ready(x)
@@ -1565,6 +1671,7 @@ function newToken(selected = '') {
       </label>`
     }).join('')
     checks.scrollTop = top
+    if (focused) all('input:enabled', checks).find((el) => el.value === focused)?.focus({ preventScroll: true })
     countTargets()
   }
   showTargets(new Set([selected]))
@@ -1577,7 +1684,7 @@ function newToken(selected = '') {
     ($('#warning').innerHTML =
       mode.value === 'auto'
         ? info('该令牌将拥有所选账号的任意命令执行权限。建议只授权独立低权限账号。', 'TriangleAlert')
-        : info('每条命令均需你在任务页批准，AI 无法自行审批。'))
+        : info('请在任务页逐条批准，AI 无法自行审批。'))
   mode.onchange = update
   update()
 }
@@ -1639,6 +1746,7 @@ function exportLogs() {
   a.click()
 }
 const actions = {
+  retry: init,
   exportLogs,
   refreshTokens,
   chooseTool,
@@ -1683,7 +1791,7 @@ const actions = {
     $('.shell').classList.toggle(compactScreen.matches ? 'mobile-open' : 'collapsed')
     syncSidebar()
     if ($('.shell.mobile-open')) $('.jump').focus({ preventScroll: true })
-    else fit()
+    else fit(true)
     if ($('.side-toggle').getAttribute('aria-expanded') === 'true') revealHost()
   },
   palette,
@@ -1694,7 +1802,7 @@ const actions = {
   connect: (id) => connect(id),
   newtab: (id) => connect(id, true),
   activate,
-  closetab: closeTab,
+  closetab: (id) => closeTab(id, true),
   reconnect,
   clear: clearTerminal,
   full,
@@ -1710,7 +1818,6 @@ const actions = {
   detail: (id) => showDetail(id),
   refresh: () => refreshRows(),
   resetfilters: () => {
-    clearTimeout(filterTimer)
     for (const el of all('.filters input, .filters select')) el.value = ''
     $('#query').focus()
     return refreshRows()
@@ -1729,7 +1836,8 @@ const actions = {
       async () => {
         await api('tokens/' + id, {}, 'DELETE')
         updates?.postMessage('tokens')
-        refreshTokens()
+        refreshTokens(true)
+        toast('令牌已撤销')
         updateCounts()
       },
     ),
@@ -1770,9 +1878,15 @@ document.addEventListener('keydown', (e) => {
     $('.shell').classList.remove('mobile-open', 'focus')
     syncSidebar()
     layout()
-    fit()
+    fit(true)
   }
 }, true)
+function workspaceError(err, message = '') {
+  if (err.name === 'AbortError') return
+  document.title = '无法打开工作台 · AiSSH'
+  root.innerHTML = empty('Unplug', '无法打开工作台', message + err.message, btn('RefreshCw', '重试', 'retry'))
+  $('[data-act=retry]', root).focus()
+}
 async function init() {
   try {
     const auth = await api('session')
@@ -1782,8 +1896,7 @@ async function init() {
     if (auth.loggedIn) await workspace()
     else loginView(auth.setup)
   } catch (e) {
-    root.innerHTML = empty('Unplug', '无法打开工作台', e.message, btn('RefreshCw', '重试', 'retry'))
-    actions.retry = init
+    workspaceError(e)
   }
 }
 init()

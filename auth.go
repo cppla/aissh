@@ -351,7 +351,7 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 		if _, e = tx.Exec("INSERT INTO tokens(id,name,hash,hosts,auto,created,expires) VALUES(?,?,?,?,?,?,?)", id, in.Name, digest(raw), string(jsonBytes(in.Hosts)), in.Auto, now(), expires); e != nil {
 			return e
 		}
-		mode := "逐次审批"
+		mode := "逐条审批"
 		if in.Auto {
 			mode = "自动执行"
 		}
