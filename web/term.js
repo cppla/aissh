@@ -130,16 +130,18 @@ function revealTab() {
       if (bar.scrollWidth > bar.clientWidth) {
         picker.hidden = false
         // Keep whole tabs in view, including their own close buttons.
-        bar.style.setProperty('--slots', Math.max(1, Math.min(tabs.length, Math.floor(bar.clientWidth / 160))))
+        bar.style.setProperty('--slots', Math.max(1, Math.min(tabs.length, Math.floor(bar.clientWidth / 142))))
         bar.classList.add('paged')
       }
     }
   }
   active.scrollIntoView({ block: 'nearest', inline: 'nearest' })
 }
+const tabTitle = (host) =>
+  host.id === 'cloud' || host.workspace ? host.name : host.name + ' · ' + sshLabel(host)
 const tabLabel = (t, j) => {
   const state = t.state === 'open' ? '已连接' : t.state === 'closed' ? '已断开' : '连接中'
-  return `${j + 1}. ${t.host.name} · ${state}`
+  return `${j + 1}. ${tabTitle(t.host)} · ${state}`
 }
 // A background socket opening or closing shouldn't replace a focused tab
 // or dismiss the native picker while the user is choosing a session.
@@ -166,12 +168,13 @@ export function layout() {
   toggle.innerHTML = i(focus ? 'Minimize' : 'Maximize')
   toggle.title = focus ? '退出专注模式 (Esc)' : '专注模式'
   toggle.setAttribute('aria-label', focus ? '退出专注模式' : '专注模式')
+  toggle.setAttribute('aria-pressed', focus)
   $('[data-act=clear]').hidden = !tabs.length
   $('.tabbar > .tab-picker')?.remove()
   bar.innerHTML = tabs
     .map(
       (t) => `<div class="tab ${chosen === t.uid ? 'active' : ''}">
- <button data-act="activate" aria-pressed="${chosen === t.uid}" data-id="${t.uid}" title="${h(t.host.name)}">${i(t.host.id === 'cloud' || t.host.workspace ? 'Cloud' : 'SquareTerminal', 16)}<span>${h(t.host.name)}</span><b class="dot ${t.state}"></b></button>
+ <button data-act="activate" aria-pressed="${chosen === t.uid}" data-id="${t.uid}" title="${h(tabTitle(t.host))}">${i(t.host.id === 'cloud' || t.host.workspace ? 'Cloud' : 'SquareTerminal', 16)}<span>${h(t.host.name)}</span><b class="dot ${t.state}"></b></button>
  ${ib('X', '关闭终端 · ' + t.host.name, 'closetab', t.uid)}</div>`,
     )
     .join('')

@@ -95,20 +95,21 @@ dialog footer {
   overflow-wrap: anywhere;
 }
 .account {
-  padding: 13px;
-  gap: 12px;
-  border: 1px solid var(--line);
-  background: var(--rail);
-  border-radius: 12px;
+  gap: 11px;
+  padding-bottom: 17px;
+  border-bottom: 1px solid var(--line);
 }
+.account .avatar { width: 40px; height: 40px; font-size: 17px; }
 .account .btn { margin-left: auto; height: 33px; padding-inline: 10px; }
-.account strong { overflow-wrap: anywhere; }
+.account strong { font-size: 15px; overflow-wrap: anywhere; }
 .account small { display: block; margin-top: 1px; }
+.preferences [data-act='logout'] { color: var(--muted); }
+.preferences [data-act='logout']:hover { color: var(--danger); border-color: var(--danger); }
 .type-setting .field { flex-direction: row; align-items: center; justify-content: space-between; }
 .type-setting select { width: 96px; min-height: 34px; font-size: 13px; padding-block: 5px; }
 .type-sample {
   margin-top: 8px;
-  height: 60px;
+  height: 54px;
   display: flex;
   align-items: center;
   border: 1px solid var(--line);
@@ -127,8 +128,11 @@ dialog footer {
   gap: 10px;
   color: var(--muted);
   font-size: 13px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
 }
-.shortcuts kbd { justify-self: end; }
+.shortcuts span { display: flex; align-items: center; gap: 8px; }
+.shortcuts kbd { justify-self: end; min-width: 40px; text-align: center; background: var(--keycap); }
 /* Anchor the search box while the results below it shrink. */
 dialog.palette {
   width: 552px;
@@ -413,7 +417,7 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .wrap {
   width: 100%;
   max-width: 1410px;
-  padding: 42px clamp(28px, 5.5vw, 80px) 64px;
+  padding: 35px clamp(28px, 5.5vw, 80px) 64px;
   margin: 0 auto;
 }
 .narrow { max-width: 1130px; }
@@ -422,13 +426,13 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
   justify-content: space-between;
   align-items: center;
   gap: 22px;
-  margin-bottom: 29px;
+  margin-bottom: 24px;
 }
 .page-title p, .guide p { color: var(--muted); margin-top: 7px; }
 .actions, .filters { gap: 11px; }
-.actions .ib { width: 37px; height: 37px; border: 1px solid var(--line); background: var(--panel); }
+.actions .ib { width: 38px; height: 38px; border: 1px solid var(--stroke); background: var(--panel); }
 .actions .ib:hover { background: var(--hover); }
-.filters { display: flex; margin-bottom: 16px; }
+.filters { display: flex; margin-bottom: 14px; }
 .filters .input, .filters select {
   min-height: 38px;
   font-size: 13px;
@@ -471,10 +475,10 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .row {
   display: grid;
   align-items: center;
-  grid-template-columns: minmax(144px, 2.5fr) minmax(98px, 1.15fr) minmax(88px, .94fr) 96px 110px 15px;
+  grid-template-columns: minmax(144px, 2.3fr) minmax(98px, 1.2fr) minmax(88px, .86fr) 96px 104px 15px;
   width: 100%;
   gap: 16px;
-  padding: 15px 22px;
+  padding: 11px 20px;
   font-size: 13px;
   color: var(--text);
 }
@@ -484,14 +488,24 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
   z-index: 1;
   box-shadow: 0 1px var(--line);
   font-size: 12px;
-  padding-block: 13px;
+  padding-block: 11px;
   background: var(--rail);
   color: var(--muted);
   font-weight: 560;
 }
 .record, .tokenrow:not(:first-child) { border-top: 1px solid var(--line); }
-.record { scroll-margin-top: 46px; }
-.record:hover { background: var(--rail); }
+.record { scroll-margin-top: 44px; }
+.record:focus-visible { background: var(--rail); }
+.record:has(.status.pending) { box-shadow: inset 3px 0 var(--signal); }
+.record:has(.status.pending) .cmdline { font-weight: 600; }
+.row .record-context { display: contents; }
+.record-context > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.record .record-target small { font: 11.5px/1.55 var(--mono); }
 .record-main { display: flex; gap: 13px; align-items: center; }
 .record-icon {
   display: grid;
@@ -504,7 +518,11 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
   border-radius: 9px;
   color: var(--muted);
 }
-.record:hover .record-icon { color: var(--accent); background: var(--panel); }
+@media (hover: hover) {
+  .record:hover { background: var(--rail); }
+  .record:hover .record-icon { color: var(--accent); background: var(--panel); }
+  .record:hover > .icon, .record:hover .cmdline { color: var(--accent); }
+}
 .record > div, .record-main > div, .tokenrow > div { min-width: 0; }
 .record small, .tokenrow small {
   display: block;
@@ -517,7 +535,6 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .cmdline { font: 13px/1.6 var(--mono); color: var(--ink); }
 .date, .record > .icon { color: var(--dim); }
 .date { font: 12px var(--mono); }
-.record:hover > .icon, .record:hover .cmdline { color: var(--accent); }
 .row .status, .status {
   display: flex;
   width: fit-content;
@@ -536,7 +553,8 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .status:is(.failed, .timeout, .interrupted, .rejected) { color: var(--danger); background: var(--danger-bg); }
 .status.pending { color: var(--warn); background: var(--warn-bg); }
 .status:is(.running, .queued, .canceling) { color: var(--info); background: var(--info-bg); }
-.status.running b { box-shadow: 0 0 0 2px color-mix(in srgb, var(--info) 14%, transparent); }
+.record .status, .detail-line .status { gap: 5px; padding-inline: 8px; }
+.status .icon { stroke-width: 2; }
 .status b { width: 5px; height: 5px; }
 .empty {
   min-height: 318px;
@@ -641,7 +659,7 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .more { text-align: center; padding: 20px; }
 @media (max-width: 1050px) {
   .wrap { padding: 31px 28px 52px; }
-  .row { gap: 11px; padding: 14px 16px; }
+  .row { gap: 11px; padding-inline: 16px; }
 }
 @media (max-width: 900px) {
   .tokenrow {
@@ -650,8 +668,9 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
     padding-inline: 18px;
   }
   .tokenrow .emptyicon { width: 38px; height: 38px; }
-  .row { grid-template-columns: minmax(0, 1.8fr) minmax(0, .96fr) minmax(0, .78fr) 76px 15px; }
-  .record > .date, .thead > :nth-child(5) { display: none; }
+  .row { grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr) minmax(0, .82fr) 76px 84px; }
+  .record > .date { font-size: 11px; }
+  .record > .icon, .thead > :last-child { display: none; }
   .filters select { max-width: 148px; }
 }
 @media (max-width: 820px) {
@@ -684,7 +703,7 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
   .detail dl, .large dl { grid-template-columns: 62px minmax(0, 1fr); }
   .actions { gap: 6px; }
   .actions .btn { padding-inline: 10px; }
-  .thead, .record > .icon, .record .record-icon { display: none; }
+  .thead, .record .record-icon { display: none; }
   dialog.palette { margin-top: clamp(12px, 50dvh - 280px, 22dvh); }
   .palette .body { padding: 13px; gap: 10px; }
   .matches button { gap: 9px; padding-inline: 8px; }
@@ -706,17 +725,22 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
   .clients { width: 100%; }
   .clients button { padding-inline: 6px; flex: 1; }
   .record {
-    grid-template-columns: minmax(0, 1fr) 85px;
-    gap: 5px 9px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 9px;
     font-size: 12px;
-    padding: 14px;
+    padding: 12px 14px;
   }
   .record:first-child { border-top: 0; }
-  .record > div:first-child { grid-row: 1; grid-column: 1; }
+  .record-main, .record-main > div { display: contents; }
+  .record .cmdline { grid-row: 1; grid-column: 1; }
   .record .status { grid-row: 1; grid-column: 2; justify-self: end; }
-  .record > :nth-child(3) { display: none; }
-  .record > .date { display: block; grid-column: 2; justify-self: end; font-size: 11px; }
-  .record > :nth-child(2) { color: var(--muted); }
+  .row .record-context { display: flex; align-items: center; grid-area: 2 / 1 / 3 / -1; gap: 8px; }
+  .record-target { font-weight: 550; }
+  .record-target small { display: none; }
+  .record-actor { border-left: 1px solid var(--stroke); padding-left: 8px; line-height: 1.2; color: var(--muted); }
+  .record-actor small { display: inline; margin-left: 5px; font-size: 11px; }
+  .record .record-meta { grid-row: 3; grid-column: 1; margin: 0; font-size: 11px; }
+  .record > .date { grid-row: 3; grid-column: 2; justify-self: end; }
   .tokenrow {
     grid-template-columns: 1fr auto;
     grid-template-areas: "name revoke" "mode used" "grants grants";
@@ -742,8 +766,7 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
   .space-types label { gap: 5px; padding: 11px; }
   .space-controls .btn { flex: 1 0 43%; }
   .space-id .code { font-size: 11px; }
-  .appearance.labeled button { gap: 5px; font-size: 12px; }
-  .account { padding: 10px; gap: 8px; }
+  .account { padding-bottom: 14px; gap: 8px; }
   .account strong { font-size: 13px; }
 }
 @media (max-width: 500px) {
@@ -758,10 +781,9 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
   }
   .space-types label { padding: 10px; }
   .space-types small { font-size: 11px; }
-  .appearance.labeled button { gap: 4px; }
 }
 @media (max-width: 359px) {
-  .appearance.labeled button .icon, .account .avatar { display: none; }
+  .account .avatar { display: none; }
   .body, dialog footer { padding-inline: 13px; }
   #restart { display: none; }
   .space-types label { padding-inline: 7px; }

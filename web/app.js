@@ -1,4 +1,4 @@
-import { logo, device } from './brand.js'
+import { logo } from './brand.js'
 import icons from './vendor/icons.js'
 import {
   openTerminal,
@@ -32,26 +32,35 @@ export const ib = (name, label, action, id = '', cls = '') =>
 const btn = (name, label, action, id = '', cls = '') =>
   `<button type="button" class="btn ${cls}" data-act="${action}" data-id="${h(id)}">${name ? i(name, 16) : ''}${h(label)}</button>`
 const jumpKey = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'
-const modes = [
-  ['light', 'Sun', '浅色模式'],
-  ['dark', 'Moon', '深色模式'],
-  ['system', 'Monitor', '跟随系统'],
-]
-function appearance(labels = false) {
-  return `<div class="appearance${labels ? ' labeled' : ''}" role="group" aria-label="外观">
-    ${modes.map(([mode, icon, name]) =>
-      `<button type="button" title="${name}" aria-label="${name}" aria-pressed="${mode === document.documentElement.dataset.mode}" data-appearance="${mode}">${i(icon, 16)}${labels ? name : ''}</button>`,
-    ).join('')}
-  </div>`
+const prefersDark = matchMedia('(prefers-color-scheme: dark)')
+function appearanceTitle() {
+  const { mode, theme } = document.documentElement.dataset
+  const dark = theme === 'dark'
+  const action = dark ? '切换到明亮模式' : '切换到黑暗模式'
+  if (mode === 'system') return action + '（当前跟随系统）'
+  return dark !== prefersDark.matches ? action + '并恢复跟随系统' : action
 }
-document.addEventListener('appearancechange', () => {
-  for (const b of all('[data-appearance]'))
-    b.setAttribute('aria-pressed', b.dataset.appearance === document.documentElement.dataset.mode)
-})
-// Changing colors with a mouse should leave typing in the current terminal.
+const appearanceIcon = () => i(document.documentElement.dataset.theme === 'dark' ? 'Sun' : 'Moon', 19)
+function appearance(settings = false) {
+  const title = appearanceTitle()
+  return `<button type="button" class="appearance${settings ? ' appearance-setting' : ''}"
+    data-appearance title="${title}" aria-label="${title}">${appearanceIcon()}</button>`
+}
+function updateAppearance(event) {
+  const title = appearanceTitle()
+  for (const button of all('[data-appearance]')) {
+    button.title = title
+    button.setAttribute('aria-label', title)
+    if (event.type === 'appearancechange') button.innerHTML = appearanceIcon()
+  }
+}
+document.addEventListener('appearancechange', updateAppearance)
+// A manual theme stays put, but the next click may now resume following the OS.
+prefersDark.addEventListener('change', updateAppearance)
+// Leave typing in place. Canceling pointerdown also suppresses a tap's click in WebKit.
 document.addEventListener('mousedown', (event) => {
-  if (event.target.closest('.top [data-appearance]') && document.activeElement?.closest('.screen'))
-    event.preventDefault()
+  if (!event.target.closest?.('[data-appearance]')) return
+  if (document.activeElement?.matches('.screen textarea, .signin input')) event.preventDefault()
 })
 const root = $('#app'),
   dialog = $('#dialog')
@@ -119,7 +128,12 @@ const pages = {
   events: ['History', '审计'],
   tokens: ['Bot', 'AI 接入'],
 }
-const status = (s) => `<span class="status ${h(s)}"><b></b>${h(states[s] || s)}</span>`
+const stateIcons = {
+  pending: 'Clock3', queued: 'Clock', running: 'Activity', canceling: 'CircleStop',
+  canceled: 'CircleStop', rejected: 'CircleX', interrupted: 'AlertCircle',
+  timeout: 'Clock3', failed: 'CircleX', success: 'CircleCheck',
+}
+const status = (s) => `<span class="status ${h(s)}">${i(stateIcons[s] || 'CircleHelp', 14)}${h(states[s] || s)}</span>`
 const date = (t) => (t ? new Date(t).toLocaleString('sv-SE', { hour12: false }) : '—')
 const compact = (t) => date(t).slice(5, 16)
 const seconds = (ms) =>
@@ -326,6 +340,18 @@ function setupCommands() {
       command('native', '直接运行（项目目录）', 'bin/aissh setup-code')}
   </div>`
 }
+// Keep the reveal button outside the label so its name is read separately.
+function loginField(name, label, hint, autocomplete, icon = 'LockKeyhole') {
+  const secret = name === 'password' || name === 'confirm'
+  return `<div class="field">
+    <label for="access-${name}">${label}</label>
+    <div class="input icon-input">${i(icon)}
+      <input id="access-${name}" name="${name}" type="${secret ? 'password' : 'text'}" required
+        autocomplete="${autocomplete}" autocapitalize="none" spellcheck="false" placeholder="${hint}">
+      ${secret ? ib('Eye', '显示密码', 'reveal') : ''}
+    </div>
+  </div>`
+}
 function loginView(setup) {
   const title = setup ? '初始化工作台' : '登录工作台'
   const named = !setup && usernameRequired
@@ -333,24 +359,21 @@ function loginView(setup) {
   document.title = title + ' · AiSSH'
   root.innerHTML = `<main class="auth${setup ? ' setup' : ''}">
  <header>${logo}${appearance()}</header>
- <section class="auth-pane">
+ <div class="auth-sky" aria-hidden="true"><div class="horizon"></div></div>
+ <section class="auth-pane" aria-labelledby="access-title">
  <form class="signin">
- <div class="welcome"><h1>${title}</h1>
- <p>${setup ? '在服务器上获取初始化码，再设置管理员密码。' : named ? '使用管理员账号登录 AiSSH。' : '输入管理员密码，进入 AiSSH。'}</p></div>
- ${setup ? field('一次性初始化码', '<input name="setup" autocomplete="off" spellcheck="false" autocapitalize="none" required placeholder="粘贴下方命令返回的初始化码">') + setupCommands() : ''}
- ${named ? field('管理员账号', `<div class="input icon-input">${i('User')}<input type="text" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required placeholder="请输入账号"></div>`) : '<input type="hidden" name="username" autocomplete="username" value="admin">'}
- ${field(setup ? '设置密码' : '管理员密码', password('password', setup ? 'new-password' : 'current-password', setup ? '至少 12 位' : '请输入密码'))}
- ${setup ? field('确认密码', password('confirm', 'new-password', '再次输入密码')) : ''}
- ${errorBox}
+ <div class="welcome">
+  <h1 id="access-title">${title}</h1>
+  <p class="endpoint" title="${h(location.origin)}">${i(secure ? 'LockKeyhole' : 'Globe', 15)}<span>${h(location.origin).replaceAll('.', '.<wbr>')}</span></p>
+ </div>
+ ${setup ? loginField('setup', '一次性初始化码', '在服务器上执行命令获取', 'off', 'KeyRound') + setupCommands() : ''}
+ ${named ? loginField('username', '管理员账号', '请输入账号', 'username', 'User') : '<input type="hidden" name="username" autocomplete="username" value="admin">'}
+ ${setup
+   ? loginField('password', '设置密码', '至少 12 个字符', 'new-password') + loginField('confirm', '确认密码', '再次输入密码', 'new-password')
+   : loginField('password', named ? '密码' : '管理员密码', '请输入密码', 'current-password')}
  <button class="btn primary wide" type="submit"><span>${setup ? '创建并进入工作台' : '登录'}</span>${i('ArrowRight', 19)}${i('LoaderCircle', 19)}</button>
- </form></section>
- <footer>${i(secure ? 'LockKeyhole' : 'Globe', 14)}<span title="${h(location.origin)}">${h(location.host)}</span>
- <b>${secure ? 'HTTPS' : 'HTTP'}</b></footer>
- <aside class="blueprint" aria-label="AiSSH 功能">
-  <div class="registration"></div>
-  ${device()}
-  <div class="features">${i('Terminal')} Web SSH <b></b>${i('Cloud')} CloudShell <b></b>${i('Braces')} MCP</div>
- </aside></main>`
+ ${errorBox}
+ </form></section></main>`
 
   bindForm($('.signin'), async ({ username, password, confirm, setup: code }) => {
     if (setup && password !== confirm) throw Error('两次输入的密码不一致')
@@ -402,7 +425,7 @@ async function workspace() {
     .join('')}</nav>
   <div class="user">${ib('Search', '快速连接 (' + jumpKey + ')', 'palette', '', 'quick')}
   ${appearance()}
-  <button class="avatar" data-act="settings" title="账户与设置" aria-label="账户与设置">${accountIcon()}</button></div>
+  <button class="avatar" data-act="settings" title="账户与设置" aria-label="账户与设置">${accountIcon()}<span>${i('Settings', 13)}</span></button></div>
   </header>
   <div class="terminal-page"><aside id="sidebar" aria-label="连接目标">
    <div class="quick-bar"><button class="jump" data-act="palette" title="快速连接 (${jumpKey})">${i('Search', 16)}快速连接<kbd>${jumpKey}</kbd></button>
@@ -416,7 +439,7 @@ async function workspace() {
     <button class="ib side-toggle" data-act="sidebar" aria-controls="sidebar"></button>
     <div id="tabs" role="group" aria-label="终端标签"></div>${ib('Plus', '新建终端', 'palette')}<div class="tools">
     ${ib('Eraser', '清空终端', 'clear')}${ib('Maximize', '专注模式', 'full', '', 'focus-mode')}
-    <div class="divider"></div>${btn('Play', '后台执行', 'newtask')}
+    <div class="divider"></div><button class="btn" data-act="newtask" title="后台执行" aria-label="后台执行">${i('Play', 15)}<span>后台执行</span></button>
    </div></div><div id="screens"></div><div id="statusbar"></div></main></div>
   <main id="content" hidden></main></div>`
   renderHosts()
@@ -561,7 +584,14 @@ function go(id, state = '') {
     refreshTokens()
   } else listPage(id, state)
 }
+function revealHost() {
+  const row = $('#sidebar .host.current')
+  // Preserve a group's collapsed state when switching tabs or using quick connect.
+  const item = row?.closest('details:not([open])') || row
+  item?.scrollIntoView({ block: 'nearest' })
+}
 export function currentHost(id) {
+  const changed = activeTarget !== id
   activeTarget = id
   const connected = new Set(tabs.filter((t) => t.state === 'open').map((t) => t.host.id))
   for (const row of all('.host')) {
@@ -570,6 +600,7 @@ export function currentHost(id) {
     row.classList.toggle('connected', connected.has(row.dataset.host))
     $('.host-main', row).setAttribute('aria-current', current)
   }
+  if (changed) revealHost()
 }
 function hostRow(x) {
   const cloud = x.id === 'cloud'
@@ -1253,15 +1284,20 @@ function renderRows() {
     const duration = jobs && v.updated > v.at && !active(v) && v.state !== 'pending'
       ? ' · ' + seconds(v.updated - v.at) : ''
     const detail = v.detail || kinds[v.kind]
-    const target = v.label?.split(' · ').slice(0, -1).join(' · ') || v.label || '工作台'
+    const label = v.label || '工作台'
+    const split = label.lastIndexOf(' · ')
+    const target = split > 0 ? label.slice(0, split) : label
+    const address = split > 0 ? label.slice(split + 3) : ''
     return `<button class="row record" data-act="detail" data-id="${v.id}">
       <div class="record-main">
         ${jobs ? '' : `<span class="record-icon">${i(kindIcons[v.kind] || 'FileText', 17)}</span>`}
         <div><span class="cmdline">${h(detail)}</span>
-        <small><code>#${v.id}</code>${jobs ? duration : ' · ' + h(kinds[v.kind])}${v.code != null ? ' · exit ' + v.code : ''}</small></div>
+        <small class="record-meta"><code>#${v.id}</code>${jobs ? duration : ' · ' + h(kinds[v.kind])}${v.code != null ? ' · exit ' + v.code : ''}</small></div>
       </div>
-      <span title="${h(v.label)}">${h(target)}</span>
-      <span title="${h(v.actor + ' · ' + v.source)}">${h(v.actor)}<small>${h(v.source)}</small></span>
+      <span class="record-context">
+        <span class="record-target" title="${h(label)}">${h(target)}${address ? `<small>${h(address)}</small>` : ''}</span>
+        <span class="record-actor" title="${h(v.actor + ' · ' + v.source)}">${h(v.actor)}<small>${h(v.source)}</small></span>
+      </span>
       ${status(v.state)}<span class="date" title="${date(v.at)}">${compact(v.at)}</span>${i('ChevronRight', 15)}</button>`
   }).join('')
   focusRecord(focused)
@@ -1551,15 +1587,15 @@ function accountIcon() {
 function settings() {
   modal(
     '账户与设置',
-    `<div class="body">
- <div class="account"><span class="avatar">${accountIcon()}</span><div><strong>${h(adminName || '管理员')}</strong>${adminName ? '<small>管理员</small>' : ''}</div>${btn('LogOut', '退出登录', 'logout')}</div>
+    `<div class="body preferences">
+ <div class="account"><span class="avatar">${accountIcon()}</span><div><strong>${h(adminName || '管理员')}</strong>${adminName ? '<small>管理员</small>' : ''}</div>${btn('KeyRound', '修改密码', 'passwd')}</div>
  <div class="field"><span>外观</span>${appearance(true)}</div>
  <div class="type-setting">
    ${field('终端字号', `<select id="size">${options(Object.fromEntries([12, 13, 14, 15, 16, 18, 20].map((x) => [x, x + ' px'])), String(fontSize))}</select>`)}
    <div class="type-sample" aria-label="终端字号预览"><code><span>shell@aissh</span> <b>~</b> $ <i></i></code></div>
  </div>
- <div class="shortcuts"><span>快速连接</span><kbd>${jumpKey}</kbd><span>离开专注模式</span><kbd>Esc</kbd></div>
- ${btn('KeyRound', '修改密码', 'passwd')}</div>`,
+ <div class="shortcuts"><span>${i('Search', 15)}快速连接</span><kbd>${jumpKey}</kbd><span>${i('Minimize', 15)}离开专注模式</span><kbd>Esc</kbd></div>
+ ${btn('LogOut', '退出登录', 'logout')}</div>`,
     'compact',
     'Settings',
   )
@@ -1646,8 +1682,9 @@ const actions = {
     if (page !== 'terminal') go('terminal')
     $('.shell').classList.toggle(compactScreen.matches ? 'mobile-open' : 'collapsed')
     syncSidebar()
-    if ($('.shell.mobile-open')) $('.jump').focus()
+    if ($('.shell.mobile-open')) $('.jump').focus({ preventScroll: true })
     else fit()
+    if ($('.side-toggle').getAttribute('aria-expanded') === 'true') revealHost()
   },
   palette,
   newspace: newSpace,
@@ -1698,7 +1735,7 @@ const actions = {
     ),
 }
 document.addEventListener('click', async (e) => {
-  const b = e.target.closest('[data-act]')
+  const b = e.target.closest?.('[data-act]')
   if (!b || b.disabled || b.getAttribute('aria-disabled') === 'true') return
   const action = actions[b.dataset.act]
   if (!action) return

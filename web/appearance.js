@@ -2,35 +2,42 @@
 ;(() => {
   const root = document.documentElement
   const system = matchMedia('(prefers-color-scheme: dark)')
+  const systemTheme = () => (system.matches ? 'dark' : 'light')
   const key = 'aissh-theme'
   const chrome = document.querySelector('meta[name="theme-color"]')
 
   function apply(mode) {
     if (mode !== 'light' && mode !== 'dark') mode = 'system'
-    const theme = mode === 'system' ? (system.matches ? 'dark' : 'light') : mode
+    const theme = mode === 'system' ? systemTheme() : mode
+    if (root.dataset.mode === mode && root.dataset.theme === theme) return
     root.dataset.mode = mode
     root.dataset.theme = theme
     chrome.content = theme === 'dark' ? '#161719' : '#ffffff'
     document.dispatchEvent(new Event('appearancechange'))
   }
 
-  let saved
-  try {
-    saved = localStorage.getItem(key)
-  } catch {
-    // Storage may be blocked. The switch should still work in this document.
+  function restore() {
+    // Keep the in-memory choice when storage is unavailable.
+    let mode = root.dataset.mode
+    try {
+      mode = localStorage.getItem(key)
+    } catch {}
+    apply(mode)
   }
-  apply(saved)
+
+  restore()
   system.addEventListener('change', () => {
     if (root.dataset.mode === 'system') apply('system')
   })
   window.addEventListener('storage', (event) => {
-    if (event.key === key || event.key === null) apply(event.newValue)
+    // Another tab may have saved a newer choice while this event was queued.
+    if (event.key === key || event.key === null) restore()
   })
   document.addEventListener('click', (event) => {
-    const button = event.target.closest('[data-appearance]')
-    if (!button) return
-    const mode = button.dataset.appearance
+    if (!event.target.closest?.('[data-appearance]')) return
+    // Flip the displayed color even if the OS changed after a manual choice.
+    const next = root.dataset.theme === 'dark' ? 'light' : 'dark'
+    const mode = next === systemTheme() ? 'system' : next
     apply(mode)
     try {
       localStorage.setItem(key, mode)
