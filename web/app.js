@@ -243,7 +243,10 @@ function dismiss() {
   if (page === 'terminal' && loggedIn) fit()
 }
 function closeDialog() {
-  if (!$('form[data-wait][aria-busy]', dialog)) dismiss()
+  if ($('form[data-wait][aria-busy]', dialog)) return
+  dismiss()
+  // A link opened while editing must wait until the user closes the form.
+  openLinkedTask()
 }
 dialog.addEventListener('cancel', (e) => {
   e.preventDefault()
@@ -401,8 +404,14 @@ function resetTaskLink() {
 function openLinkedTask() {
   if (!loggedIn) return false
   const fragment = location.hash
-  if (taskFragment && taskFragment !== fragment && !dialog.querySelector('form')) dismiss()
-  if (dialog.open || !fragment.startsWith('#tasks/')) return false
+  const linked = fragment.startsWith('#tasks/')
+  if (!linked && !taskFragment) return false
+  if (fragment === taskFragment) return true
+  // Replace a record opened from the table too. Keep drafts and one-time
+  // credentials visible until dismissed.
+  if (dialog.open && !$('#cmdview', dialog)) return false
+  if (dialog.open || taskFragment) dismiss()
+  if (!linked) return false
   go('tasks')
   taskFragment = fragment
   const id = /^#tasks\/([1-9]\d*)$/.exec(fragment)?.[1]
@@ -1169,13 +1178,21 @@ function renderRows() {
 }
 const dl = (items) => `<dl>${items.map(([k, v]) => `<dt>${h(k)}</dt><dd>${h(v)}</dd>`).join('')}</dl>`
 async function showDetail(id, collection = 'events') {
+  if (collection !== 'tasks') resetTaskLink()
   const request = ++dialogVersion
-  const v = await api(collection + '/' + id)
+  const v = await api(collection + '/' + id).catch((e) => {
+    if (request === dialogVersion) throw e
+  })
   if (request !== dialogVersion) return
   await displayDetail(v)
 }
-async function displayDetail(v) {
+function outputPosition(el) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 4 ? null : el.scrollTop
+}
+async function displayDetail(v, previousOutput) {
   const id = v.id
+  const position = previousOutput ? outputPosition(previousOutput) : v.state === 'success' ? 0 : null
+  const dialogTop = previousOutput ? dialog.scrollTop : 0
   const job = v.kind === 'task',
     term = v.kind === 'terminal'
   const action = () => {
@@ -1202,7 +1219,10 @@ async function displayDetail(v) {
     kindIcons[v.kind],
   )
   const output = $('#output', dialog)
-  if (output && v.output && v.state !== 'success') output.scrollTop = output.scrollHeight
+  if (output) {
+    output.scrollTop = position ?? output.scrollHeight
+    dialog.scrollTop = dialogTop
+  }
   if (term) await playRecording(v.id)
   if (job && (active(v) || v.state === 'pending')) {
     const version = dialogVersion
@@ -1212,13 +1232,12 @@ async function displayDetail(v) {
         if (version !== dialogVersion) return
         if (v.state !== b.state) {
           updateRecords([b])
-          return displayDetail(b)
+          return displayDetail(b, output)
         }
         if (output && b.output && b.output !== output.textContent) {
-          const top = output.scrollTop
-          const atEnd = output.scrollHeight - top - output.clientHeight < 4
+          const top = outputPosition(output)
           output.textContent = b.output
-          output.scrollTop = atEnd ? output.scrollHeight : top
+          output.scrollTop = top ?? output.scrollHeight
         }
       } catch (e) {
         if (version === dialogVersion) showError(dialog, e)
@@ -1247,14 +1266,20 @@ function updateRecords(changes) {
   }
 }
 async function taskAction(action, id) {
+  // A hash change can precede its event. Never act on the previous task.
+  if (location.hash.startsWith('#tasks/') && location.hash !== '#tasks/' + id) return openLinkedTask()
+  const output = $('#output', dialog)
   const version = ++dialogVersion
   clearTimeout(modalTimer)
   const controls = all('footer button:not([data-act=close])', dialog)
   controls.forEach((el) => (el.disabled = true))
   try {
-    const v = await api('tasks/' + id + '/' + action, {})
+    let v = await api('tasks/' + id + '/' + action, {})
+    // A cancel acknowledgment contains only metadata, even on a retry.
+    if (action === 'cancel' && version === dialogVersion)
+      v = await api('tasks/' + id).catch(() => v)
     updateRecords([v])
-    if (version === dialogVersion) await displayDetail(v)
+    if (version === dialogVersion) await displayDetail(v, output)
   } catch (err) {
     if (version !== dialogVersion) return
     // Another tab may already have handled the request. Resume polling
@@ -1263,7 +1288,7 @@ async function taskAction(action, id) {
     if (version !== dialogVersion) return
     if (latest) {
       updateRecords([latest])
-      await displayDetail(latest)
+      await displayDetail(latest, output)
     }
     showError(dialog, err)
   } finally {
