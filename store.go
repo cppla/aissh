@@ -56,6 +56,9 @@ type App struct {
 	vault       cipher.AEAD
 	dir, origin string
 	cloud       *Host
+	manager     cloudControl
+	channels    string
+	workspaceMu sync.Mutex
 
 	authMu   sync.Mutex
 	sessions map[string]*session
@@ -141,6 +144,7 @@ func newApp(dir, origin string) (app *App, err error) {
 		return nil, err
 	}
 	a := &App{db: db, vault: vault, dir: dir, origin: origin, sessions: make(map[string]*session), failures: make(map[string][]time.Time), running: make(map[int64]func()), workers: make(chan struct{}, 8)}
+	a.channels = channelsDir
 	var check []byte
 	err = db.QueryRow("SELECT v FROM settings WHERE k='keycheck'").Scan(&check)
 	if err == sql.ErrNoRows {

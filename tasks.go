@@ -17,7 +17,7 @@ import (
 )
 
 type TaskSpec struct {
-	Target    string `json:"target" jsonschema:"Authorized target ID from list_hosts. Use cloud for CloudShell."`
+	Target    string `json:"target" jsonschema:"Exact authorized ID from list_hosts. Only the default CloudShell uses cloud. Check workspace state and expiration first."`
 	Command   string `json:"command" jsonschema:"Single shell invocation. No secrets. Runs in a new SSH session."`
 	Timeout   int    `json:"timeout,omitempty" jsonschema:"Timeout in seconds (default 900, max 86400)."`
 	RequestID string `json:"request_id,omitempty" jsonschema:"Reuse this unique key when retrying an identical submission."`
@@ -277,6 +277,11 @@ func (a *App) run(parent context.Context, v Event) {
 	if e != nil {
 		result(e)
 		return
+	}
+	if h.Workspace != nil && h.Workspace.Expires > 0 {
+		var end context.CancelFunc
+		ctx, end = context.WithDeadline(ctx, time.UnixMilli(h.Workspace.Expires))
+		defer end()
 	}
 	cmd, e := a.taskCommand(v.ID)
 	if e != nil {

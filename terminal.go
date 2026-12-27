@@ -217,6 +217,11 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 	ws.SetReadLimit(256 * 1024)
 	ctx, cancel := context.WithCancel(u.Session.ctx)
 	defer cancel()
+	if h.Workspace != nil && h.Workspace.Expires > 0 {
+		var end context.CancelFunc
+		ctx, end = context.WithDeadline(ctx, time.UnixMilli(h.Workspace.Expires))
+		defer end()
+	}
 	write := func(t websocket.MessageType, b []byte) error {
 		timeout, stop := context.WithTimeout(ctx, 10*time.Second)
 		defer stop()

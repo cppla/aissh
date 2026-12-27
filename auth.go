@@ -275,6 +275,8 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 		}
 		slices.Sort(in.Hosts)
 		in.Hosts = slices.Compact(in.Hosts)
+		a.tasksMu.Lock()
+		defer a.tasksMu.Unlock()
 		for _, id := range in.Hosts {
 			if _, err := a.host(id); err != nil {
 				return err

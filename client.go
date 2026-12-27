@@ -30,6 +30,8 @@ func usage() {
 	fmt.Print(`AiSSH · 自托管 SSH 工作台
 
   aissh serve                              启动 Web 服务
+  aissh manager                            启动工作空间管理服务（容器专用）
+  aissh cloud                              启动 CloudShell 环境（容器专用）
   aissh setup-code                         查看一次性初始化码
   aissh login https://ssh.example.com      通过安全提示保存用户令牌
   aissh hosts                              列出授权目标

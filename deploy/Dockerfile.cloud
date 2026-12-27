@@ -1,8 +1,0 @@
-FROM alpine:3.23
-RUN apk add --no-cache openssh-server openssh-keygen bash coreutils curl git python3 less nano procps ca-certificates && \
-    adduser -D -u 1000 -s /bin/bash shell && passwd -d shell && mkdir -p /run/sshd /keys /bridge && \
-    printf '%s\n' 'export PS1="\[\e[1;32m\]shell@cloud\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\$ "' > /home/shell/.bashrc && \
-    chown shell:shell /home/shell/.bashrc
-COPY deploy/cloud-entry.sh /usr/local/bin/cloud-entry
-COPY deploy/sshd_config /etc/ssh/sshd_config
-ENTRYPOINT ["/bin/sh", "/usr/local/bin/cloud-entry"]

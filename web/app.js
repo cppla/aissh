@@ -42,6 +42,10 @@ let toastTimer,
   requestNumber = 0,
   modalTimer,
   activeTarget = '',
+  spaceLimit = 0,
+  spaceVersion = 0,
+  spaceRefreshPending = false,
+  serverOffset = 0,
   oldCounts = {}
 const kinds = {
   task: '后台任务',
@@ -50,6 +54,7 @@ const kinds = {
   ssh: 'SSH 登录',
   login: '网页登录',
   host: '主机管理',
+  workspace: 'CloudShell 管理',
   access: '授权与审批',
 }
 const states = {
@@ -85,7 +90,13 @@ const options = (items, value) =>
   Object.entries(items)
     .map(([id, name]) => `<option value="${h(id)}" ${id === value ? 'selected' : ''}>${h(name)}</option>`)
     .join('')
-const hostOptions = (value) => options(Object.fromEntries(hosts.map((h) => [h.id, h.name])), value)
+const hostOptions = (value, runnable = false) =>
+  hosts
+    .map(
+      (x) =>
+        `<option value="${h(x.id)}" ${x.id === value ? 'selected' : ''} ${runnable && !ready(x) ? 'disabled' : ''}>${h(x.name)}${runnable && !ready(x) ? '（不可用）' : ''}</option>`,
+    )
+    .join('')
 const field = (name, content, extra = '') =>
   `<label class="field"><span>${h(name)}</span>${content}${extra}</label>`
 const info = (text, icon = 'ShieldCheck') => `<div class="note">${i(icon, 16)}<div>${text}</div></div>`
@@ -234,6 +245,9 @@ function logoutUI() {
   dismiss()
   disposeAll()
   hosts = []
+  spaceVersion++
+  spaceRefreshPending = false
+  spaceLimit = 0
   records = []
   page = 'terminal'
   oldCounts = {}
@@ -241,7 +255,10 @@ function logoutUI() {
   loginView(false)
 }
 async function workspace() {
-  hosts = await api('hosts')
+  const [allHosts, cloud] = await Promise.all([api('hosts'), api('workspaces')])
+  hosts = allHosts
+  spaceLimit = cloud.enabled ? cloud.limit : 0
+  serverOffset = cloud.now - Date.now()
   loggedIn = true
   root.innerHTML = `<div class="shell">
   <header class="top"><div class="identity">${logo}${ib('PanelLeft', '展开或收起主机栏', 'sidebar')}</div>
@@ -254,7 +271,7 @@ async function workspace() {
   <div class="user"><button class="jump" data-act="palette">${i('Search', 15)}<span>快速连接</span><kbd>⌘ K</kbd></button>
   <button class="avatar" data-act="settings" title="账户与设置" aria-label="账户与设置">${i('User', 18)}</button></div>
   </header>
-  <div class="terminal-page"><aside id="sidebar"><div class="side-head">工作空间</div><div id="cloud"></div>
+  <div class="terminal-page"><aside id="sidebar"><div class="side-head space-head">工作空间${spaceLimit ? `<button data-act="newspace" title="新建 CloudShell" aria-label="新建 CloudShell">${i('Plus', 15)}新建</button>` : ''}</div><div id="cloud"></div>
    <div class="side-head hosts-label">主机 <span id="total"></span>${ib('Plus', '添加主机', 'addhost')}</div>
    <div id="hostlist"></div>
    <div class="side-foot">${btn('Plus', '添加主机', 'addhost', '', 'outline')}</div></aside>
@@ -270,7 +287,10 @@ async function workspace() {
   updateCounts()
   clearInterval(poll)
   poll = setInterval(() => {
-    if (!document.hidden && loggedIn) updateCounts()
+    if (!document.hidden && loggedIn) {
+      updateCounts()
+      if (spaceLimit && !spaceRefreshPending) syncSpaces().catch(() => {})
+    }
   }, 3500)
 }
 async function updateCounts() {
@@ -312,21 +332,34 @@ export function currentHost(id) {
 }
 function hostRow(x) {
   const cloud = x.id === 'cloud'
+  if (x.workspace) {
+    const label = spaceLabel(x.workspace)
+    return `<div data-host="${h(x.id)}" class="host cloud managed ${x.id === activeTarget ? 'current' : ''}">
+      <button class="host-main" data-act="connect" data-id="${h(x.id)}" title="${h(x.name + ' · ' + label)}">
+      <span class="cloud-glyph ${ready(x) ? 'online' : ''}">${i(x.workspace.expires ? 'Clock3' : 'Cloud', 18)}<b></b></span>
+      <span>${h(x.name)}<small>${h(label)}</small></span></button>
+      ${ib('Ellipsis', '管理 ' + x.name, 'managespace', x.id)}</div>`
+  }
   return `<div data-host="${h(x.id)}" class="host ${cloud ? 'cloud' : ''} ${x.id === activeTarget ? 'current' : ''}">
  <button class="host-main" data-act="connect" data-id="${h(x.id)}" title="${h(x.user + '@' + x.address + ':' + x.port)}">
- ${i(cloud ? 'Cloud' : 'Server', cloud ? 19 : 16)}<span>${h(x.name)}${cloud ? '' : `<small>${h(x.user)}@${h(x.address)}</small>`}</span></button>
+ ${i(cloud ? 'Cloud' : 'Server', cloud ? 19 : 16)}<span>${h(x.name)}${cloud ? '<small>默认空间</small>' : `<small>${h(x.user)}@${h(x.address)}</small>`}</span></button>
  ${cloud ? '' : ib('Ellipsis', '编辑主机', 'edithost', x.id)}</div>`
 }
-function renderHosts() {
+function renderSpaces() {
   const cloud = findHost('cloud')
-  $('#cloud').innerHTML = cloud ? hostRow(cloud) : '<div class="host-hint">未配置 CloudShell</div>'
+  const html = (cloud ? hostRow(cloud) : '') + spaces().map(hostRow).join('')
+  $('#cloud').innerHTML = html || '<div class="host-hint">未配置 CloudShell</div>'
+}
+function renderHosts() {
+  renderSpaces()
   const groups = new Map()
-  for (const x of hosts.filter((x) => x.id !== 'cloud')) {
+  const remote = hosts.filter((x) => x.id !== 'cloud' && !x.workspace)
+  for (const x of remote) {
     const g = groupName(x.group)
     if (!groups.has(g)) groups.set(g, [])
     groups.get(g).push(x)
   }
-  $('#total').textContent = hosts.length - Number(!!cloud)
+  $('#total').textContent = remote.length
   $('#hostlist').innerHTML =
     [...groups]
       .map(
@@ -337,7 +370,9 @@ function renderHosts() {
     `<div class="no-hosts">${i('Server', 24)}<p>还没有主机</p><small>添加后可在这里快速连接</small></div>`
 }
 function connect(id, fresh = false) {
-  if (!findHost(id)) return
+  const host = findHost(id)
+  if (!host) return
+  if (!ready(host)) return manageSpace(id)
   if (dialog.open) dismiss()
   go('terminal')
   const old = tabs.find((t) => t.host.id === id && t.state !== 'closed')
@@ -345,7 +380,7 @@ function connect(id, fresh = false) {
     activate(old.uid)
     return
   }
-  openTerminal(findHost(id))
+  openTerminal(host)
 }
 function palette() {
   modal(
@@ -362,9 +397,11 @@ function palette() {
       found
         .map(
           (x) =>
-            `<button data-act="newtab" data-id="${h(x.id)}">${i(x.id === 'cloud' ? 'Cloud' : 'Server')}<strong>${h(x.name)}</strong><small>${h(x.id === 'cloud' ? '独立工作空间' : x.user + '@' + x.address)}</small>${i('ArrowRight', 15)}</button>`,
+            `<button data-act="newtab" data-id="${h(x.id)}">${i(x.id === 'cloud' || x.workspace ? 'Cloud' : 'Server')}<strong>${h(x.name)}</strong><small>${h(x.workspace ? spaceLabel(x.workspace) : x.id === 'cloud' ? '默认空间' : x.user + '@' + x.address)}</small>${i('ArrowRight', 15)}</button>`,
         )
-        .join('') + btn('Plus', '添加主机', 'addhost')
+        .join('') +
+      (spaceLimit ? btn('Cloud', '新建 CloudShell', 'newspace') : '') +
+      btn('Plus', '添加主机', 'addhost')
   }
   input.oninput = draw
   input.onkeydown = (e) => {
@@ -372,6 +409,209 @@ function palette() {
   }
   draw()
   input.focus()
+}
+
+const spaceStates = {
+  running: '运行中',
+  stopped: '已停止',
+  creating: '创建中',
+  updating: '处理中',
+  missing: '容器缺失',
+  deleting: '清理中',
+  error: '未就绪',
+}
+const spaces = () => hosts.filter((x) => x.workspace)
+const remaining = (s) => Math.ceil((s.expires - Date.now() - serverOffset) / 60000)
+const ready = (x) =>
+  !!x &&
+  (!x.workspace || (x.workspace.state === 'running' && (!x.workspace.expires || remaining(x.workspace) > 0)))
+function spaceLabel(s) {
+  if (s.expires && remaining(s) <= 0) return '已到期 · 清理中'
+  const mode = s.expires ? '临时' : '持久'
+  if (s.state !== 'running') return mode + ' · ' + (spaceStates[s.state] || '未知状态')
+  if (!s.expires) return mode + ' · ' + (s.network ? '允许联网' : '网络关闭')
+  const minutes = remaining(s)
+  const time =
+    minutes <= 60 ? minutes + ' 分钟' : Math.floor(minutes / 60) + ' 小时 ' + (minutes % 60) + ' 分'
+  return mode + ' · 剩余 ' + time
+}
+async function syncSpaces() {
+  const seq = ++spaceVersion
+  spaceRefreshPending = true
+  const data = await api('workspaces').finally(() => {
+    if (seq === spaceVersion) spaceRefreshPending = false
+  })
+  if (seq !== spaceVersion || !loggedIn) return
+  serverOffset = data.now - Date.now()
+  const before = spaces()
+  const changed = JSON.stringify(before) !== JSON.stringify(data.items)
+  const old = before.map((x) => x.id)
+  const removed = old.filter((id) => !data.items.some((x) => x.id === id))
+  hosts = [...hosts.filter((x) => !x.workspace), ...data.items]
+  if (changed) {
+    for (const t of [...tabs]) {
+      if (!t.host.workspace) continue
+      if (removed.includes(t.host.id)) closeTab(t.uid)
+      else t.host = findHost(t.host.id)
+    }
+    if (page === 'tokens' && !dialog.open) await tokensPage()
+    if (page === 'tasks' || page === 'events') {
+      const el = $('#target')
+      if (el) {
+        const id = el.value
+        el.innerHTML = '<option value="">全部目标</option>' + hostOptions(id)
+        if (id && !findHost(id)) el.add(new Option('已移除的目标', id, true, true))
+      }
+    }
+  }
+  if (!loggedIn) return
+  if (changed) {
+    renderSpaces()
+    $('#cloud .current')?.scrollIntoView({ block: 'nearest' })
+  }
+  for (const x of data.items) {
+    const sub = $('#cloud [data-host="' + x.id + '"] small')
+    if (sub) {
+      const label = spaceLabel(x.workspace)
+      sub.textContent = label
+      sub.closest('button').title = x.name + ' · ' + label
+    }
+  }
+  const modalID = $('.space-summary', dialog)?.dataset.space
+  if (modalID && removed.includes(modalID)) dismiss()
+  else if (
+    modalID &&
+    changed &&
+    findHost(modalID)?.workspace?.state !== before.find((x) => x.id === modalID)?.workspace?.state
+  )
+    manageSpace(modalID)
+  if (before.some((x) => removed.includes(x.id) && x.workspace.expires && remaining(x.workspace) <= 0)) {
+    toast('临时 CloudShell 已到期，文件已清理')
+  }
+}
+function newSpace() {
+  if (!spaceLimit) return toast('未启用 CloudShell 管理服务')
+  if (spaces().length >= spaceLimit)
+    return toast('已达到 ' + spaceLimit + ' 个空间的上限，请先删除不再使用的空间')
+  formModal(
+    '新建 CloudShell',
+    `
+    ${field('空间名称', '<input name="name" required maxlength="40" autocomplete="off" placeholder="例如 Codex 开发环境">')}
+    <div class="space-types cols" role="radiogroup" aria-label="保留方式">
+      <label><input type="radio" name="mode" value="persistent" checked>${i('HardDrive', 18)}<strong>持久</strong><small>保留文件，直至手动删除</small></label>
+      <label><input type="radio" name="mode" value="temporary">${i('Clock3', 18)}<strong>临时</strong><small>到期后自动删除所有文件</small></label>
+    </div>
+    <div id="ttl" hidden>${field('保留时长', `<select name="ttlMinutes">${options({ 5: '5 分钟', 15: '15 分钟', 30: '30 分钟', 60: '1 小时', 240: '4 小时', 720: '12 小时', 1440: '1 天', 4320: '3 天', 10080: '7 天' }, '60')}</select>`)}</div>
+    <div class="cols">
+      ${field('CPU 上限', '<select name="cpu"><option value="0.5">0.5 核</option><option value="1" selected>1 核</option><option value="1.5">1.5 核</option><option value="2">2 核</option><option value="4">4 核</option></select>')}
+      ${field('内存上限', `<select name="memory">${options({ 256: '256 MiB', 512: '512 MiB', 768: '768 MiB', 1024: '1 GiB', 2048: '2 GiB', 4096: '4 GiB' }, '512')}</select>`)}
+    </div>
+    <label class="space-network"><input type="checkbox" name="network"><span>允许联网<small>开启后可访问互联网及服务器所在的内网。</small></span></label>
+    <div id="space-tip"></div>`,
+    '创建并打开',
+    async (data, form) => {
+      const submit = $('[type=submit]', form)
+      submit.textContent = '正在创建…'
+      try {
+        const x = await api('workspaces', {
+          name: data.name.trim(),
+          mode: data.mode,
+          ttlMinutes: data.mode === 'temporary' ? Number(data.ttlMinutes) : 0,
+          cpu: Number(data.cpu),
+          memory: Number(data.memory),
+          network: !!data.network,
+        })
+        await syncSpaces()
+        if (!form.isConnected) return
+        connect(x.id)
+        toast(x.name + ' 已创建')
+      } finally {
+        submit.textContent = '创建并打开'
+      }
+    },
+    'space-form',
+  )
+  const explain = () => {
+    const temp = $('[name=mode]:checked').value === 'temporary'
+    $('#ttl').hidden = !temp
+    $('#space-tip').innerHTML = temp
+      ? info('创建后开始计时，停止或重启不续期。到期将中断任务并删除文件，审计记录保留。', 'Clock3')
+      : info('独立容器和工作目录，重建保留 /home/shell。新空间需要单独授权给 AI。')
+  }
+  for (const el of all('[name=mode]')) el.onchange = explain
+  explain()
+  $('[name=name]').focus()
+}
+function manageSpace(id) {
+  const x = findHost(id)
+  if (!x?.workspace) return toast('工作空间不存在或已到期')
+  const s = x.workspace
+  const running = ready(x)
+  const expired = s.expires && remaining(s) <= 0
+  const busy = expired || ['updating', 'creating', 'deleting'].includes(s.state)
+  const control = (op, icon, label, cls = '') =>
+    `<button type="button" class="btn ${cls}" data-act="spaceaction" data-op="${op}" data-id="${h(id)}">${i(icon, 15)}${label}</button>`
+  modal(
+    '管理 CloudShell',
+    `<div class="body">
+    <div class="space-summary" data-space="${h(id)}"><div class="emptyicon">${i(s.expires ? 'Clock3' : 'Cloud', 23)}</div>
+      <div><h3>${h(x.name)}</h3><small>${s.expires ? '临时' : '持久'} · ${s.network ? '允许联网' : '网络关闭'}</small></div>
+      <span class="status ${running ? 'success' : ''}"><b></b>${expired ? '已到期' : spaceStates[s.state]}</span>
+    </div>
+    ${dl([['资源上限', s.cpu + ' 核 CPU · ' + s.memory + ' MiB'], ['工作目录', '/home/shell'], ['创建时间', date(s.created)], ...(s.expires ? [['到期时间', date(s.expires)]] : [])])}
+    <div class="space-id"><small>CLI / MCP 目标 ID</small><div class="code">${h(id)}${ib('Copy', '复制目标 ID', 'copycode')}</div></div>
+    ${s.expires ? info('到期时会中断所有任务并删除工作文件，审计记录保留。', 'Clock3') : ''}
+    ${s.state === 'missing' || s.state === 'error' ? info('请检查管理服务与数据卷，然后尝试重建。原工作目录会保留。', 'TriangleAlert') : ''}
+    ${
+      busy
+        ? ''
+        : `<div class="space-controls">
+      ${running ? control('stop', 'Power', '停止') + control('restart', 'RefreshCw', '重启') : ''}
+      ${control('rebuild', 'ListRestart', '重建')}
+      ${running ? btn('KeyRound', '授权 AI', 'spacetoken', id) : ''}
+    </div>`
+    }
+    ${errorBox}</div><footer>
+    ${!busy ? control('delete', 'Trash2', '删除', 'danger push') : ''}
+    ${btn('', '关闭', 'close')}
+    ${running ? btn('SquareTerminal', '打开终端', 'connect', id, 'primary') : !busy && s.state === 'stopped' ? control('start', 'Play', '启动并打开', 'primary') : ''}
+    </footer>`,
+    'space-detail',
+  )
+}
+async function spaceAction(id, op) {
+  const x = findHost(id)
+  if (!x?.workspace) return toast('工作空间不存在或已到期')
+  const remove = op === 'delete'
+  const run = async (confirm) => {
+    const path = 'workspaces/' + id
+    if (remove) await api(path, { confirm }, 'DELETE')
+    else await api(path + '/' + op, {})
+    for (const t of [...tabs]) if (t.host.id === id) closeTab(t.uid)
+    await syncSpaces()
+    if (!loggedIn) return
+    dismiss()
+    if (!remove && op !== 'stop') connect(id)
+    toast(
+      x.name + ' 已' + { start: '启动', stop: '停止', restart: '重启', rebuild: '重建', delete: '删除' }[op],
+    )
+  }
+  if (op === 'start') return run()
+  const label = { stop: '停止', restart: '重启', rebuild: '重建', delete: '删除' }[op]
+  const note = remove
+    ? '将永久删除容器和所有工作文件，撤销该空间的 AI 授权。此操作无法撤销，历史审计记录会保留。'
+    : op === 'rebuild'
+      ? '将从当前镜像重新创建容器。/home/shell 下的文件、空间 ID 和 AI 授权会保留。'
+      : '工作目录会保留。' + (x.workspace.expires ? '临时空间的到期时间不变。' : '')
+  formModal(
+    label + ' CloudShell',
+    `
+     <p class="explain">确定${label}「${h(x.name)}」吗？这会断开该空间的终端连接。${note}</p>
+     ${remove ? field('输入完整的空间名称确认删除', '<input name="confirm" required autocomplete="off" placeholder="' + h(x.name) + '">') : ''}`,
+    remove ? '永久删除' : '确认' + label,
+    async (data) => run(data.confirm),
+    'compact' + (remove ? ' danger-confirm' : ''),
+  )
 }
 
 function hostForm(id) {
@@ -469,13 +709,18 @@ function taskForm(previous) {
     hostForm('')
     return
   }
-  const target = previous?.target || activeTarget || hosts[0].id
+  const target = previous?.target || activeTarget || hosts.find(ready)?.id
+  if (!target || !ready(findHost(target))) {
+    toast('目标不可用，请先启动 CloudShell 或选择其他主机')
+    return
+  }
   // Retrying a timed-out POST must never trigger a second execution.
   let requestID = crypto.randomUUID(),
     submitted = ''
   formModal(
     '后台执行',
-    `${field('执行目标', `<select name="target">${hostOptions(target)}</select>`)}
+    `${field('执行目标', `<select name="target">${hostOptions(target, true)}</select>`)}
+ <div id="task-expiry" hidden></div>
  ${field('命令', `<textarea name="command" class="cmd" rows="5" spellcheck="false" placeholder="例如 df -h" required>${h(previous?.detail || '')}</textarea>`)}
  ${field('超时时间', `<select name="timeout">${options({ 60: '1 分钟', 900: '15 分钟', 3600: '1 小时', 21600: '6 小时', 86400: '24 小时' }, String(previous?.timeout || 900))}</select>`)}
  ${info('在独立 SSH 会话中执行，关闭浏览器不影响任务。不继承终端的当前目录和环境变量。请勿把密钥或密码写进命令。', 'Clock3')}`,
@@ -494,6 +739,17 @@ function taskForm(previous) {
       await showDetail(v.id)
     },
   )
+  const select = $('[name=target]')
+  select.onchange = () => {
+    const expires = findHost(select.value)?.workspace?.expires
+    $('#task-expiry').hidden = !expires
+    if (expires)
+      $('#task-expiry').innerHTML = info(
+        '临时空间将于 ' + date(expires) + ' 到期，届时未完成的任务也会中断。',
+        'Clock3',
+      )
+  }
+  select.onchange()
   $('[name=command]').focus()
 }
 function pageTitle(title, desc, actions = '') {
@@ -635,7 +891,7 @@ async function tokensPage() {
  <p>也可直接用 CLI 运行 <code>aissh hosts</code>。多个令牌可通过 AISSH_PROFILE 使用不同配置文件。</p>
  </div></section>`
 }
-function newToken() {
+function newToken(selected = '') {
   if (!hosts.length) {
     toast('请先添加主机或配置 CloudShell')
     return
@@ -646,7 +902,7 @@ function newToken() {
  <div class="cols">${field('令牌名称', '<input name="name" required maxlength="64" placeholder="例如 Codex">')}
  ${field('有效期', `<select name="days">${options({ 1: '1 天', 7: '7 天', 30: '30 天', 90: '90 天', 365: '1 年' }, '30')}</select>`)}</div>
  <div class="section-label">授权目标</div>
- <div class="checks">${hosts.map((x) => `<label><input name="targets" type="checkbox" value="${h(x.id)}">${h(x.name)}</label>`).join('')}</div>
+ <div class="checks">${hosts.map((x) => `<label><input name="targets" type="checkbox" value="${h(x.id)}" ${x.id === selected ? 'checked' : ''} ${ready(x) ? '' : 'disabled'}>${h(x.name)}${!ready(x) ? '（不可用）' : x.workspace?.expires ? '（临时）' : ''}</label>`).join('')}</div>
  ${field('执行权限', `<select name="mode"><option value="review">逐次审批（推荐）</option><option value="auto">自动执行</option></select>`)}
  <div id="warning"></div>`,
     '创建令牌',
@@ -740,7 +996,9 @@ const actions = {
   copycode: async (_, el) => {
     if (await copy(el.parentNode.textContent.trim())) {
       el.innerHTML = i('Check')
-      setTimeout(() => { if (el.isConnected) el.innerHTML = i('Copy') }, 1400)
+      setTimeout(() => {
+        if (el.isConnected) el.innerHTML = i('Copy')
+      }, 1400)
     }
   },
   sidebar: () => {
@@ -748,6 +1006,10 @@ const actions = {
     $('.shell').classList.toggle(innerWidth <= 820 ? 'mobile-open' : 'collapsed')
   },
   palette,
+  newspace: newSpace,
+  managespace: manageSpace,
+  spaceaction: (id, button) => spaceAction(id, button.dataset.op),
+  spacetoken: (id) => newToken(id),
   connect: (id) => connect(id),
   newtab: (id) => connect(id, true),
   activate,

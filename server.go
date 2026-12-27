@@ -111,6 +111,10 @@ func (a *App) router() http.Handler {
 	admin("POST /api/hosts", a.saveHost)
 	admin("POST /api/hosts/fingerprint", a.saveHost)
 	admin("DELETE /api/hosts/{id}", a.removeHost)
+	admin("GET /api/workspaces", a.listWorkspaces)
+	admin("POST /api/workspaces", a.createWorkspace)
+	admin("POST /api/workspaces/{id}/{action}", a.workspaceAction)
+	admin("DELETE /api/workspaces/{id}", a.workspaceAction)
 	admin("GET /api/terminal/{id}", a.terminal)
 	authenticated("POST /api/tasks", a.submit)
 	authenticated("POST /api/tasks/{id}/{action}", a.taskAction)
@@ -257,6 +261,10 @@ func serve(dir string) error {
 	s := &http.Server{Addr: addr, Handler: a.router(), ReadHeaderTimeout: 8 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16384}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if path := os.Getenv("AISSH_MANAGER_SOCKET"); path != "" {
+		a.manager = localManager{socketClient(path)}
+		a.jobs.Go(func() { a.monitorWorkspaces(ctx) })
+	}
 	done := make(chan error, 1)
 	go func() { done <- s.ListenAndServe() }()
 	log.Printf("AiSSH listening on %s", addr)
@@ -290,6 +298,17 @@ func main() {
 		return
 	}
 	switch args[0] {
+	case "cloud":
+		// Replace the launcher so sshd receives container stop signals directly.
+		if len(args) != 1 || os.Geteuid() != 0 {
+			e = errors.New("cloud 仅用于启动 CloudShell 容器，请通过 Docker Compose 运行")
+		} else {
+			e = syscall.Exec("/bin/sh", []string{"sh", "/usr/local/bin/cloud-entry"}, os.Environ())
+		}
+	case "manager":
+		e = serveManager()
+	case "manager-health":
+		e = managerHealth()
 	case "serve":
 		e = serve(dir)
 	case "setup-code":

@@ -20,15 +20,17 @@ import (
 )
 
 type Host struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Address     string `json:"address"`
-	Port        int    `json:"port"`
-	User        string `json:"user"`
-	Group       string `json:"group"`
-	Auth        string `json:"auth"`
-	Fingerprint string `json:"fingerprint"`
+	ID          string     `json:"id"`
+	Name        string     `json:"name"`
+	Address     string     `json:"address"`
+	Port        int        `json:"port"`
+	User        string     `json:"user"`
+	Group       string     `json:"group"`
+	Auth        string     `json:"auth"`
+	Fingerprint string     `json:"fingerprint"`
+	Workspace   *workspace `json:"workspace,omitempty"`
 	secret      credential
+	socket      string
 }
 type credential struct {
 	Secret     string `json:"secret"`
@@ -36,6 +38,9 @@ type credential struct {
 }
 
 func (h Host) label() string {
+	if h.Workspace != nil {
+		return h.Name + " · " + h.ID
+	}
 	if h.Address == "" {
 		return h.Name
 	}
@@ -84,6 +89,14 @@ func (a *App) loadCloud(dir, addr string) error {
 	if e != nil {
 		return e
 	}
+	h := Host{ID: "cloud", Name: "CloudShell", Address: host, Port: port, User: "shell", Auth: "key"}
+	if e = h.readIdentity(dir); e != nil {
+		return e
+	}
+	a.cloud = &h
+	return nil
+}
+func (h *Host) readIdentity(dir string) error {
 	pin, e := os.ReadFile(filepath.Join(dir, "host.pub"))
 	if e != nil {
 		return e
@@ -96,11 +109,15 @@ func (a *App) loadCloud(dir, addr string) error {
 	if e != nil {
 		return e
 	}
-	h := Host{ID: "cloud", Name: "CloudShell", Address: host, Port: port, User: "shell", Auth: "key", Fingerprint: ssh.FingerprintSHA256(key), secret: credential{Secret: string(raw)}}
+	fingerprint := ssh.FingerprintSHA256(key)
+	if h.Fingerprint != "" && h.Fingerprint != fingerprint {
+		return fail(409, "CloudShell 主机指纹已变化，连接已中止")
+	}
+	h.Fingerprint = fingerprint
+	h.secret = credential{Secret: string(raw)}
 	if _, e = h.method(); e != nil {
 		return e
 	}
-	a.cloud = &h
 	return nil
 }
 func (a *App) host(id string) (Host, error) {
@@ -117,6 +134,19 @@ func (a *App) host(id string) (Host, error) {
 		return h, e
 	}
 	if e = json.Unmarshal(data, &h); e != nil {
+		return h, e
+	}
+	if h.Workspace != nil {
+		if !workspaceID.MatchString(id) || id != h.ID || a.manager == nil {
+			return h, fail(503, "工作空间未配置")
+		}
+		if h.Workspace.expired() {
+			return h, fail(410, "临时 CloudShell 已到期")
+		}
+		if h.Workspace.State != "running" || h.Fingerprint == "" {
+			return h, fail(409, "请先在网页启动 CloudShell")
+		}
+		e = h.workspaceIdentity(a.channels)
 		return h, e
 	}
 	plain, e := a.open("host:"+id, sec)
@@ -145,7 +175,7 @@ func (a *App) hosts(u Actor) ([]Host, error) {
 		if e = json.Unmarshal(b, &h); e != nil {
 			return nil, e
 		}
-		if u.allows(h.ID) {
+		if u.allows(h.ID) && (u.Admin || h.Workspace == nil || !h.Workspace.expired() && h.Workspace.State != "deleting") {
 			list = append(list, h)
 		}
 	}
@@ -177,7 +207,11 @@ func connectSSH(ctx context.Context, h Host, enroll bool) (*ssh.Client, string, 
 		cfg.Auth = []ssh.AuthMethod{method}
 	}
 	dial := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 25 * time.Second}
-	conn, e := dial.DialContext(ctx, "tcp", h.addr())
+	network, address := "tcp", h.addr()
+	if h.socket != "" {
+		network, address = "unix", h.socket
+	}
+	conn, e := dial.DialContext(ctx, network, address)
 	if e != nil {
 		return nil, "", fail(502, "SSH 连接失败，请检查地址、端口和网络")
 	}
@@ -228,7 +262,7 @@ func (a *App) saveHost(w http.ResponseWriter, r *http.Request, u Actor) error {
 	h.Group = strings.TrimSpace(h.Group)
 	h.Address = strings.TrimSpace(h.Address)
 	h.User = strings.TrimSpace(h.User)
-	if !h.valid() {
+	if !h.valid() || h.Workspace != nil || workspaceID.MatchString(h.ID) {
 		return fail(400, "请检查名称、地址、端口和 SSH 用户名，CloudShell 为保留名称")
 	}
 	if r.URL.Path == "/api/hosts/fingerprint" {
@@ -280,6 +314,9 @@ func (a *App) saveHost(w http.ResponseWriter, r *http.Request, u Actor) error {
 	return reply(w, h)
 }
 func (a *App) removeHost(w http.ResponseWriter, r *http.Request, u Actor) error {
+	if workspaceID.MatchString(r.PathValue("id")) {
+		return fail(400, "请在工作空间管理中删除 CloudShell")
+	}
 	h, e := a.host(r.PathValue("id"))
 	if e != nil {
 		return e

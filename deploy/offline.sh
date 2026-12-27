@@ -1,8 +1,19 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-docker compose version >/dev/null
+if ! docker compose version >/dev/null 2>&1; then
+  echo '需要 Docker Compose v2 或更新版本。请安装 Docker Compose 插件后重试。' >&2
+  exit 1
+fi
+version=$(docker version --format '{{.Server.APIVersion}}')
+if ! awk -v version="$version" 'BEGIN { split(version, v, "."); exit !(v[1] > 1 || (v[1] == 1 && v[2] >= 45)) }'; then
+  echo '多工作空间需要 Docker Engine 26 或更新版本（API 1.45）。' >&2
+  exit 1
+fi
+docker compose config --quiet
 docker image load -i images.tar
 docker compose up --no-build --pull never -d --wait
-echo 'AiSSH is listening on the server loopback interface.'
-echo 'Run docker compose exec aissh aissh setup-code for first use.'
+printf 'AiSSH 已启动，服务端地址为 http://%s/\n' "$(docker compose port aissh 8080)"
+if docker compose exec -T aissh test -e /data/setup-code; then
+  echo '首次使用请执行 docker compose exec aissh aissh setup-code 获取一次性初始化码。'
+fi

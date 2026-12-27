@@ -54,7 +54,7 @@ function status() {
   const online = t.state === 'open',
     lost = t.state === 'closed'
   bar.innerHTML = `<span class="connection ${t.state}"><b></b>${online ? '已连接' : lost ? '已断开' : '连接中'}</span>
- <span class="path">${h(t.host.user)}@${h(t.host.address)}:${t.host.port}</span>
+ <span class="path">${t.host.workspace ? h(t.host.name) + ' · ' + (t.host.workspace.network ? '允许联网' : '网络关闭') : h(t.host.user) + '@' + h(t.host.address) + ':' + t.host.port}</span>
  ${lost ? `<button data-act="reconnect" data-id="${t.uid}">${i('RefreshCw', 13)}重新连接</button>` : ''}
  <span class="spacer"></span>${t.record ? `<span class="audit-type" title="${t.tracked ? 'Bash 命令与终端输出' : '当前仅记录终端输出，后台任务始终逐条记录'}">${t.tracked ? 'Bash 命令' : '仅输出'} · ${t.limited ? '回放已满' : '回放'}</span>` : ''}${t.record ? `<button data-act="detail" title="查看终端记录" data-id="${h(t.record)}">${i('FileClock', 14)} 记录 #${h(t.record)}</button>` : ''}
  <span class="size">${t.term.cols} × ${t.term.rows}</span><span class="encoding">UTF-8</span>`
@@ -69,7 +69,7 @@ export function layout() {
   bar.innerHTML = tabs
     .map(
       (t) => `<div class="tab ${chosen === t.uid ? 'active' : ''}">
- <button data-act="activate" data-id="${t.uid}">${i(t.host.id === 'cloud' ? 'Cloud' : 'SquareTerminal', 16)}<span>${h(t.host.name)}</span><b class="dot ${t.state}"></b></button>
+ <button data-act="activate" data-id="${t.uid}">${i(t.host.id === 'cloud' || t.host.workspace ? 'Cloud' : 'SquareTerminal', 16)}<span>${h(t.host.name)}</span><b class="dot ${t.state}"></b></button>
  ${ib('X', '关闭终端', 'closetab', t.uid)}</div>`,
     )
     .join('')
@@ -112,13 +112,18 @@ export function clearTerminal() {
   }
 }
 function banner(t) {
-  if (t.host.id !== 'cloud') return
+  if (t.host.id !== 'cloud' && !t.host.workspace) return
   const lilac = '\x1b[38;2;179;157;255m',
     muted = '\x1b[38;2;155;161;183m',
     end = '\x1b[0m'
   t.term.writeln('')
-  t.term.writeln('  ' + lilac + '❯_   ' + end + '\x1b[1mAiSSH  ' + lilac + 'CloudShell' + end)
-  t.term.writeln('  ' + lilac + '     ' + muted + '/home/shell · 持久化目录' + end)
+  const label = t.host.workspace ? ' · ' + t.host.name.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, '') : ''
+  t.term.writeln('  ' + lilac + '❯_   ' + end + '\x1b[1mAiSSH  ' + lilac + 'CloudShell' + end + label)
+  const expires = t.host.workspace?.expires
+  const mode = expires
+    ? '临时目录 · ' + new Date(expires).toLocaleString('sv-SE') + ' 到期删除'
+    : '持久化目录'
+  t.term.writeln('  ' + lilac + '     ' + muted + '/home/shell · ' + mode + end)
   t.term.writeln('')
 }
 function attach(t) {

@@ -1,26 +1,30 @@
 #!/bin/sh
-# Create an architecture-specific bundle from this checkout (no volumes or .env).
+# Create a single-image bundle from this checkout (no volumes or .env).
 set -eu
 cd "$(dirname "$0")/.."
-docker compose -p aissh build
-arch=$(docker image inspect --format '{{.Architecture}}' aissh-aissh:latest)
-test "$arch" = "$(docker image inspect --format '{{.Architecture}}' aissh-cloud:latest)"
-case "$arch" in arm64|amd64) ;; *) echo "Unsupported architecture: $arch" >&2; exit 1;; esac
+if [ "$#" -gt 1 ]; then
+  echo 'Usage: sh deploy/pack.sh [amd64|arm64|armv7]' >&2
+  exit 1
+fi
+case "${1:-$(docker version --format '{{.Server.Arch}}')}" in
+  arm64|aarch64) arch=arm64; platform=linux/arm64 ;;
+  amd64|x86_64)  arch=amd64; platform=linux/amd64 ;;
+  armv7|arm/v7|armv7l) arch=armv7; platform=linux/arm/v7 ;;
+  *) echo 'Specify amd64, arm64 or armv7.' >&2; exit 1 ;;
+esac
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 dir="$stage/aissh"
 mkdir -p dist "$dir"
-web="aissh-offline-web:$arch"
-cloud="aissh-offline-cloud:$arch"
-docker tag aissh-aissh:latest "$web"
-docker tag aissh-cloud:latest "$cloud"
-docker image save "$web" "$cloud" -o "$dir/images.tar"
-sed -e "s/^    build: \\.$/    image: $web/" \
-    -e "s/^    build:$/    image: $cloud/" \
-    -e '/^      context: /d' -e '/^      dockerfile: /d' compose.yaml > "$dir/compose.yaml"
+image="aissh-offline:$arch"
+sh deploy/image-compose.sh "$image" > "$dir/compose.yaml"
+docker compose -p aisshcheck -f "$dir/compose.yaml" config --quiet
+docker buildx build --platform "$platform" --tag "$image" \
+  --output "type=docker,dest=$dir/images.tar" .
 cp deploy/offline.sh "$dir/start.sh"
 cp deploy/OFFLINE.md "$dir/README.md"
 cp LICENSE web/vendor/*.LICENSE "$dir/"
 export COPYFILE_DISABLE=1 LC_ALL=C
-tar --format=ustar -C "$stage" -czf "dist/aissh-linux-$arch.tar.gz" aissh
+tar --format=ustar -C "$stage" -czf "$stage/archive.tar.gz" aissh
+mv "$stage/archive.tar.gz" "dist/aissh-linux-$arch.tar.gz"
 echo "dist/aissh-linux-$arch.tar.gz"

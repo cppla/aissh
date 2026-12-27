@@ -1,5 +1,4 @@
 Port 2222
-HostKey /keys/host
 PidFile /run/sshd.pid
 PermitRootLogin no
 PasswordAuthentication no
