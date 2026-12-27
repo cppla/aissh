@@ -222,7 +222,7 @@ func TestCLIRequestAndLongOutput(t *testing.T) {
 		}
 		switch r.Method + " " + r.URL.Path {
 		case "GET /api/tasks/12":
-			if err := json.NewEncoder(w).Encode(Event{ID: 12, Output: output}); err != nil {
+			if err := json.NewEncoder(w).Encode(Event{ID: 12, Kind: "task", Target: "cloud", State: "success", Output: output}); err != nil {
 				t.Error(err)
 			}
 		case "POST /api/tasks/12/cancel":
@@ -242,5 +242,66 @@ func TestCLIRequestAndLongOutput(t *testing.T) {
 	cancel()
 	if _, err := p.task(ctx, 12, false); !errors.Is(err, context.Canceled) {
 		t.Errorf("lost cancellation: %v", err)
+	}
+}
+
+func TestCLIValidateCommandLocally(t *testing.T) {
+	var calls atomic.Int32
+	p := cliServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		http.Error(w, "unexpected", http.StatusBadGateway)
+	})
+	for _, arg := range []TaskSpec{
+		{Target: "cloud", Command: "  "}, {Target: "", Command: "pwd"},
+		{Target: "cloud", Command: "pwd", Timeout: -4},
+		{Target: "cloud", Command: "pwd", RequestID: strings.Repeat("中", 34)},
+		{Target: "cloud", Command: "x\x00y"},
+		{Target: "cloud", Command: strings.Repeat("x", 16385)},
+		{Target: "cloud", Command: "\xff"},
+	} {
+		if _, e := p.run(t.Context(), arg); e == nil || strings.Contains(e.Error(), "无法确认") {
+			t.Errorf("invalid input gave a misleading result: %v", e)
+		}
+	}
+	for _, args := range [][]string{{"run", "cloud", "  "}, {"run", "cloud", "\x00"}, {"tasks", "-before", "-1"}} {
+		if command(args) == nil {
+			t.Fatal("expected local argument error")
+		}
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("%d requests from invalid commands", n)
+	}
+}
+
+func TestCLITaskResponseNeedsAState(t *testing.T) {
+	for _, body := range []string{`{"id":1}`, `{"id":1,"kind":"login","state":"success","target":"cloud"}`, `{"id":1,"kind":"task","state":"","target":"cloud"}`} {
+		p := cliServer(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, body) })
+		for _, cancel := range []bool{false, true} {
+			if _, err := p.task(t.Context(), 1, cancel); err == nil {
+				t.Errorf("accepted incomplete task %s", body)
+			}
+		}
+	}
+}
+
+func TestCLIRunDashPrefixedHostID(t *testing.T) {
+	// A base64url-encoded 12-byte host ID can start with one or two dashes.
+	for _, id := range []string{"-ABCDefghijklmn0", "--BCDefghijklmn0"} {
+		cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/hosts" {
+				_ = reply(w, []Host{{ID: id, Name: "test"}})
+				return
+			}
+			var spec TaskSpec
+			if r.Method != "POST" || r.URL.Path != "/api/tasks" || json.NewDecoder(r.Body).Decode(&spec) != nil || spec.Target != id || spec.Command != "pwd" || spec.Timeout != 33 {
+				t.Error("wrong task submitted")
+			}
+			writeError(w, fail(409, "fixture received"))
+		})
+		for _, args := range [][]string{{"run", "-timeout", "33", id, "pwd"}, {"run", "-timeout=33", "--", id, "pwd"}} {
+			if err := command(args); err == nil || err.Error() != "fixture received" {
+				t.Errorf("%v: %v", args, err)
+			}
+		}
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 type TaskSpec struct {
@@ -48,12 +49,13 @@ func (a *App) sameCommand(v Event, cmd string) (bool, error) {
 	return bytes.Equal(original, sum[:]), err
 }
 
-func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
-	var in TaskSpec
-	if e := decode(w, r, &in); e != nil {
-		return e
+// Reject invalid commands before the CLI or MCP adapter attempts an HTTP
+// submission. In particular JSON must not silently change invalid UTF-8.
+func (in *TaskSpec) validate() error {
+	if strings.TrimSpace(in.Target) == "" || !utf8.ValidString(in.Target) {
+		return fail(400, "请指定有效目标")
 	}
-	if strings.TrimSpace(in.Command) == "" || len(in.Command) > 16384 || strings.IndexFunc(in.Command, func(c rune) bool {
+	if !utf8.ValidString(in.Command) || strings.TrimSpace(in.Command) == "" || len(in.Command) > 16384 || strings.IndexFunc(in.Command, func(c rune) bool {
 		return c != '\n' && c != '\t' && (unicode.IsControl(c) || unicode.Is(unicode.Cf, c))
 	}) != -1 {
 		return fail(400, "请输入有效命令（不含隐藏控制字符，最长 16 KiB）")
@@ -61,8 +63,19 @@ func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
 	if in.Timeout == 0 {
 		in.Timeout = 900
 	}
-	if in.Timeout < 1 || in.Timeout > 86400 || len(in.RequestID) > 100 {
+	if in.Timeout < 1 || in.Timeout > 86400 || len(in.RequestID) > 100 || !utf8.ValidString(in.RequestID) {
 		return fail(400, "超时范围 1 至 86400 秒，请求标识最长 100 字节")
+	}
+	return nil
+}
+
+func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
+	var in TaskSpec
+	if e := decode(w, r, &in); e != nil {
+		return e
+	}
+	if err := in.validate(); err != nil {
+		return err
 	}
 	unlock := lockUntilReply(&a.tasksMu)
 	defer unlock()
