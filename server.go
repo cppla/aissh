@@ -111,6 +111,9 @@ func (a *App) router() http.Handler {
 	m.HandleFunc("POST /api/login", func(w http.ResponseWriter, r *http.Request) {
 		requestError(w, r, a.signIn(w, r))
 	})
+	m.HandleFunc("GET /api/doctor", func(w http.ResponseWriter, r *http.Request) {
+		requestError(w, r, a.doctorStatus(w, r))
+	})
 	admin := func(path string, fn endpoint) { m.HandleFunc(path, a.wrap(true, fn)) }
 	authenticated := func(path string, fn endpoint) { m.HandleFunc(path, a.wrap(false, fn)) }
 	admin("POST /api/logout", a.signOut)

@@ -30,16 +30,19 @@ type profile struct {
 func usage() {
 	fmt.Print(`AiSSH · 自托管 SSH 工作台
 
+  aissh doctor                             检查连接、授权和版本，不执行 SSH 命令
+  aissh version                            查看本机版本
   aissh standalone                         启动 HTTPS 与 CloudShell（镜像默认入口）
   aissh serve                              启动 Web 服务
   aissh manager                            启动工作空间管理服务（容器专用）
   aissh cloud                              启动 CloudShell 环境（容器专用）
   aissh setup-code                         查看一次性初始化码
   aissh login https://ssh.example.com      通过安全提示保存用户令牌
-  aissh hosts                              列出授权目标
+  aissh hosts [-q 关键词] [-group 分组]     查找授权目标
   aissh run [-no-wait] [-timeout 900] [-key KEY] <目标 ID 或名称> '命令'
                                            默认等 3 秒，-no-wait 立即返回
-  aissh tasks [-before ID]                 最近任务或指定编号之前的任务
+  aissh tasks [-target 目标] [-state 状态] [-q 关键词] [-before ID]
+                                           如 aissh tasks -state 失败
   aissh task [-tail 行数] [-before 位置] ID 查看状态、退出码与输出
   aissh cancel ID                          取消自己的任务
   aissh mcp                                启动本地 MCP stdio 适配器
@@ -177,39 +180,6 @@ func (p profile) reviewLink(v *Event) {
 	}
 }
 
-func validTaskResponse(v Event) bool {
-	if v.ID <= 0 || v.Kind != "task" || v.Target == "" {
-		return false
-	}
-	switch v.State {
-	case "pending", "queued", "running", "canceling", "success", "failed", "timeout", "interrupted", "rejected", "canceled":
-		return true
-	}
-	return false
-}
-
-func (p profile) tasks(ctx context.Context, before int64) ([]Event, error) {
-	path := "tasks"
-	if before < 0 {
-		return nil, errors.New("无效的分页位置")
-	}
-	if before > 0 {
-		path += "?before=" + strconv.FormatInt(before, 10)
-	}
-	var list []Event
-	if err := p.request(ctx, path, nil, &list); err != nil {
-		return nil, err
-	}
-	for i, v := range list {
-		if !validTaskResponse(v) || before > 0 && v.ID >= before {
-			return nil, errors.New("AiSSH 返回的任务列表不完整或顺序错误")
-		}
-		p.reviewLink(&list[i])
-		before = v.ID
-	}
-	return list, nil
-}
-
 func (p profile) requestTask(ctx context.Context, id int64, suffix string, in any) (taskPage, error) {
 	if id <= 0 {
 		return taskPage{}, errors.New("任务编号须为正整数")
@@ -297,7 +267,7 @@ func loadProfile() (profile, error) {
 		}
 		info, e := os.Stat(path)
 		if errors.Is(e, os.ErrNotExist) {
-			return p, errors.New("请先 aissh login，或指定 AISSH_URL 和 AISSH_TOKEN")
+			return p, errors.New("还没登录。请在网页「AI 接入」创建令牌，再执行 aissh login <工作台网址>")
 		}
 		if e != nil {
 			return p, e
@@ -331,30 +301,51 @@ func command(args []string) error {
 		usage()
 		return nil
 	}
-	var taskID, before int64
+	var taskID int64
+	var hosts hostQuery
+	var tasks taskQuery
 	var output outputQuery
 	var spec TaskSpec
 	switch args[0] {
+	case "version", "--version":
+		if len(args) != 1 {
+			return errors.New("用法: aissh version")
+		}
+		fmt.Println("AiSSH", appVersion)
+		return nil
+	case "doctor":
+		if len(args) != 1 {
+			return errors.New("用法: aissh doctor")
+		}
+		return doctor(context.Background(), os.Stdout)
 	case "login":
 		if len(args) != 2 {
 			return errors.New("用法: aissh login URL")
 		}
 		return login(args[1])
-	case "tasks":
-		flags := flag.NewFlagSet("tasks", flag.ContinueOnError)
-		flags.Int64Var(&before, "before", 0, "只列出此任务编号之前的记录")
+	case "hosts", "tasks":
+		flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
+		if args[0] == "hosts" {
+			flags.StringVar(&hosts.Query, "q", "", "搜索名称、地址、账号、分组或 ID")
+			flags.StringVar(&hosts.Group, "group", "", "完整分组名")
+		} else {
+			flags.Int64Var(&tasks.Before, "before", 0, "只列出此任务编号之前的记录")
+			flags.StringVar(&tasks.Target, "target", "", "完整目标 ID 或名称")
+			flags.StringVar(&tasks.State, "state", "", "任务状态，例如 失败、待审批、running")
+			flags.StringVar(&tasks.Query, "q", "", "搜索命令摘要或任务信息，例如 #123")
+		}
 		if err := flags.Parse(args[1:]); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				return nil
 			}
 			return err
 		}
-		if flags.NArg() != 0 || before < 0 {
-			return errors.New("用法: aissh tasks [-before ID]")
+		if flags.NArg() != 0 {
+			return fmt.Errorf("请用 aissh %s -q 关键词 搜索", args[0])
 		}
-	case "hosts", "mcp":
+	case "mcp":
 		if len(args) != 1 {
-			return fmt.Errorf("用法: aissh %s", args[0])
+			return errors.New("用法: aissh mcp")
 		}
 	case "task", "cancel":
 		argv := args[1:]
@@ -424,28 +415,15 @@ func command(args []string) error {
 	var out any
 	switch args[0] {
 	case "hosts":
-		out, e = p.hosts(ctx)
+		out, e = p.findHosts(ctx, hosts)
 	case "run":
-		hosts, err := p.hosts(ctx)
-		if err != nil {
-			return err
+		spec.Target, e = p.resolveTarget(ctx, spec.Target)
+		if e != nil {
+			return e
 		}
-		id := ""
-		for _, h := range hosts {
-			if h.ID == spec.Target || h.Name == spec.Target {
-				if id != "" && id != h.ID {
-					return errors.New("目标不唯一，请使用 ID")
-				}
-				id = h.ID
-			}
-		}
-		if id == "" {
-			return errors.New("目标不存在或未获授权")
-		}
-		spec.Target = id
 		out, e = p.run(ctx, spec)
 	case "tasks":
-		out, e = p.tasks(ctx, before)
+		out, e = p.tasks(ctx, tasks)
 	case "task", "cancel":
 		if output.Tail != 0 || output.Before != 0 {
 			output.ID = taskID

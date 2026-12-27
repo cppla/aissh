@@ -213,10 +213,14 @@ def check_mcp(token, target):
             assert len(text.encode()) < 18000
             return result["structuredContent"]
 
-        request("initialize", dict(protocolVersion="2025-06-18", capabilities={},
-                                   clientInfo=dict(name="smoke", version="1")))
+        init = request("initialize", dict(protocolVersion="2025-06-18", capabilities={},
+                                         clientInfo=dict(name="smoke", version="1")))
+        assert client(token, "version").strip() == "AiSSH " + init["serverInfo"]["version"]
         request("notifications/initialized", {})
+        assert len(request("tools/list", {})["tools"]) == 5
         assert [h["id"] for h in call("list_hosts")["hosts"]] == [target]
+        assert [h["id"] for h in call("list_hosts", query="DEV")["hosts"]] == [target]
+        assert call("list_hosts", query="Temporary")["hosts"] == []
         job = call("run_command", target=target, command="printf mcp-ok")
         assert job["source"] == "MCP" and job["target"] == target
 
@@ -249,6 +253,8 @@ def check_mcp(token, target):
             assert state == "canceling"
             time.sleep(.1)
         assert state == "canceled"
+        matches = call("list_tasks", target=target, state="canceled", query="exec sleep")
+        assert [t["id"] for t in matches["tasks"]] == [active]
         proc.stdin.close()
         assert proc.wait(timeout=10) == 0
         print("MCP task and cancel retries, UTF-8 output pages and history cursor passed.", flush=True)
@@ -358,6 +364,11 @@ done; echo isolated""") == "isolated"
     print("Persistent and temporary accounts, network policy and lifecycle passed.", flush=True)
     token = api("tokens", dict(name="CLI", hosts=[a], auto=True, days=1))["token"]
     limited = api("tokens", dict(name="Temp", hosts=[b], days=1))["token"]
+    for grant, mode in ((token, "自动执行"), (limited, "逐条审批")):
+        report = client(grant, "doctor")
+        assert "功能匹配" in report and mode in report and grant not in report
+    assert [x["id"] for x in json.loads(client(token, "hosts", "-q", "dev"))] == [a]
+    print("Read-only connection checks and scoped host filters passed.", flush=True)
     assert [x["id"] for x in json.loads(client(token, "hosts"))] == [a]
     ran = json.loads(client(token, "run", a, "printf cli-ok"))
     assert ran["source"] == "CLI"
@@ -377,6 +388,8 @@ done; echo isolated""") == "isolated"
     assert command(a, "cat ~/proof", token=token) == "dev"
     retry = json.loads(client(token, "cancel", str(canceled)))
     assert retry["id"] == canceled and retry["state"] == "canceled"
+    found = json.loads(client(token, "tasks", "-target", "Dev", "-state", "已取消", "-q", "#" + str(canceled)))
+    assert [v["id"] for v in found] == [canceled]
     assert command(remote, "echo ssh-after-recreate") == "ssh-after-recreate"
     assert api("tasks/" + str(ran["id"]), token=token)["output"] == "cli-ok"
     query = "?q=%23" + str(ran["id"])

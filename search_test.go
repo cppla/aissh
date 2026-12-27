@@ -1,0 +1,203 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func TestAgentHostSearchBeforePaging(t *testing.T) {
+	var hosts []Host
+	for i := range 180 {
+		group := "Dev"
+		if i%2 == 0 {
+			group = "Prod"
+		}
+		hosts = append(hosts, Host{ID: fmt.Sprintf("host-%03d", i), Name: fmt.Sprintf("新加坡-Web-%03d", i),
+			User: "Deployer", Group: group, Address: fmt.Sprintf("node-%03d.example", i), Fingerprint: "SHA256:" + strings.Repeat("x", 43)})
+	}
+	p := cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/api/hosts" {
+			t.Error("inventory search must not dispatch commands")
+		}
+		_ = reply(w, hosts)
+	})
+	in := hostQuery{Group: " prod ", Query: "新加坡-wEb"}
+	n, pages := 0, 0
+	for {
+		result, err := p.mcpHosts(t.Context(), in)
+		must(t, err)
+		pages++
+		if len(result.Hosts) == 0 || len(jsonBytes(result)) > 17<<10 {
+			t.Fatal("empty or oversized page")
+		}
+		for _, h := range result.Hosts {
+			if n*2 >= len(hosts) || h.ID != hosts[2*n].ID {
+				t.Fatal("unstable filtering or offset")
+			}
+			n++
+		}
+		if result.NextOffset == 0 {
+			break
+		}
+		if result.NextOffset != n {
+			t.Fatal("offset was applied before filtering")
+		}
+		in.Offset = result.NextOffset
+	}
+	if n != 90 || pages < 2 {
+		t.Fatalf("got %d matches in %d pages", n, pages)
+	}
+	for q, count := range map[string]int{"node-127.EXAMPLE": 1, "HOST-012": 1, "deployer": 180, "prod": 90, "missing": 0} {
+		list, err := p.findHosts(t.Context(), hostQuery{Query: q})
+		must(t, err)
+		if list == nil || len(list) != count {
+			t.Errorf("search %q returned %d hosts, want %d", q, len(list), count)
+		}
+	}
+	if _, err := p.resolveTarget(t.Context(), "新加坡-Web"); err == nil {
+		t.Fatal("partial search must not be used as an exact target")
+	}
+}
+
+func TestAgentTaskSearchBeforePaging(t *testing.T) {
+	s, _ := workspaceServer(t)
+	a, b := s.space("新加坡", 0), s.space("测试", 0)
+	var g grant
+	must(t, json.Unmarshal(s.call("POST", "tokens", object{"name": "Codex", "days": 1, "hosts": []string{a.ID, b.ID}}, "", 200), &g))
+	u, err := s.tokenActor(t.Context(), "id", g.ID)
+	must(t, err)
+	u.Source = "MCP"
+	other := s.grant(a.ID, false)
+	peer, err := s.tokenActor(t.Context(), "id", other.ID)
+	must(t, err)
+	tx, err := s.db.Begin()
+	must(t, err)
+	defer tx.Rollback()
+	const detail = "printf 'build + 7 & #5'"
+	id, err := insertEvent(tx, u, "task", a, detail, "failed", 0)
+	must(t, err)
+	for i := range 199 {
+		h, state := a, "success"
+		if i%2 == 0 {
+			h, state = b, "failed"
+		}
+		_, err = insertEvent(tx, u, "task", h, detail, state, 0)
+		must(t, err)
+	}
+	_, err = insertEvent(tx, peer, "task", a, detail, "failed", 0)
+	must(t, err)
+	must(t, tx.Commit())
+	var calls atomic.Int32
+	p := cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != "GET" {
+			t.Error("unexpected mutation")
+		}
+		s.handler.ServeHTTP(w, r)
+	})
+	p.Token, p.via = g.Token, "MCP"
+	in := taskQuery{State: "failed", Target: a.ID, Query: "build + 7 & #5"}
+	page, err := p.mcpTasks(t.Context(), in)
+	must(t, err)
+	if calls.Load() != 1 || len(page.Tasks) != 1 || page.Tasks[0].ID != id || page.NextBefore != 0 {
+		t.Fatal("the only match must be returned in one call")
+	}
+	in.Query = fmt.Sprintf("#%d", id)
+	in.State = "失败"
+	list, err := p.tasks(t.Context(), in)
+	must(t, err)
+	if len(list) != 1 || list[0].ID != id {
+		t.Fatal("exact ID filter failed")
+	}
+	in.Before = id
+	list, err = p.tasks(t.Context(), in)
+	must(t, err)
+	if list == nil || len(list) != 0 {
+		t.Fatal("before must exclude the specified ID")
+	}
+	p.via = "CLI"
+	list, err = p.tasks(t.Context(), taskQuery{Target: a.Name, State: "FAILED"})
+	must(t, err)
+	if len(list) != 1 || list[0].ID != id {
+		t.Fatal("CLI failed to resolve workspace name")
+	}
+	p.via = "MCP"
+	var count int
+	in = taskQuery{Target: b.ID, State: "failed"}
+	for {
+		page, err = p.mcpTasks(t.Context(), in)
+		must(t, err)
+		for _, v := range page.Tasks {
+			if v.Target != b.ID || v.State != "failed" || in.Before != 0 && v.ID >= in.Before {
+				t.Fatal("page lost filters or order")
+			}
+			count++
+		}
+		if page.NextBefore == 0 {
+			break
+		}
+		if page.NextBefore != page.Tasks[len(page.Tasks)-1].ID {
+			t.Fatal("incorrect cursor")
+		}
+		in.Before = page.NextBefore
+	}
+	if count != 100 {
+		t.Fatalf("missing results: %d", count)
+	}
+}
+
+func TestAgentFilterValidation(t *testing.T) {
+	var calls atomic.Int32
+	p := cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = reply(w, []Event{{ID: 1, Kind: "task", Target: "other", State: "success"}})
+	})
+	for _, args := range [][]string{{"tasks", "-state", "error"}, {"hosts", "-group", "  "}, {"tasks", "-q", strings.Repeat("大", 257)}, {"hosts", "-q", string([]byte{0xff})}, {"doctor", "extra"}, {"version", "extra"}} {
+		if err := command(args); err == nil {
+			t.Errorf("expected rejection for %s", args[0])
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatal("invalid search performed an HTTP request")
+	}
+	p.via = "MCP"
+	for _, in := range []taskQuery{{State: "pending"}, {Target: "cloud"}} {
+		if _, err := p.mcpTasks(t.Context(), in); err == nil {
+			t.Fatal("ignored filter was reported as a correct result")
+		}
+	}
+}
+
+// Early servers interpreted "#123" as literal text in a command. They can
+// still return a single authorized task by ID.
+func TestExactTaskSearch(t *testing.T) {
+	p := cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tasks":
+			_ = reply(w, []Event{{ID: 56, Kind: "task", Target: "cloud", State: "success", Detail: "echo '#42'"}})
+		case "/api/tasks/42":
+			_ = reply(w, Event{ID: 42, Kind: "task", Target: "cloud", State: "success", Output: "not part of a list"})
+		default:
+			writeError(w, fail(404, "找不到任务"))
+		}
+	})
+	p.via = "MCP"
+	result, err := p.mcpTasks(t.Context(), taskQuery{Query: "#42"})
+	must(t, err)
+	if len(result.Tasks) != 1 || result.Tasks[0].ID != 42 || result.Tasks[0].Output != "" {
+		t.Fatal("exact lookup included the wrong task or its output")
+	}
+	for _, in := range []taskQuery{
+		{Query: "#43"}, {Query: "#42", Before: 42}, {Query: "#42", Target: "other"}, {Query: "#42", State: "failed"},
+	} {
+		result, err := p.mcpTasks(t.Context(), in)
+		must(t, err)
+		if result.Tasks == nil || len(result.Tasks) != 0 || result.NextBefore != 0 {
+			t.Fatal("exact task did not satisfy the other filters")
+		}
+	}
+}

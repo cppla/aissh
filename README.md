@@ -171,6 +171,7 @@ ping -c 3 127.0.0.1
 go build -trimpath -o bin/aissh .
 export PATH="$PWD/bin:$PATH"
 aissh login https://ssh.example.com:8444
+aissh doctor
 aissh hosts
 aissh run cloud 'pwd && uptime'
 # 若已创建名为 Codex 的空间，并授权给此令牌
@@ -180,7 +181,15 @@ aissh tasks
 
 在 `login` 提示符中粘贴网页生成的令牌。远程部署请换成实际的 SSH 转发地址或 HTTPS 地址。配置默认保存在 `~/.config/aissh/profile.json`，权限为 `0600`，内容包含令牌明文。请避免同步、分享或提交此文件。可以指定 `AISSH_PROFILE` 隔离多个配置，也可同时设置 `AISSH_URL` 和 `AISSH_TOKEN`，服务 URL 和令牌须来自同一个配置来源。避免在对话、命令参数、项目配置里放令牌。
 
+**连接自检**　`aissh doctor` 会显示当前工作台、本机和服务端版本、授权目标数、审批方式和令牌有效期。它只读当前令牌的信息，不连接 SSH、不提交命令。旧服务端不支持自检时，会读取授权目标列表验证令牌，并提示哪些信息无法确认。旧版可能更新令牌的上次使用时间。`aissh version` 无需登录即可查看本机版本。升级服务器后，在 Mac 上也要更新 `bin/aissh` 并重启正在使用它的 MCP 客户端。
+
+**查找主机和任务**　例如对 AI 说「在新加坡分组里找到 web-01，查看最近失败的任务，只看日志」。搜索只列出授权范围内的结果，执行命令仍需明确指定目标。命令行可用中文状态或对应英文值。
+
 ```sh
+aissh hosts -group 新加坡 -q web
+aissh tasks -target web-01 -state 失败
+aissh tasks -state 待审批
+aissh tasks -q '#123'
 aissh run -timeout 120 -key example-001 cloud 'df -h'
 aissh task 123
 aissh task -tail 50 123
@@ -210,9 +219,9 @@ claude mcp add --transport stdio aissh -- aissh mcp
 
 | MCP 工具 | 行为 |
 | --- | --- |
-| `list_hosts` | 仅返回授权目标。有 `next_offset` 时传给 `offset` 继续列出。默认空间 ID 为 `cloud`，新空间 ID 以 `cs-` 开头，含状态与到期时间 |
+| `list_hosts` | 仅返回授权目标。默认空间 ID 为 `cloud`，独立空间 ID 以 `cs-` 开头。`query` 搜索名称、地址、账号、分组或 ID，`group` 精确匹配分组。有 `next_offset` 时保留筛选条件并传给 `offset` |
 | `run_command` | `target`、`command`、可选 `timeout` 秒、`request_id` 和 `no_wait`，返回任务编号及已有结果 |
-| `list_tasks` | 本令牌的任务，按新到旧排列，每页最多 50 条。有 `next_before` 时传给 `before` 查看更早的任务 |
+| `list_tasks` | 仅本令牌的任务。可组合 `target`（目标 ID）、`state`（如 `failed`）、`query`（命令摘要、任务信息或 `#编号`）筛选。每页最多 50 条，保留筛选条件并把 `next_before` 传给 `before` 继续 |
 | `get_task` | 传 `id` 获取状态、退出码和输出。用 `tail` 看末尾，或用 `offset` 从头续读 |
 | `cancel_task` | 请求取消本令牌的指定任务 |
 
