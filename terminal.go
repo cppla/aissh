@@ -259,22 +259,6 @@ func (s *streamAudit) feed(data []byte) ([]byte, error) {
 	return out, nil
 }
 
-// The last Bash command can terminate the shell (exit, exec, ...). In that
-// case there is no next prompt and SSH supplies the only exit status.
-func shellExit(err error) (state, msg string, code *int) {
-	if err == nil {
-		return "success", "终端已退出", new(0)
-	}
-	var exit *ssh.ExitError
-	if errors.As(err, &exit) {
-		if exit.Signal() != "" {
-			return "interrupted", "远端终端被信号中止", nil
-		}
-		n := exit.ExitStatus()
-		return "failed", fmt.Sprintf("终端已退出，退出码 %d", n), &n
-	}
-	return "interrupted", "SSH 连接中断，未收到退出码", nil
-}
 func (s *streamAudit) flush() error {
 	if len(s.frame) == 0 {
 		return nil
@@ -577,7 +561,12 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 				select {
 				case err := <-exited:
 					if ctx.Err() == nil {
-						state, msg, exitCode = shellExit(err)
+						state, msg, exitCode = sshExit(err)
+						if state == "success" {
+							msg = "终端已退出"
+						} else if exitCode != nil {
+							msg = "终端已退出，" + msg
+						}
 					}
 				case <-ctx.Done():
 				}

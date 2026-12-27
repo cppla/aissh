@@ -194,6 +194,8 @@ func TestExpiredCloudCleanupRetry(t *testing.T) {
 	if saved.Workspace.State != "deleting" {
 		t.Fatal("failed cleanup should be retried")
 	}
+	// Expiration must retire the grant even if the manager is offline.
+	s.call("GET", "hosts", nil, g.Token, 401)
 	f.offline = false
 	must(t, s.reconcile(context.Background()))
 	must(t, s.reconcile(context.Background()))
@@ -205,6 +207,54 @@ func TestExpiredCloudCleanupRetry(t *testing.T) {
 	must(t, err)
 	if len(events) != 2 || events[0].Owner != "system" || !strings.Contains(events[0].Detail, "到期") {
 		t.Fatal("missing automatic expiry audit")
+	}
+}
+
+func TestAutoCleanupSurvivesMissingAuditWrite(t *testing.T) {
+	s, f := workspaceServer(t)
+	h := s.space("expires", 1)
+	keep := s.space("keep", 0)
+	var g grant
+	must(t, json.Unmarshal(s.call("POST", "tokens", object{
+		"name": "both", "hosts": []string{h.ID, keep.ID}, "days": 1,
+	}, "", 200), &g))
+	h.Workspace.Expires = now() - 1
+	must(t, s.state(h, "running"))
+	_, err := s.db.Exec(`CREATE TEMP TRIGGER pause_cleanup_audit BEFORE INSERT ON events
+ WHEN NEW.kind='workspace' AND NEW.owner='system' AND NEW.state='success'
+ BEGIN SELECT RAISE(ABORT,'storage busy'); END`)
+	must(t, err)
+	must(t, s.reconcile(t.Context()))
+	if f.states[h.ID] != "" || f.states[keep.ID] != "running" {
+		t.Fatal("wrong space removed by manager")
+	}
+	// The physical files are gone. A durable deletion intent is still
+	// needed to record completion, even across a subsequent service restart.
+	saved, err := s.workspaceHost(h.ID)
+	must(t, err)
+	if saved.Workspace.State != "deleting" {
+		t.Fatal("failed audit lost the deletion intent")
+	}
+	u, err := s.tokenActor("id", g.ID)
+	must(t, err)
+	if !slices.Equal(u.Hosts, []string{keep.ID}) {
+		t.Fatalf("expired grant persisted or other grant removed: %v", u.Hosts)
+	}
+	must(t, s.db.Close())
+	restarted := testAdminServer(t, s.dir, nil)
+	restarted.manager, restarted.channels = f, f.root
+	must(t, restarted.reconcile(t.Context()))
+	must(t, restarted.reconcile(t.Context()))
+	spaces, err := restarted.workspaceHosts()
+	must(t, err)
+	if len(spaces) != 1 || spaces[0].ID != keep.ID {
+		t.Fatal("cleanup was not completed after restart")
+	}
+	var written int
+	must(t, restarted.db.QueryRow(`SELECT count(*) FROM events e JOIN audit_pending p ON p.event_id=e.id
+ WHERE e.target=? AND e.kind='workspace' AND e.owner='system' AND p.state='success'`, h.ID).Scan(&written))
+	if written != 1 {
+		t.Fatalf("expected one automatic cleanup record, got %d", written)
 	}
 }
 

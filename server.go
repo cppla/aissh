@@ -183,7 +183,10 @@ func (a *App) router() http.Handler {
 	})
 	admin("GET /api/counts", func(w http.ResponseWriter, r *http.Request, u Actor) error {
 		var pending, running int
-		e := a.db.QueryRow("SELECT count(*) FILTER(WHERE state='pending'),count(*) FILTER(WHERE state IN ('queued','running','canceling')) FROM events WHERE kind='task'").Scan(&pending, &running)
+		// Restrict the index range before aggregating. Every open browser
+		// polls this endpoint, even when all historical tasks are complete.
+		e := a.db.QueryRow(`SELECT count(*) FILTER(WHERE state='pending'), count(*) FILTER(WHERE state!='pending')
+			FROM events WHERE kind='task' AND state IN ('pending','queued','running','canceling')`).Scan(&pending, &running)
 		if e != nil {
 			return e
 		}

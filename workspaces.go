@@ -298,7 +298,7 @@ func (a *App) changeWorkspace(h *Host, action string) error {
 				if e := a.state(*h, "deleting"); e != nil {
 					return e
 				}
-				if e := a.deleteWorkspace(ctx, h.ID); e != nil {
+				if e := a.deleteWorkspace(ctx, *h, ""); e != nil {
 					log.Printf("create rollback %s: %v", h.ID, e)
 				}
 			}
@@ -310,7 +310,7 @@ func (a *App) changeWorkspace(h *Host, action string) error {
 		return err
 	}
 	if action == "delete" {
-		return a.forgetWorkspace(h.ID)
+		return a.forgetWorkspace(*h, "")
 	}
 	state := states[h.ID]
 	// sshd and its Unix listener start after the Engine's start response.
@@ -339,18 +339,51 @@ func (a *App) changeWorkspace(h *Host, action string) error {
 	return err
 }
 
-func (a *App) deleteWorkspace(ctx context.Context, id string) error {
-	if _, err := a.manager.call(ctx, managerRequest{Action: "delete", ID: id}); err != nil {
+func workspaceSystem() Actor {
+	return Actor{ID: "system", Name: "系统", Source: "CloudShell"}
+}
+
+func (a *App) deleteWorkspace(ctx context.Context, h Host, cleanupDetail string) error {
+	if _, err := a.manager.call(ctx, managerRequest{Action: "delete", ID: h.ID}); err != nil {
 		return err
 	}
-	return a.forgetWorkspace(id)
+	return a.forgetWorkspace(h, cleanupDetail)
 }
 
 // Remove the exact grant, not other targets on the same token. The original
 // actor and target IDs remain in events, even if the name is reused later.
-func (a *App) forgetWorkspace(id string) error {
+func (a *App) forgetWorkspace(h Host, cleanupDetail string) error {
 	a.tasksMu.Lock()
 	defer a.tasksMu.Unlock()
+	tx, err := a.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = removeTargetGrants(tx, h.ID); err != nil {
+		return err
+	}
+	result, err := tx.Exec("DELETE FROM hosts WHERE id=?", h.ID)
+	if err != nil {
+		return err
+	}
+	// Explicit operations already have their own running event. Automatic
+	// cleanup must retain the deleting row until its audit is durable too.
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n == 1 && cleanupDetail != "" {
+		if _, err := insertEvent(tx, workspaceSystem(), "workspace", h, cleanupDetail, "success", 0); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (a *App) expireJobs(id string) error {
+	a.tasksMu.Lock()
+	defer a.tasksMu.Unlock()
+	// Expiration is independent of the manager's ability to remove files.
+	// Withdraw access and reject pending requests in one local transaction.
 	tx, err := a.db.Begin()
 	if err != nil {
 		return err
@@ -359,36 +392,20 @@ func (a *App) forgetWorkspace(id string) error {
 	if err = removeTargetGrants(tx, id); err != nil {
 		return err
 	}
-	if _, err = tx.Exec("DELETE FROM hosts WHERE id=?", id); err != nil {
+	if _, err := tx.Exec("UPDATE events SET state='rejected',secret=NULL,updated=?,msg='临时 CloudShell 已到期' WHERE target=? AND state='pending' AND kind='task'", now(), id); err != nil {
 		return err
 	}
-	return tx.Commit()
-}
-
-func (a *App) expireJobs(id string) error {
-	a.tasksMu.Lock()
-	defer a.tasksMu.Unlock()
-	if _, err := a.db.Exec("UPDATE events SET state='rejected',secret=NULL,updated=?,msg='临时 CloudShell 已到期' WHERE target=? AND state='pending' AND kind='task'", now(), id); err != nil {
-		return err
-	}
-	rows, err := a.db.Query("SELECT id FROM events WHERE target=? AND state IN ('queued','running','canceling') AND kind='task'", id)
+	stop, err := a.collectTaskStops(tx.Query("SELECT id FROM events WHERE target=? AND state IN ('queued','running','canceling') AND kind='task'", id))
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var job int64
-		if err = rows.Scan(&job); err != nil {
-			return err
-		}
-		if cancel := a.running[job]; cancel != nil {
-			cancel()
-		}
+	if err = tx.Commit(); err != nil {
+		return err
 	}
-	return rows.Err()
+	stop()
+	return nil
 }
 func (a *App) cleanupWorkspace(ctx context.Context, h Host) error {
-	system := Actor{ID: "system", Name: "系统", Source: "CloudShell"}
 	first := h.Workspace.State != "deleting"
 	if h.Workspace.expired() {
 		if err := a.expireJobs(h.ID); err != nil {
@@ -404,14 +421,14 @@ func (a *App) cleanupWorkspace(ctx context.Context, h Host) error {
 	if h.Workspace.expired() {
 		detail = "临时 CloudShell 到期，自动清理空间和文件"
 	}
-	err := a.deleteWorkspace(ctx, h.ID)
+	err := a.deleteWorkspace(ctx, h, detail)
 	if err != nil {
 		if first {
-			_ = a.record(system, "workspace", h, detail+" · 等待重试", "failed", 0)
+			_ = a.record(workspaceSystem(), "workspace", h, detail+" · 等待重试", "failed", 0)
 		}
 		return err
 	}
-	return a.record(system, "workspace", h, detail, "success", 0)
+	return nil
 }
 
 // A manager call can outlast the remaining TTL. Never publish its stale
@@ -458,8 +475,7 @@ func (a *App) reconcile(ctx context.Context) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			system := Actor{ID: "system", Name: "系统", Source: "CloudShell"}
-			event, err := a.event(system, "workspace", h, "恢复未完成的 CloudShell 创建", "running", 0)
+			event, err := a.event(workspaceSystem(), "workspace", h, "恢复未完成的 CloudShell 创建", "running", 0)
 			if err != nil {
 				return err
 			}

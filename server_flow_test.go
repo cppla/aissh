@@ -272,6 +272,10 @@ func TestWatchedRecordStatesIncludeSecondPage(t *testing.T) {
 	for range 51 {
 		must(t, s.record(u, "task", Host{ID: "cloud"}, "other", "pending", 0))
 	}
+	for _, state := range []string{"queued", "running", "canceling", "failed", "canceled", "interrupted", "timeout", "rejected"} {
+		must(t, s.record(u, "task", Host{ID: "cloud"}, "status", state, 0))
+	}
+	must(t, s.record(u, "terminal", Host{ID: "cloud"}, "terminal", "running", 0))
 	s.finish(old, "success", "", new(0), []byte("output"))
 	path := "counts?watch=" + url.QueryEscape(string(jsonBytes([]int64{old, old})))
 	var got struct {
@@ -280,7 +284,7 @@ func TestWatchedRecordStatesIncludeSecondPage(t *testing.T) {
 		States  []map[string]any
 	}
 	must(t, json.Unmarshal(s.call("GET", path, nil, "", 200), &got))
-	if got.Pending != 51 || got.Running != 0 || len(got.States) != 1 {
+	if got.Pending != 51 || got.Running != 3 || len(got.States) != 1 {
 		t.Fatalf("bad counts: %+v", got)
 	}
 	v := got.States[0]

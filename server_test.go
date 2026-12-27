@@ -187,6 +187,10 @@ func sshFixture(t *testing.T) (Host, *atomic.Int32) {
 }
 
 func sshFixtureWithPTY(t *testing.T, shell func(ssh.Channel, string)) (Host, *atomic.Int32) {
+	return sshFixtureWithHandlers(t, shell, nil)
+}
+
+func sshFixtureWithHandlers(t *testing.T, shell, command func(ssh.Channel, string)) (Host, *atomic.Int32) {
 	t.Helper()
 	_, key, e := ed25519.GenerateKey(rand.Reader)
 	must(t, e)
@@ -244,6 +248,10 @@ func sshFixtureWithPTY(t *testing.T, shell func(ssh.Channel, string)) (Host, *at
 							req.Reply(true, nil)
 							if pty {
 								shell(channel, v.Command)
+								return
+							}
+							if command != nil {
+								command(channel, v.Command)
 								return
 							}
 							if v.Command == "wait" {

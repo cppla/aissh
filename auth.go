@@ -373,7 +373,9 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 		} else if e != nil {
 			return e
 		}
-		if _, e = tx.Exec("UPDATE events SET state='rejected',secret=NULL,updated=?,msg='令牌已撤销' WHERE owner=? AND kind='task' AND state='pending'", ts, id); e != nil {
+		stop, e := a.collectTaskStops(tx.Query(`UPDATE events SET state='rejected',secret=NULL,updated=?,msg='令牌已撤销'
+			WHERE owner=? AND kind='task' AND state IN ('pending','queued') RETURNING id`, ts, id))
+		if e != nil {
 			return e
 		}
 		if e = authEvent(tx, u, "access", "撤销令牌 "+name+" ["+id+"]"); e != nil {
@@ -382,6 +384,7 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 		if e = tx.Commit(); e != nil {
 			return e
 		}
+		stop()
 		unlock()
 		return reply(w, map[string]bool{"ok": true})
 	default:

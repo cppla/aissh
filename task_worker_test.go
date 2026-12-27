@@ -3,9 +3,210 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
+
+func TestWorkerDoesNotInventSSHExitCode(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	h, calls := sshFixtureWithHandlers(t, nil, func(ch ssh.Channel, command string) {
+		fmt.Fprint(ch, "started")
+		switch command {
+		case "signal":
+			ch.SendRequest("exit-signal", false, ssh.Marshal(struct {
+				Signal string
+				Core   bool
+				Msg    string
+				Lang   string
+			}{Signal: "TERM"}))
+		case "status-143":
+			ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{143}))
+		}
+	})
+	h.ID = "cloud"
+	s.cloud = &h
+	g := s.grant(h.ID, true)
+	for _, command := range []string{"no-status", "signal", "status-143"} {
+		spec := TaskSpec{Target: h.ID, Command: command, RequestID: command}
+		var task, result, retry Event
+		must(t, json.Unmarshal(s.call("POST", "tasks", spec, g.Token, 200), &task))
+		s.jobs.Wait()
+		must(t, json.Unmarshal(s.call("GET", fmt.Sprintf("tasks/%d", task.ID), nil, g.Token, 200), &result))
+		if result.Output != "started" || !strings.Contains(result.Msg, "退出码") {
+			t.Errorf("missing output or exit information for %s", command)
+		}
+		if command == "status-143" {
+			if result.State != "failed" || result.Code == nil || *result.Code != 143 {
+				t.Error("a real exit status was confused with an SSH signal")
+			}
+		} else if result.State != "interrupted" || result.Code != nil {
+			t.Errorf("%s: state=%s code=%v msg=%s output=%q", command, result.State, result.Code, result.Msg, result.Output)
+		}
+		must(t, json.Unmarshal(s.call("POST", "tasks", spec, g.Token, 200), &retry))
+		if retry.ID != task.ID || retry.State != result.State {
+			t.Error("retry must return the original task")
+		}
+	}
+	if calls.Load() != 3 {
+		t.Fatal("a task with an unknown remote outcome ran twice")
+	}
+}
+
+func TestWithdrawnGrantReleasesQueueButKeepsRunningJob(t *testing.T) {
+	for _, how := range []string{"revoked", "expired", "rollback"} {
+		t.Run(how, func(t *testing.T) {
+			s := testServer(t)
+			s.setup()
+			s.workers = make(chan struct{}, 1)
+			started, release := make(chan struct{}), make(chan struct{})
+			resume := sync.OnceFunc(func() { close(release) })
+			defer resume()
+			h, calls := sshFixtureWithHandlers(t, nil, func(ch ssh.Channel, command string) {
+				if command == "long" {
+					close(started)
+					<-release
+				}
+				fmt.Fprint(ch, command)
+				ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{0}))
+			})
+			var saved Host
+			must(t, json.Unmarshal(s.call("POST", "hosts", hostFormFixture{h, h.secret}, "", 200), &saved))
+			h.ID = "cloud"
+			s.cloud = &h
+			var g grant
+			must(t, json.Unmarshal(s.call("POST", "tokens", object{
+				"name": "agent", "hosts": []string{h.ID, saved.ID}, "auto": true, "days": 1,
+			}, "", 200), &g))
+			var running, waiting Event
+			must(t, json.Unmarshal(s.call("POST", "tasks", TaskSpec{Target: h.ID, Command: "long"}, g.Token, 200), &running))
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("first job did not start")
+			}
+			must(t, json.Unmarshal(s.call("POST", "tasks", TaskSpec{Target: saved.ID, Command: "short"}, g.Token, 200), &waiting))
+			switch how {
+			case "expired":
+				_, err := s.db.Exec("UPDATE tokens SET expires=1 WHERE id=?", g.ID)
+				must(t, err)
+				must(t, s.expireApprovals())
+			case "revoked":
+				s.call("DELETE", "tokens/"+g.ID, nil, "", 200)
+			case "rollback":
+				restore := blockAuthAudit(t, s)
+				s.call("DELETE", "tokens/"+g.ID, nil, "", 500)
+				restore()
+			}
+			if how != "rollback" {
+				var state string
+				var cleared bool
+				must(t, s.db.QueryRow("SELECT state,secret IS NULL FROM events WHERE id=?", waiting.ID).Scan(&state, &cleared))
+				if state != "rejected" || !cleared {
+					t.Fatalf("invalid grant still occupies queue: state=%s cleared=%v", state, cleared)
+				}
+				deadline := time.Now().Add(3 * time.Second)
+				for {
+					s.tasksMu.Lock()
+					queued := s.running[waiting.ID] != nil
+					s.tasksMu.Unlock()
+					if !queued {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("rejected worker is still waiting for an execution slot")
+					}
+					time.Sleep(time.Millisecond)
+				}
+				// Removing the idle host must not depend on an unrelated SSH command.
+				s.call("DELETE", "hosts/"+saved.ID, nil, "", 200)
+			}
+			resume()
+			s.jobs.Wait()
+			read := func(id int64) Event {
+				v, err := s.getEvent(Actor{Admin: true}, id, true)
+				must(t, err)
+				return v
+			}
+			if v := read(running.ID); v.State != "success" || v.Output != "long" {
+				t.Fatalf("already running job was changed: %s", v.State)
+			}
+			v := read(waiting.ID)
+			if how == "rollback" {
+				if calls.Load() != 3 || v.State != "success" || v.Output != "short" {
+					t.Fatal("failed grant withdrawal canceled the queued worker")
+				}
+			} else if calls.Load() != 2 || v.State != "rejected" {
+				t.Fatal("rejected worker dialed SSH or overwrote the final state")
+			}
+		})
+	}
+}
+
+func TestRunningWorkerRetriesProgressWithoutStoppingSSH(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	release := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	h, calls := sshFixtureWithHandlers(t, nil, func(ch ssh.Channel, _ string) {
+		fmt.Fprintln(ch, "first")
+		<-release
+		fmt.Fprintln(ch, "second")
+		ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{0}))
+	})
+	h.ID = "cloud"
+	s.cloud = &h
+	// RAISE(FAIL) leaves the trigger's marker visible without committing the
+	// partial output, so the test can restore storage at the first failure.
+	_, err := s.db.Exec(`CREATE TEMP TABLE attempts(id INTEGER);
+ CREATE TEMP TRIGGER no_progress BEFORE UPDATE OF result ON events
+ WHEN OLD.kind='task' AND NEW.state='running' BEGIN
+ INSERT INTO attempts VALUES(NEW.id);
+ SELECT RAISE(FAIL,'temporary progress write failure'); END`)
+	must(t, err)
+	var task Event
+	must(t, json.Unmarshal(s.call("POST", "tasks", TaskSpec{Target: "cloud", Command: "stream", Timeout: 30}, "", 200), &task))
+	read := func() Event {
+		t.Helper()
+		v, err := s.getEvent(Actor{Admin: true}, task.ID, true)
+		must(t, err)
+		return v
+	}
+	deadline := time.Now().Add(12 * time.Second)
+	blocked := true
+	for {
+		v := read()
+		if v.State != "queued" && v.State != "running" {
+			t.Fatalf("progress write failure ended the SSH command: %s %s", v.State, v.Msg)
+		}
+		if blocked {
+			var attempts int
+			must(t, s.db.QueryRow("SELECT count(*) FROM attempts WHERE id=?", task.ID).Scan(&attempts))
+			if attempts > 0 {
+				_, err := s.db.Exec("DROP TRIGGER no_progress")
+				must(t, err)
+				blocked = false
+			}
+		} else if v.Output == "first\n" {
+			break // No more bytes were sent. The old snapshot itself was retried.
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("partial output did not recover, still blocked=%v", blocked)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	resume()
+	s.jobs.Wait()
+	v := read()
+	if calls.Load() != 1 || v.State != "success" || v.Code == nil || *v.Code != 0 || v.Output != "first\nsecond\n" {
+		t.Fatalf("expected one complete execution, got %d logins, %s, %q", calls.Load(), v.State, v.Output)
+	}
+}
 
 func TestCompletedWorkerRetriesStorageWithoutRerunningSSH(t *testing.T) {
 	s := testServer(t)

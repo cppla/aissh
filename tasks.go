@@ -7,13 +7,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
-
-	"golang.org/x/crypto/ssh"
 )
 
 type TaskSpec struct {
@@ -172,16 +171,49 @@ func (a *App) taskCommand(id int64) (string, error) {
 	return string(cmd), e
 }
 
-// Expired grants cannot be approved. Don't leave their requests and original
-// commands in the queue, where they would also prevent stopping a workspace.
+// Call under tasksMu. Read only IDs selected by SQLite, so a task which
+// already moved from queued to running is never stopped by a token change.
+// The caller must wait for its transaction to commit before signaling.
+func (a *App) collectTaskStops(rows *sql.Rows, err error) (func(), error) {
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var stops []func()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if stop := a.running[id]; stop != nil {
+			stops = append(stops, stop)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return func() {
+		for _, stop := range stops {
+			stop()
+		}
+	}, nil
+}
+
+// Expired grants cannot be approved or dispatched. Do not wait for an
+// execution slot before releasing their queued tasks and stored commands.
 func (a *App) expireApprovals() error {
 	a.tasksMu.Lock()
 	defer a.tasksMu.Unlock()
 	ts := now()
-	_, err := a.db.Exec(`UPDATE events SET state='rejected',secret=NULL,updated=?,msg='原令牌已失效'
-		WHERE kind='task' AND state='pending' AND owner!='admin'
-		AND NOT EXISTS (SELECT 1 FROM tokens WHERE id=events.owner AND revoked=0 AND expires>?)`, ts, ts)
-	return err
+	stop, err := a.collectTaskStops(a.db.Query(`UPDATE events SET state='rejected',secret=NULL,updated=?,msg='原令牌已失效'
+		WHERE kind='task' AND state IN ('pending','queued') AND owner!='admin'
+		AND NOT EXISTS (SELECT 1 FROM tokens WHERE id=events.owner AND revoked=0 AND expires>?)
+		RETURNING id`, ts, ts))
+	if err != nil {
+		return err
+	}
+	stop()
+	return nil
 }
 
 func (a *App) taskAction(w http.ResponseWriter, r *http.Request, u Actor) error {
@@ -325,6 +357,7 @@ func (a *App) run(parent context.Context, v Event) {
 	ctx, cancel := context.WithTimeout(parent, time.Duration(v.Timeout)*time.Second)
 	defer cancel()
 	output := &limitedOutput{}
+	started := false
 	result := func(e error) {
 		cause := ctx.Err()
 		data := output.bytes()
@@ -344,20 +377,14 @@ func (a *App) run(parent context.Context, v Event) {
 				state = "timeout"
 			}
 			msg = "已停止等待并请求中断。已派生的远端进程可能继续运行，请核实。"
-		} else if e != nil {
+		} else if started {
+			state, msg, code = sshExit(e)
+		} else {
 			state = "failed"
 			msg = message(e)
-			var exit *ssh.ExitError
-			if errors.As(e, &exit) {
-				c := exit.ExitStatus()
-				code = &c
-				msg = fmt.Sprintf("退出码 %d", c)
-			} else if msg == "服务内部错误" {
-				msg = "执行中断，远端结果未知"
+			if msg == "服务内部错误" {
+				msg = "无法确认 SSH 执行请求，请核实远端状态"
 			}
-		} else {
-			c := 0
-			code = &c
 		}
 		a.finish(v.ID, state, msg, code, data)
 	}
@@ -425,11 +452,13 @@ func (a *App) run(parent context.Context, v Event) {
 		result(e)
 		return
 	}
+	started = true
 	done := make(chan error, 1)
 	go func() { done <- s.Wait() }()
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
-	last := 0
+	last, truncated := 0, false
+	var warned time.Time
 	for {
 		select {
 		case err := <-done:
@@ -440,17 +469,23 @@ func (a *App) run(parent context.Context, v Event) {
 			return
 		case <-tick.C:
 			output.mu.Lock()
-			n := output.b.Len()
+			n, overflow := output.b.Len(), output.overflow
 			output.mu.Unlock()
-			if n == last {
+			if n == last && truncated == overflow {
 				continue
 			}
-			last = n
+			// The command and SSH login were durably recorded before Start.
+			// A failed progress snapshot must not interrupt or re-run the
+			// command. Retry the latest bounded buffer even if it stays idle.
 			data := a.seal(fmt.Sprint("result:", v.ID), output.bytes())
-			if _, e = a.db.Exec("UPDATE events SET updated=?,result=? WHERE id=?", now(), data, v.ID); e != nil {
-				result(e)
-				return
+			if _, err := a.db.ExecContext(ctx, "UPDATE events SET updated=?,result=? WHERE id=?", now(), data, v.ID); err != nil {
+				if ctx.Err() == nil && time.Since(warned) >= time.Minute {
+					warned = time.Now()
+					log.Printf("任务 #%d 暂时无法保存进度，将重试写入: %v", v.ID, err)
+				}
+				continue
 			}
+			last, truncated = n, overflow
 		}
 	}
 }

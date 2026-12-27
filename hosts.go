@@ -257,6 +257,25 @@ func connectSSH(ctx context.Context, h Host, enroll bool) (*ssh.Client, string, 
 	_ = conn.SetDeadline(time.Time{})
 	return ssh.NewClient(c, ch, req), "", nil
 }
+
+// SSH reports process signals separately from exit statuses. The client
+// library derives a shell-style status for a signal. Keep an audit code
+// only when the remote side actually supplied an exit status.
+func sshExit(err error) (state, msg string, code *int) {
+	if err == nil {
+		return "success", "", new(0)
+	}
+	var exit *ssh.ExitError
+	if errors.As(err, &exit) {
+		if exit.Signal() != "" {
+			return "interrupted", "远端进程被信号终止，未收到退出码", nil
+		}
+		n := exit.ExitStatus()
+		return "failed", fmt.Sprintf("退出码 %d", n), &n
+	}
+	return "interrupted", "SSH 连接中断，未收到退出码，请核实远端执行状态", nil
+}
+
 func interruptedConnection(ctx context.Context) (state, msg string) {
 	switch context.Cause(ctx) {
 	case errBrowserDisconnected:
