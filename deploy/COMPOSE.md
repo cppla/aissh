@@ -4,7 +4,7 @@
 
 ## 快速开始
 
-在运行 **Docker Engine 26+ 和 Docker Compose v2 或更新版** 的 Linux 主机或 Mac Docker Desktop 上进入项目目录。每个工作空间只挂载自己的通道子目录，需要 [Engine API 1.45](https://docs.docker.com/reference/api/engine/version-history/#v145-api-changes)。首次构建需要联网，前端资源已随源码提供。
+在运行 **Docker Engine 26+ 和支持 `up --wait` 的 Docker Compose 插件** 的 Linux 主机或 Mac Docker Desktop 上进入项目目录。每个工作空间只挂载自己的通道子目录，需要 [Engine API 1.45](https://docs.docker.com/reference/api/engine/version-history/#v145-api-changes)。首次构建需要联网，前端资源已随源码提供。
 
 部署包含一个可以访问本机 Docker 引擎的管理服务。请使用自己管理的 Docker 主机，先了解[权限和隔离范围](#权限和隔离范围)。
 
@@ -80,21 +80,29 @@ docker compose start
 
 **从 Alpine 升级到 Debian 13**　请同步更新 `compose.yaml`，新版配置为默认空间的 `sshd` 增加了交互登录所需的 `AUDIT_WRITE`。默认空间随服务升级。已有独立空间需在网页逐个点「重建」才会切换镜像。重建会断开会话，保留 `/home/shell`（UID 1000）、SSH 身份和原到期时间。切换后可在终端用 `cat /etc/os-release` 核对版本。依赖 musl 的程序可能需要重新安装，旧 Python 虚拟环境也可能需要重建。
 
-**备份**　停服后备份 `data`（SQLite 和主密钥）、`home`、`bridge`、`keys`（默认空间）、`channels`（各空间的 SSH 身份）、`control`（恢复标记），以及每个独立空间的工作卷。以下命令可列出独立工作卷，请将项目名替换为实际值。
+**备份**　停服后备份 `data`（SQLite 和主密钥）、`home`、`bridge`、`keys`（默认空间）、`channels`（各空间的 SSH 身份）、`control`（恢复标记），以及每个独立空间的工作卷。请保存原项目名、部署文件和 `.env`。以下命令分别列出 Compose 定义的卷和独立工作卷，请将项目名 `aissh` 替换为实际值。
 
 ```sh
+docker compose config --volumes
 docker volume ls --filter label=io.aissh.project=aissh
 ```
 
-恢复时保留原项目名、卷名、标签、所有者和权限。工作卷标签包含创建参数与绝对到期时间，恢复数据不会延长时限。丢失 `master.key` 将无法解密原凭据和历史输出。不要执行 [`docker compose down -v`](https://docs.docker.com/reference/cli/docker/compose/down/)，它会删除 Compose 命名卷。彻底卸载前请先从页面删除独立空间，避免遗留受管工作卷和容器。
+**恢复**　保留原项目名、卷名、标签、所有者和权限。`data` 卷中的 `aissh.db`、SQLite 辅助文件、`master.key` 和 `logs/` 应来自同一次停服备份。丢失 `master.key` 将无法解密原凭据和历史输出。工作卷标签包含创建参数与绝对到期时间，恢复数据不会延长时限。
+
+恢复后用原管理员登录，按已知任务编号核对输出和退出码，并检查持久空间中的文件。若出现首次初始化页面，请先停服核对项目名和数据卷。若启动时提示无法识别数据库或校验失败，请保留现有卷，核对备份来源和完整性。
+
+不要执行 [`docker compose down -v`](https://docs.docker.com/reference/cli/docker/compose/down/)，它会删除 Compose 命名卷。彻底卸载前请先从页面删除独立空间，避免遗留受管工作卷和容器。
 
 ### 单镜像部署
 
-源码部署直接使用快速开始的命令。根目录的 `Dockerfile` 只构建一次，默认镜像名为 `<Compose 项目名>-aissh`。有可用的镜像后，可在源码目录生成独立部署文件，再单独复制到服务器并命名为 `compose.yaml`。将下方示例替换为已发布或已加载的统一镜像，正式部署建议固定版本或摘要。
+源码部署直接使用快速开始的命令。根目录的 `Dockerfile` 只构建一次，默认镜像名为 `<Compose 项目名>-aissh`。使用现成镜像时，在源码目录执行第一行生成 `compose.images.yaml`，将它复制到服务器的部署目录，再在那里执行后续命令。维护此部署时也要加上 `-f compose.images.yaml`。将示例镜像换成实际标签，正式部署建议固定版本或摘要。
 
 ```sh
 sh deploy/image-compose.sh cppla/aissh:latest > compose.images.yaml
-docker compose -f compose.images.yaml up -d --wait
+# 使用仓库镜像时先拉取，本机已构建或加载目标镜像时跳过下一行
+docker compose -f compose.images.yaml pull
+docker compose -f compose.images.yaml up -d --pull never --wait
+docker compose -f compose.images.yaml exec aissh aissh version
 docker compose -f compose.images.yaml exec aissh aissh setup-code
 ```
 

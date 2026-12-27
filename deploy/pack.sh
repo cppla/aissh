@@ -12,11 +12,14 @@ case "${1:-$(docker version --format '{{.Server.Arch}}')}" in
   arm|armv7|arm/v7|armv7l) arch=armv7; platform=linux/arm/v7 ;;
   *) echo 'Specify amd64, arm64 or armv7.' >&2; exit 1 ;;
 esac
-stage=$(mktemp -d)
+mkdir -p dist
+stage=$(mktemp -d dist/.pack.XXXXXXXXXXXX)
 trap 'rm -rf "$stage"' EXIT
 dir="$stage/aissh"
-mkdir -p dist "$dir"
-image="aissh-offline:$arch"
+mkdir "$dir"
+# Managers resolve this tag again when creating or rebuilding a workspace.
+# Loading another bundle on the same Docker host must not move it.
+image="aissh-offline:$arch-${stage##*.}"
 sh deploy/image-compose.sh "$image" > "$dir/compose.yaml"
 docker compose -p aisshcheck -f "$dir/compose.yaml" config --quiet
 docker buildx build --platform "$platform" --tag "$image" \
@@ -25,6 +28,6 @@ cp deploy/offline.sh "$dir/start.sh"
 cp deploy/OFFLINE.md "$dir/README.md"
 cp LICENSE web/vendor/*.LICENSE "$dir/"
 export COPYFILE_DISABLE=1 LC_ALL=C
-tar --format=ustar -C "$stage" -czf "$stage/archive.tar.gz" aissh
+tar --format=ustar -czf "$stage/archive.tar.gz" -C "$stage" aissh
 mv "$stage/archive.tar.gz" "dist/aissh-linux-$arch.tar.gz"
 echo "dist/aissh-linux-$arch.tar.gz"
