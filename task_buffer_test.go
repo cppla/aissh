@@ -65,3 +65,51 @@ func TestTaskOutputRedactionAtCuts(t *testing.T) {
 		t.Fatal("a cut bypassed secret redaction")
 	}
 }
+
+// Masking and UTF-8 replacement can grow a short result beyond the limit.
+// The progress counter still tracks raw input, even after the ring wraps.
+func TestTaskOutputExpandedText(t *testing.T) {
+	const start, end = "开始\x00\n", "\n结束\x1b"
+	for _, tc := range []struct {
+		name, raw, text string
+	}{
+		{"masked", strings.Repeat("token=x\n", 42000), strings.Repeat("token=••••••\n", 42000)},
+		{"non-UTF8", strings.Repeat("\xff", 400000), strings.Repeat("\ufffd", 400000)},
+		{"wrapped", strings.Repeat("\xff中文", 160000), strings.Repeat("\ufffd中文", 160000)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out limitedOutput
+			input := start + tc.raw + end
+			_, err := out.Write([]byte(input))
+			must(t, err)
+			data, n := out.snapshot(-1)
+			head, tail, marked := strings.Cut(string(data), outputGap)
+			if n != int64(len(input)) || !marked || !utf8.Valid(data) {
+				t.Fatalf("received=%d saved=%d marked=%t valid=%t", n, len(data), marked, utf8.Valid(data))
+			}
+			want := start + tc.text + end
+			if !strings.HasPrefix(want, head) || !strings.HasSuffix(want, tail) {
+				t.Fatal("changed the beginning or end of the displayed result")
+			}
+			for _, part := range []string{head, tail} {
+				if len(part) > outputHalf || len(part) <= outputHalf-utf8.UTFMax {
+					t.Fatalf("retained %d bytes on one side", len(part))
+				}
+			}
+		})
+	}
+}
+
+func TestTaskOutputExactUTF8Limit(t *testing.T) {
+	// One raw byte expands to U+FFFD. JSON escaping of the controls does
+	// not count against the displayed text limit.
+	const raw, text = "\x00\x1b界\xff", "\x00\x1b界\ufffd"
+	var out limitedOutput
+	count := 2 * outputHalf / len(text)
+	_, err := out.Write([]byte(strings.Repeat(raw, count)))
+	must(t, err)
+	data, n := out.snapshot(-1)
+	if string(data) != strings.Repeat(text, count) || n != int64(count*len(raw)) {
+		t.Fatalf("exact limit changed: received=%d saved=%d", n, len(data))
+	}
+}

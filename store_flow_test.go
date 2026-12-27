@@ -369,3 +369,43 @@ func TestStoreReopenWithUncheckpointedWAL(t *testing.T) {
 		t.Fatalf("lost committed history: %+v", rows)
 	}
 }
+
+func TestStoreRejectsIncompleteHistoryBeforeMigration(t *testing.T) {
+	// A partial logical restore can preserve settings while omitting a table
+	// or the newest event. Never let a new event inherit its pending changes.
+	for _, tc := range []struct{ name, omit string }{
+		{"events", "DROP TABLE events"},
+		{"hosts", "DROP TABLE hosts"},
+		{"tokens", "DROP TABLE tokens"},
+		{"last-event", "DELETE FROM events WHERE id=1"},
+		{"queue-with-triggers", "DROP TABLE audit_pending"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testServer(t)
+			u := Actor{Admin: true}
+			must(t, s.record(u, "command", Host{}, "echo original", "success", 0))
+			_, err := s.db.Exec(tc.omit)
+			must(t, err)
+			must(t, s.db.Close())
+			file := filepath.Join(s.dir, "aissh.db")
+			before, err := os.ReadFile(file)
+			must(t, err)
+			app, err := newApp(s.dir, "")
+			if err == nil {
+				defer app.db.Close()
+				must(t, app.record(u, "command", Host{}, "echo new", "running", 0))
+				batch, e := app.auditBatch()
+				must(t, e)
+				t.Fatalf("accepted incomplete backup, pending changes: %+v", batch)
+			}
+			if !strings.Contains(err.Error(), "备份") {
+				t.Fatalf("expected recovery advice, got %v", err)
+			}
+			after, err := os.ReadFile(file)
+			must(t, err)
+			if !bytes.Equal(before, after) {
+				t.Fatal("modified incomplete backup before rejecting it")
+			}
+		})
+	}
+}

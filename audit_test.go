@@ -338,3 +338,48 @@ func TestRedactionForHostAudit(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditMissingSourceKeepsQueue(t *testing.T) {
+	s := testServer(t)
+	logs := t.TempDir()
+	for _, cmd := range []string{"echo one", "echo two", "echo three"} {
+		must(t, s.record(Actor{Admin: true}, "command", Host{}, cmd, "success", 0))
+	}
+	// Simulate mismatched restored rows. A later valid event must not cause
+	// the missing record to be acknowledged and discarded.
+	_, err := s.db.Exec("UPDATE audit_pending SET event_id=9001 WHERE seq=2")
+	must(t, err)
+	n, err := s.flushAudit(logs)
+	var count int
+	must(t, s.db.QueryRow("SELECT count(*) FROM audit_pending").Scan(&count))
+	if n != 0 || err == nil || !strings.Contains(err.Error(), "9001") || count != 3 {
+		t.Fatalf("unexpected acknowledgement: written=%d pending=%d error=%v", n, count, err)
+	}
+	_, err = s.db.Exec("UPDATE audit_pending SET event_id=2 WHERE seq=2")
+	must(t, err)
+	for _, want := range []int{3, 0} {
+		n, err = s.flushAudit(logs)
+		must(t, err)
+		if n != want {
+			t.Fatalf("after restore got %d acknowledgements, want %d", n, want)
+		}
+	}
+	files, err := filepath.Glob(filepath.Join(logs, "audit-*.jsonl"))
+	must(t, err)
+	var seq int64
+	for _, file := range files {
+		raw, err := os.ReadFile(file)
+		must(t, err)
+		for _, line := range bytes.Split(bytes.TrimSpace(raw), []byte("\n")) {
+			var event auditLine
+			must(t, json.Unmarshal(line, &event))
+			seq++
+			if event.Sequence != seq || event.EventID != seq {
+				t.Fatalf("out-of-order record: %+v", event)
+			}
+		}
+	}
+	if seq != 3 {
+		t.Fatalf("expected 3 changes, got %d", seq)
+	}
+}

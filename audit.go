@@ -86,14 +86,44 @@ func serviceLog(dir, name string) (func(), error) {
 	return func() { log.SetOutput(prev); _ = f.Close() }, nil
 }
 
+// Before accepting new writes, make sure a missing event ID cannot be
+// reused for a different command. Older installations have no queue.
+func checkAuditSources(reader *sql.DB) error {
+	var queue, triggers bool
+	err := reader.QueryRow(`SELECT
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='audit_pending'),
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name IN ('audit_insert','audit_change'))`).Scan(&queue, &triggers)
+	if err != nil {
+		return err
+	}
+	if !queue {
+		if triggers {
+			return errors.New("已有审计触发器，但缺少待写记录表 audit_pending")
+		}
+		return nil
+	}
+	var seq, id int64
+	err = reader.QueryRow(`SELECT p.seq,p.event_id FROM audit_pending p
+		LEFT JOIN events e ON e.id=p.event_id WHERE e.id IS NULL LIMIT 1`).Scan(&seq, &id)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("待写记录 #%d 缺少来源事件 #%d", seq, id)
+}
+
 // Keep the host mirror deliberately narrow. The encrypted result, recording
 // frames, original unredacted task and sign-in credentials never enter it.
 func (a *App) auditBatch() ([]auditLine, error) {
 	// Masking a batch of large commands can take longer than the query.
 	// Leave the writer available for new events while we read this batch.
-	rows, err := a.db.history.Query(`SELECT p.seq,p.ts,e.id,e.kind,e.actor,e.owner,e.source,e.ip,
+	// Keep missing sources visible. Skipping one would allow the range
+	// acknowledgement in flushAudit to delete it without writing a line.
+	rows, err := a.db.history.Query(`SELECT p.seq,p.ts,p.event_id,e.kind,e.actor,e.owner,e.source,e.ip,
  e.target,e.label,e.detail,p.state,e.parent,p.code
- FROM audit_pending p JOIN events e ON e.id=p.event_id ORDER BY p.seq LIMIT 128`)
+ FROM audit_pending p LEFT JOIN events e ON e.id=p.event_id ORDER BY p.seq LIMIT 128`)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +135,7 @@ func (a *App) auditBatch() ([]auditLine, error) {
 		var ts int64
 		if err = rows.Scan(&l.Sequence, &ts, &l.EventID, &l.Kind, &l.Actor, &l.Owner, &l.Source,
 			&l.IP, &l.Target, &l.Host, &l.Detail, &l.State, &l.Parent, &l.Exit); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("待写记录 #%d 无法读取来源事件 #%d，请检查数据库和备份（%w）", l.Sequence, l.EventID, err)
 		}
 		l.Time = time.UnixMilli(ts).Format(time.RFC3339Nano)
 		// The shell reports its capabilities after the terminal opens.

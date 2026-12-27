@@ -218,10 +218,8 @@ func checkStoreFiles(dir string, hasKey bool) error {
 	return nil
 }
 
-// Validate a restored database before changing the journal mode, schema or
-// permissions. An older or interrupted installation can lack the check row.
-// In that case require the original AiSSH tables, not just a generic settings
-// table. No data or recently added tables are needed to recognize the schema.
+// Check the original tables even if the key matches. A partial logical
+// restore can keep settings while omitting the source of pending changes.
 func (a *App) checkExistingStore(file string) (checked bool, err error) {
 	// A plain read-only connection can still create WAL sidecars. Use a
 	// short-lived immutable reader only for a cleanly stopped database.
@@ -238,21 +236,29 @@ func (a *App) checkExistingStore(file string) (checked bool, err error) {
 	}
 	var check []byte
 	err = reader.QueryRow("SELECT v FROM settings WHERE k='keycheck'").Scan(&check)
-	if err == nil {
+	if err != nil && err != sql.ErrNoRows {
+		return false, fmt.Errorf("无法确认 aissh.db 是有效的 AiSSH 数据库，请检查挂载目录和备份完整性（%w）", err)
+	}
+	checked = err == nil
+	if checked {
 		if _, err = a.open("keycheck", check); err != nil {
 			return false, fmt.Errorf("校验 master.key 失败，请恢复同一份备份中的 aissh.db 和 master.key（%w）", err)
 		}
-		return true, nil
 	}
-	if err == sql.ErrNoRows {
-		var rows *sql.Rows
-		rows, err = reader.Query(`SELECT h.public,t.hosts,t.auto,e.owner,e.target,e.detail,e.state,e.nonce
-			FROM hosts h, tokens t, events e LIMIT 0`)
-		if err == nil {
-			return false, rows.Close()
-		}
+	// A legacy or interrupted installation may lack the check row or newer
+	// tables. Validate the core schema without fetching any business data.
+	rows, err := reader.Query(`SELECT h.public,t.hosts,t.auto,e.owner,e.target,e.detail,e.state,e.nonce
+		FROM hosts h, tokens t, events e LIMIT 0`)
+	if err != nil {
+		return false, fmt.Errorf("aissh.db 核心表不完整，请核对挂载目录并恢复完整备份（%w）", err)
 	}
-	return false, fmt.Errorf("无法确认 aissh.db 是有效的 AiSSH 数据库，请检查挂载目录和备份完整性（%w）", err)
+	if err = rows.Close(); err != nil {
+		return false, err
+	}
+	if err = checkAuditSources(reader); err != nil {
+		return false, fmt.Errorf("aissh.db 审计记录异常，请核对备份完整性（%w）", err)
+	}
+	return checked, nil
 }
 
 func newApp(dir, origin string) (app *App, err error) {

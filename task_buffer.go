@@ -57,8 +57,10 @@ func (o *limitedOutput) snapshot(since int64) ([]byte, int64) {
 	if n <= 2*outputWindow {
 		s := string(b)
 		o.mu.Unlock()
-		s = redact(s)
-		if n <= 2*outputHalf || len(s) <= 2*outputHalf {
+		// Both masking and UTF-8 replacement can expand short raw output.
+		// Size the saved result in the same bytes used by paging cursors.
+		s = savedOutput(redact(s))
+		if len(s) <= 2*outputHalf {
 			return []byte(s), n
 		}
 		head, tail = s, s
@@ -67,7 +69,7 @@ func (o *limitedOutput) snapshot(since int64) ([]byte, int64) {
 		ring := b[outputWindow:]
 		tail = string(ring[o.start:]) + string(ring[:o.start])
 		o.mu.Unlock()
-		head, tail = redact(head), redact(tail)
+		head, tail = savedOutput(redact(head)), savedOutput(redact(tail))
 	}
 
 	// Cut only after redaction and at UTF-8 boundaries.
