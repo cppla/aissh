@@ -279,7 +279,7 @@ func TestWorkerCancelBeforeFinalWrite(t *testing.T) {
 		}
 		_, err := s.db.Exec("UPDATE events SET state='canceling' WHERE id=?", id)
 		must(t, err)
-		s.running[id]()
+		s.running[id].cancel()
 	}()
 	s.jobs.Wait()
 	got, err := s.getEvent(t.Context(), admin, id, false)

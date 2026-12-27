@@ -72,7 +72,7 @@ type App struct {
 	failures map[string][]time.Time
 
 	tasksMu sync.Mutex
-	running map[int64]func()
+	running map[int64]*taskWorker
 	workers chan struct{}
 	jobs    sync.WaitGroup
 
@@ -185,7 +185,7 @@ func newAppWithAdmin(dir, origin string, preset *initialAdmin) (app *App, err er
 	if err = os.Chmod(file, 0600); err != nil {
 		return nil, err
 	}
-	a := &App{db: db, vault: vault, dir: dir, origin: origin, sessions: make(map[string]*session), failures: make(map[string][]time.Time), running: make(map[int64]func()), workers: make(chan struct{}, 8)}
+	a := &App{db: db, vault: vault, dir: dir, origin: origin, sessions: make(map[string]*session), failures: make(map[string][]time.Time), running: make(map[int64]*taskWorker), workers: make(chan struct{}, 8)}
 	a.channels = channelsDir
 	var check []byte
 	err = db.QueryRow("SELECT v FROM settings WHERE k='keycheck'").Scan(&check)
@@ -245,6 +245,8 @@ type Event struct {
 	Msg     string `json:"message,omitempty"`
 	Timeout int    `json:"timeout,omitempty"`
 	Output  string `json:"output,omitempty"`
+	// Derived by the CLI/MCP client from its configured origin, never stored.
+	ReviewURL string `json:"review_url,omitempty"`
 	// Only the admin detail endpoint explicitly includes this value.
 	review string
 }

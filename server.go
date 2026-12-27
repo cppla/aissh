@@ -171,7 +171,26 @@ func (a *App) router() http.Handler {
 			if v.Kind != "task" {
 				return fail(404, "找不到任务")
 			}
-			if values, ok := r.URL.Query()["offset"]; ok {
+			query := r.URL.Query()
+			if query.Has("tail") || query.Has("before") {
+				lines, err := strconv.Atoi(query.Get("tail"))
+				if err != nil || len(query["tail"]) != 1 || query.Has("offset") {
+					return fail(400, "请单独指定尾部行数")
+				}
+				var before int
+				if query.Has("before") {
+					before, err = strconv.Atoi(query.Get("before"))
+					if err != nil || len(query["before"]) != 1 || before <= 0 {
+						return fail(400, "无效的输出位置，请使用上一页的 offset")
+					}
+				}
+				page, err := tailPage(v, lines, before)
+				if err != nil {
+					return err
+				}
+				return reply(w, page)
+			}
+			if values, ok := query["offset"]; ok {
 				offset, err := strconv.Atoi(values[0])
 				if err != nil || len(values) != 1 {
 					return fail(400, "无效的输出位置，请使用上页的 next_offset")
@@ -426,8 +445,8 @@ func serve(dir string) error {
 	}
 	a.authMu.Unlock()
 	a.tasksMu.Lock()
-	for _, cancel := range a.running {
-		cancel()
+	for _, worker := range a.running {
+		worker.cancel()
 	}
 	a.tasksMu.Unlock()
 	a.jobs.Wait()

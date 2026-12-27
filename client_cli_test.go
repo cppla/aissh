@@ -38,6 +38,8 @@ func TestCLIRejectsInvalidArgumentsBeforeRequest(t *testing.T) {
 		{"task", "9223372036854775808"}, {"cancel", "9999999999999999999999"},
 		{"task", "-1"}, {"cancel", "0"}, {"task", "abc"},
 		{"hosts", "extra"}, {"tasks", "extra"},
+		{"task", "-tail", "0", "1"}, {"task", "-tail", "-1", "1"},
+		{"task", "-before", "3", "1"}, {"task", "-tail", "3", "-before", "-1", "1"},
 		{"run", "-timeout", "0", "cloud", "pwd"}, {"run", "-timeout", "86401", "cloud", "pwd"},
 		{"run", "-key", strings.Repeat("k", 101), "cloud", "pwd"},
 	} {
@@ -303,5 +305,33 @@ func TestCLIRunDashPrefixedHostID(t *testing.T) {
 				t.Errorf("%v: %v", args, err)
 			}
 		}
+	}
+}
+
+func TestReviewLinkUsesConfiguredOrigin(t *testing.T) {
+	p := cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+		v := Event{ID: 27, Kind: "task", Target: "cloud", State: "pending", ReviewURL: "https://untrusted.invalid/"}
+		if r.Method == "POST" {
+			var body object
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			if _, ok := body["no_wait"]; ok || r.URL.Query().Has("wait") {
+				t.Error("no-wait should use the original API request")
+			}
+		} else {
+			v.State = "success"
+		}
+		_ = reply(w, v)
+	})
+	job, err := p.run(t.Context(), TaskSpec{Target: "cloud", Command: "date", NoWait: true})
+	must(t, err)
+	if job.ReviewURL != p.URL+"/#tasks/27" {
+		t.Fatal("approval link was not derived locally")
+	}
+	v, err := p.task(t.Context(), job.ID, false)
+	must(t, err)
+	if v.ReviewURL != "" {
+		t.Fatal("non-pending task contained a review link")
 	}
 }

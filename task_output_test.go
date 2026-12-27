@@ -56,3 +56,61 @@ func TestTaskOutputPages(t *testing.T) {
 	}
 	s.call("GET", path+"?offset=0", nil, owner.Token, 200)
 }
+
+func TestReadTaskOutputBackwards(t *testing.T) {
+	for _, full := range []string{
+		"1\n2\n3\n", "1\n\n三", "末行\n\n", "单行", "\n",
+		strings.Repeat("中文🙂\t<&>", 3000) + "\nerror\r\n",
+	} {
+		v := Event{Output: full}
+		var pages []string
+		before := len(full)
+		for {
+			p, err := tailPage(v, 1, before)
+			must(t, err)
+			if p.OutputBytes != len(full) || p.Output == "" || len(jsonBytes(p.Output))-2 > outputBudget ||
+				p.Offset+len(p.Output) != before ||
+				strings.Contains(strings.TrimSuffix(p.Output, "\n"), "\n") {
+				t.Fatalf("incorrect tail at %d of %d", p.Offset, len(full))
+			}
+			pages = append(pages, p.Output)
+			if p.Offset == 0 {
+				break
+			}
+			before = p.Offset
+		}
+		var got strings.Builder
+		for i := len(pages) - 1; i >= 0; i-- {
+			got.WriteString(pages[i])
+		}
+		if got.String() != full {
+			t.Fatal("reverse pages lost or duplicated data")
+		}
+	}
+}
+
+func TestTaskTailAPI(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	s.cloud = &Host{ID: "cloud", Name: "CloudShell"}
+	owner := s.grant("cloud", false)
+	other := s.grant("cloud", false)
+	actor, err := s.tokenActor(t.Context(), "id", owner.ID)
+	must(t, err)
+	id, err := s.event(actor, "task", *s.cloud, "fixture", "running", 0)
+	must(t, err)
+	const output = "你好\n2\n3\n4\n"
+	must(t, s.finish(id, "failed", "", nil, []byte(output)))
+	path := fmt.Sprintf("tasks/%d?", id)
+	s.call("GET", path+"tail=2", nil, other.Token, 404)
+	var page, prev taskPage
+	must(t, json.Unmarshal(s.call("GET", path+"tail=2", nil, owner.Token, 200), &page))
+	must(t, json.Unmarshal(s.call("GET", path+fmt.Sprintf("tail=2&before=%d", page.Offset), nil, owner.Token, 200), &prev))
+	if page.Output != "3\n4\n" || prev.Offset != 0 || prev.Output+page.Output != output || page.OutputBytes != len(output) {
+		t.Fatal("bad tail or cursor")
+	}
+	for _, q := range []string{"tail=", "tail=-1", "tail=0", "tail=1&tail=2", "tail=1&offset=0",
+		"before=1", "tail=2&before=1", "tail=1&before=0", "tail=2&before=9876", "tail=1&before=3&before=6"} {
+		s.call("GET", path+q, nil, owner.Token, 400)
+	}
+}

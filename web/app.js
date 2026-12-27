@@ -65,6 +65,7 @@ let toastTimer,
   poll,
   session = new AbortController(),
   dialogVersion = 0,
+  taskFragment = '',
   tokenRequest = 0,
   filterKey = '',
   nextCursor = null,
@@ -237,6 +238,7 @@ function dismiss() {
   dialogVersion++
   disposeReplay()
   dialog.close()
+  resetTaskLink()
   dialog.replaceChildren()
   if (page === 'terminal' && loggedIn) fit()
 }
@@ -354,10 +356,12 @@ async function workspace() {
   root.innerHTML = `<div class="shell">
   <header class="top"><div class="identity">${logo}</div>
   <nav aria-label="主导航">${Object.entries(pages)
-    .map(
-      ([id, [icon, label]]) =>
-        `<button data-act="page" data-id="${id}">${i(icon, 20)}<span>${label}</span>${id === 'tasks' ? '<b id="counts" hidden></b>' : ''}</button>`,
-    )
+    .map(([id, [icon, label]]) => {
+      const link = `<button data-act="page" data-id="${id}">${i(icon, 20)}<span>${label}</span></button>`
+      return id === 'tasks'
+        ? `<div class="task-nav">${link}<button id="counts" data-act="counts" hidden></button></div>`
+        : link
+    })
     .join('')}</nav>
   <div class="user">${ib('Search', '快速连接 (' + jumpKey + ')', 'palette', '', 'quick')}
   ${appearance()}
@@ -379,14 +383,42 @@ async function workspace() {
    </div></div><div id="screens"></div><div id="statusbar"></div></main></div>
   <main id="content" hidden></main></div>`
   renderHosts()
-  // Skip the illustrated empty state when the default terminal opens directly.
-  const initial = findHost('cloud')
-  if (initial) openTerminal(initial)
-  go('terminal')
+  if (!openLinkedTask()) {
+    const initial = findHost('cloud')
+    if (initial) openTerminal(initial)
+    go('terminal')
+  }
   updateCounts()
   clearInterval(poll)
   poll = setInterval(refreshWorkspace, 3500)
 }
+function resetTaskLink() {
+  if (loggedIn && taskFragment && location.hash === taskFragment)
+    history.replaceState(null, '', location.pathname + location.search)
+  taskFragment = ''
+}
+// Read the fragment only after login. A link can inspect a task, never act on it.
+function openLinkedTask() {
+  if (!loggedIn) return false
+  const fragment = location.hash
+  if (taskFragment && taskFragment !== fragment && !dialog.querySelector('form')) dismiss()
+  if (dialog.open || !fragment.startsWith('#tasks/')) return false
+  go('tasks')
+  taskFragment = fragment
+  const id = /^#tasks\/([1-9]\d*)$/.exec(fragment)?.[1]
+  if (!id || !Number.isSafeInteger(Number(id))) {
+    resetTaskLink()
+    toast('无效的任务编号')
+    return true
+  }
+  showDetail(id, 'tasks').catch((e) => {
+    if (taskFragment !== fragment) return
+    resetTaskLink()
+    showError(root, e)
+  })
+  return true
+}
+window.addEventListener('hashchange', openLinkedTask)
 function refreshWorkspace() {
   if (document.hidden || !loggedIn) return
   updateCounts()
@@ -442,6 +474,8 @@ async function updateCounts() {
     badge.hidden = !c.pending && !c.running
     badge.className = c.pending ? 'pending' : 'running'
     badge.textContent = c.pending || c.running
+    badge.title = c.pending ? `查看 ${c.pending} 个待审批任务` : `查看全部任务（${c.running} 个进行中）`
+    badge.setAttribute('aria-label', badge.title)
     if (oldCounts.pending != null && c.pending > oldCounts.pending && page !== 'tasks')
       toast('有新的 AI 任务等待审批')
     oldCounts = c
@@ -450,8 +484,9 @@ async function updateCounts() {
     if (page === 'tasks' && !paged) await refreshRows(true)
   } catch {}
 }
-function go(id) {
+function go(id, state = '') {
   if (!pages[id]) return
+  resetTaskLink()
   dialogVersion++
   page = id
   requestNumber++
@@ -459,7 +494,7 @@ function go(id) {
   $('.shell').classList.remove('mobile-open', 'focus')
   document.title = pages[id][1] + ' · AiSSH'
   syncSidebar()
-  for (const b of all('nav button')) {
+  for (const b of all('nav [data-act=page]')) {
     if (b.dataset.id === id) b.setAttribute('aria-current', 'page')
     else b.removeAttribute('aria-current')
   }
@@ -472,7 +507,7 @@ function go(id) {
   } else if (id === 'tokens') {
     $('#content').replaceChildren()
     refreshTokens()
-  } else listPage(id)
+  } else listPage(id, state)
 }
 export function currentHost(id) {
   activeTarget = id
@@ -1029,7 +1064,7 @@ function taskTargets(value) {
 function pageTitle(title, desc, actions = '') {
   return `<div class="page-title"><div><h1>${h(title)}</h1><p>${h(desc)}</p></div><div class="actions">${actions}</div></div>`
 }
-function listPage(id) {
+function listPage(id, state) {
   const jobs = id === 'tasks'
   records = []
   watchOffset = 0
@@ -1042,7 +1077,7 @@ function listPage(id) {
  <div class="filters">${search('query', jobs ? '任务、主机、发起方或 #编号' : '命令、主机、来源 IP 或 #编号')}
  ${jobs ? '' : `<select id="kind" aria-label="类型"><option value="">全部类型</option>${options(kinds)}</select>`}
  <select id="target" aria-label="目标"><option value="">全部目标</option>${hostOptions()}</select>
- <select id="state" aria-label="状态"><option value="">全部状态</option>${options(states)}</select></div>
+ <select id="state" aria-label="状态"><option value="">全部状态</option>${options(states, state)}</select></div>
  <div class="table"><div class="thead row"><span>${jobs ? '任务 / 命令' : '操作记录'}</span><span>目标</span><span>发起方</span><span>状态</span><span>开始时间</span><span></span></div><div id="rows"></div></div>
  <div class="more" hidden>${btn('ChevronDown', '加载更多', 'more')}</div></section>`
   for (const b of all('.filters select')) b.onchange = () => {
@@ -1133,9 +1168,9 @@ function renderRows() {
   }).join('')
 }
 const dl = (items) => `<dl>${items.map(([k, v]) => `<dt>${h(k)}</dt><dd>${h(v)}</dd>`).join('')}</dl>`
-async function showDetail(id) {
+async function showDetail(id, collection = 'events') {
   const request = ++dialogVersion
-  const v = await api('events/' + id)
+  const v = await api(collection + '/' + id)
   if (request !== dialogVersion) return
   await displayDetail(v)
 }
@@ -1166,6 +1201,8 @@ async function displayDetail(v) {
     term ? 'large' : 'detail',
     kindIcons[v.kind],
   )
+  const output = $('#output', dialog)
+  if (output && v.output && v.state !== 'success') output.scrollTop = output.scrollHeight
   if (term) await playRecording(v.id)
   if (job && (active(v) || v.state === 'pending')) {
     const version = dialogVersion
@@ -1177,7 +1214,12 @@ async function displayDetail(v) {
           updateRecords([b])
           return displayDetail(b)
         }
-        if ($('#output') && b.output) $('#output').textContent = b.output
+        if (output && b.output && b.output !== output.textContent) {
+          const top = output.scrollTop
+          const atEnd = output.scrollHeight - top - output.clientHeight < 4
+          output.textContent = b.output
+          output.scrollTop = atEnd ? output.scrollHeight : top
+        }
       } catch (e) {
         if (version === dialogVersion) showError(dialog, e)
       }
@@ -1381,7 +1423,8 @@ const actions = {
   exportLogs,
   refreshTokens,
   chooseTool,
-  page: go,
+  page: (id) => go(id),
+  counts: () => go('tasks', oldCounts.pending ? 'pending' : ''),
   close: closeDialog,
   settings,
   passwd: changePassword,
@@ -1433,7 +1476,7 @@ const actions = {
     const v = await api('events/' + id)
     if (version === dialogVersion) taskForm(v)
   },
-  detail: showDetail,
+  detail: (id) => showDetail(id),
   refresh: () => refreshRows(),
   resetfilters: () => {
     clearTimeout(filterTimer)

@@ -116,6 +116,13 @@ func TestMCPContract(t *testing.T) {
 		pending.Source != "MCP" || pending.Target != space.ID || pending.Timeout != 37 {
 		t.Fatalf("expected one pending task: %+v, %+v", pending, retry)
 	}
+	link := api.URL + "/#tasks/" + strconv.FormatInt(pending.ID, 10)
+	var review Event
+	call("get_task", object{"id": pending.ID}, &review)
+	call("list_tasks", object{}, &list)
+	if pending.ReviewURL != link || retry.ReviewURL != link || review.ReviewURL != link || len(list.Tasks) != 1 || list.Tasks[0].ReviewURL != link {
+		t.Fatal("missing direct approval URL")
+	}
 	args["command"] = "date"
 	var conflict struct{ Error string }
 	must(t, json.Unmarshal(s.call("POST", "tasks", args, g.Token, 409), &conflict))
@@ -123,7 +130,7 @@ func TestMCPContract(t *testing.T) {
 		t.Fatalf("missing API conflict detail: %s", msg)
 	}
 	call("cancel_task", object{"id": pending.ID}, &canceled)
-	if canceled.ID != pending.ID || canceled.State != "canceled" {
+	if canceled.ID != pending.ID || canceled.State != "canceled" || canceled.ReviewURL != "" {
 		t.Fatalf("unexpected cancellation: %+v", canceled)
 	}
 	var job, result Event
@@ -164,6 +171,18 @@ func TestMCPContract(t *testing.T) {
 	expected := strings.Repeat("数据🙂&\n", 4501)
 	_, err = s.db.Exec("UPDATE events SET result=? WHERE id=?", s.seal(fmt.Sprint("result:", job.ID), []byte(expected)), job.ID)
 	must(t, err)
+	var inline, earlier taskPage
+	text := call("run_command", args, &inline)
+	if inline.ID != job.ID || inline.ReviewURL != "" || len(text) > 16<<10 || inline.Output != strings.Repeat("数据🙂&\n", 50) || inline.OutputBytes != len(expected) || inline.Offset != len(expected)-len(inline.Output) {
+		t.Fatal("retry did not return the saved tail of the same task")
+	}
+	call("get_task", object{"id": job.ID, "tail": 2, "before": inline.Offset}, &earlier)
+	if earlier.Output != strings.Repeat("数据🙂&\n", 2) || earlier.Offset+len(earlier.Output) != inline.Offset {
+		t.Fatal("incorrect previous output page")
+	}
+	call("get_task", object{"id": job.ID, "tail": -1}, nil)
+	call("get_task", object{"id": job.ID, "before": 1}, nil)
+	call("get_task", object{"id": job.ID, "tail": 2, "offset": 3}, nil)
 	var got strings.Builder
 	for {
 		var page taskPage
@@ -219,16 +238,21 @@ func checkMCPToolSchemas(t *testing.T, tools []*mcp.Tool) {
 		fields := required
 		switch name {
 		case "run_command":
-			fields = append(fields, "timeout", "request_id")
+			fields = append(fields, "timeout", "request_id", "no_wait")
 		case "list_tasks":
 			fields = append(fields, "before")
-		case "get_task", "list_hosts":
+		case "get_task":
+			fields = append(fields, "offset", "tail", "before")
+		case "list_hosts":
 			fields = append(fields, "offset")
 		}
 		for _, field := range fields {
 			want := "string"
-			if field == "id" || field == "timeout" || field == "offset" || field == "before" {
+			switch field {
+			case "id", "timeout", "offset", "before", "tail":
 				want = "integer"
+			case "no_wait":
+				want = "boolean"
 			}
 			if schema.Properties[field].Type != want {
 				t.Errorf("%s.%s should be %s", name, field, want)

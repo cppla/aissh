@@ -37,9 +37,10 @@ func usage() {
   aissh setup-code                         查看一次性初始化码
   aissh login https://ssh.example.com      通过安全提示保存用户令牌
   aissh hosts                              列出授权目标
-  aissh run [-timeout 900] [-key KEY] <目标 ID 或名称> '命令'
+  aissh run [-no-wait] [-timeout 900] [-key KEY] <目标 ID 或名称> '命令'
+                                           默认等 3 秒，-no-wait 立即返回
   aissh tasks [-before ID]                 最近任务或指定编号之前的任务
-  aissh task ID                            查看状态、退出码与输出
+  aissh task [-tail 行数] [-before 位置] ID 查看状态、退出码与输出
   aissh cancel ID                          取消自己的任务
   aissh mcp                                启动本地 MCP stdio 适配器
 
@@ -119,25 +120,33 @@ func (p profile) hosts(ctx context.Context) ([]Host, error) {
 	}
 	return v, nil
 }
-func (p profile) run(ctx context.Context, input TaskSpec) (Event, error) {
+func (p profile) run(ctx context.Context, input TaskSpec) (taskPage, error) {
 	if err := input.validate(); err != nil {
-		return Event{}, err
+		return taskPage{}, err
 	}
-	var v Event
+	var v taskPage
 	generated := input.RequestID == ""
 	if generated {
 		input.RequestID = randomID(16)
 	}
-	err := p.request(ctx, "tasks", input, &v)
+	// Opt in via the query string. Older servers ignore it and still return
+	// a task ID. Keep client options out of the strict submission body.
+	path := "tasks"
+	if !input.NoWait {
+		path += "?wait=true"
+	}
+	input.NoWait = false
+	err := p.request(ctx, path, input, &v)
 	if err == nil {
-		if validTaskResponse(v) && v.Target == input.Target {
+		if validTaskResponse(v.Event) && v.Target == input.Target {
+			p.reviewLink(&v.Event)
 			return v, nil
 		}
 		err = errors.New("AiSSH 返回的任务信息不完整或目标不符")
 	}
 	var api apiError
 	if errors.As(err, &api) && api.status >= 400 && api.status < 500 && api.status != http.StatusRequestTimeout {
-		return Event{}, err
+		return taskPage{}, err
 	}
 	// The server may already have executed the command. Never replay it
 	// automatically or echo an arbitrary caller-provided key.
@@ -152,8 +161,17 @@ func (p profile) run(ctx context.Context, input TaskSpec) (Event, error) {
 			key += " " + input.RequestID
 		}
 	}
-	return Event{}, fmt.Errorf("无法确认任务是否已提交（%w）。请先用 %s 核对，重试同一任务时沿用 %s", err, list, key)
+	return taskPage{}, fmt.Errorf("无法确认任务是否已提交（%w）。请先用 %s 核对，重试同一任务时沿用 %s", err, list, key)
 }
+
+// Never forward a link supplied by a server or taken from command output.
+func (p profile) reviewLink(v *Event) {
+	v.ReviewURL = ""
+	if v.State == "pending" {
+		v.ReviewURL = p.URL + "/#tasks/" + strconv.FormatInt(v.ID, 10)
+	}
+}
+
 func validTaskResponse(v Event) bool {
 	if v.ID <= 0 || v.Kind != "task" || v.Target == "" {
 		return false
@@ -177,10 +195,11 @@ func (p profile) tasks(ctx context.Context, before int64) ([]Event, error) {
 	if err := p.request(ctx, path, nil, &list); err != nil {
 		return nil, err
 	}
-	for _, v := range list {
+	for i, v := range list {
 		if !validTaskResponse(v) || before > 0 && v.ID >= before {
 			return nil, errors.New("AiSSH 返回的任务列表不完整或顺序错误")
 		}
+		p.reviewLink(&list[i])
 		before = v.ID
 	}
 	return list, nil
@@ -197,6 +216,7 @@ func (p profile) requestTask(ctx context.Context, id int64, suffix string, in an
 	if v.ID != id || !validTaskResponse(v.Event) {
 		return taskPage{}, errors.New("AiSSH 返回的任务信息不完整或编号不符")
 	}
+	p.reviewLink(&v.Event)
 	return v, nil
 }
 
@@ -294,6 +314,7 @@ func command(args []string) error {
 		return nil
 	}
 	var taskID, before int64
+	var output outputQuery
 	var spec TaskSpec
 	switch args[0] {
 	case "login":
@@ -318,16 +339,33 @@ func command(args []string) error {
 			return fmt.Errorf("用法: aissh %s", args[0])
 		}
 	case "task", "cancel":
-		if len(args) != 2 {
+		argv := args[1:]
+		if args[0] == "task" {
+			flags := flag.NewFlagSet("task", flag.ContinueOnError)
+			flags.IntVar(&output.Tail, "tail", 0, "只读最后几行")
+			flags.IntVar(&output.Before, "before", 0, "从上次返回的 offset 往前读")
+			if err := flags.Parse(argv); err != nil {
+				if errors.Is(err, flag.ErrHelp) {
+					return nil
+				}
+				return err
+			}
+			if flags.NFlag() > 0 && output.Tail <= 0 {
+				return errors.New("请用 -tail 指定正数行数")
+			}
+			argv = flags.Args()
+		}
+		if len(argv) != 1 {
 			return errors.New("请指定任务编号")
 		}
 		var err error
-		taskID, err = strconv.ParseInt(args[1], 10, 64)
+		taskID, err = strconv.ParseInt(argv[0], 10, 64)
 		if err != nil || taskID <= 0 {
 			return errors.New("任务编号须为正整数")
 		}
 	case "run":
 		flags := flag.NewFlagSet("run", flag.ContinueOnError)
+		flags.BoolVar(&spec.NoWait, "no-wait", false, "立即返回任务编号，不等待执行结果")
 		flags.IntVar(&spec.Timeout, "timeout", 900, "超时秒数")
 		flags.StringVar(&spec.RequestID, "key", "", "幂等标识")
 		argv := args[1:]
@@ -341,7 +379,7 @@ func command(args []string) error {
 			return err
 		}
 		if flags.NArg() != 2 {
-			return errors.New("用法: aissh run [-timeout 900] [-key KEY] <目标> '命令'")
+			return errors.New("用法: aissh run [-no-wait] [-timeout 900] [-key KEY] <目标> '命令'")
 		}
 		if spec.Timeout == 0 {
 			return errors.New("超时范围 1 至 86400 秒")
@@ -384,7 +422,12 @@ func command(args []string) error {
 	case "tasks":
 		out, e = p.tasks(ctx, before)
 	case "task", "cancel":
-		out, e = p.task(ctx, taskID, args[0] == "cancel")
+		if output.Tail != 0 || output.Before != 0 {
+			output.ID = taskID
+			out, e = p.readOutput(ctx, output)
+		} else {
+			out, e = p.task(ctx, taskID, args[0] == "cancel")
+		}
 	case "mcp":
 		p.via = "MCP"
 		return p.mcp(ctx)

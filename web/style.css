@@ -667,8 +667,15 @@ select option { background: var(--panel); color: var(--text); }
   padding: 0 5px;
   border-radius: 6px;
 }
+.task-nav {
+  display: flex;
+  position: relative;
+  align-self: stretch;
+}
 #counts {
   position: absolute;
+  width: auto;
+  height: auto;
   top: 1px;
   right: 1px;
   background: var(--info);
@@ -678,7 +685,9 @@ select option { background: var(--panel); color: var(--text); }
   line-height: 15px;
   padding-inline: 3px;
 }
+#counts::before { content: ''; position: absolute; inset: -5px; }
 #counts.pending { background: var(--signal); color: #201008; }
+#counts:hover { box-shadow: 0 0 0 2px var(--panel), 0 0 0 3px var(--accent); }
 @media (min-width: 821px) {
   .top, .top nav, .top nav button, .top .logo, .user, .user .appearance { flex-direction: column; }
   .top {

@@ -25,7 +25,7 @@ func TestConcurrentTaskRetriesByToken(t *testing.T) {
 		return TaskSpec{Target: "cloud", Command: commands[i], RequestID: "step-1"}
 	}
 	type submission struct {
-		event Event
+		event taskPage
 		err   error
 	}
 	const attempts = 8

@@ -19,6 +19,13 @@ func TestMCPOutputWithLegacyServer(t *testing.T) {
 		}
 		_ = reply(w, Event{ID: 8, Kind: "task", State: "success", Target: "cloud", Detail: strings.Repeat("x", 16000), Output: full})
 	})
+	tail, err := p.mcpOutput(t.Context(), outputQuery{ID: 8, Tail: 10})
+	must(t, err)
+	earlier, err := p.mcpOutput(t.Context(), outputQuery{ID: 8, Tail: 10, Before: tail.Offset})
+	must(t, err)
+	if tail.Output != strings.Repeat("中🙂<&\n", 10) || earlier.Output != tail.Output || earlier.Offset+len(earlier.Output) != tail.Offset {
+		t.Fatal("legacy server did not support reverse reading")
+	}
 	var result strings.Builder
 	for {
 		page, err := p.mcpOutput(t.Context(), outputQuery{ID: 8, Offset: result.Len()})

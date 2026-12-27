@@ -10,7 +10,6 @@ import (
 	"log"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -21,6 +20,7 @@ type TaskSpec struct {
 	Command   string `json:"command" jsonschema:"Single shell invocation. No secrets. Runs in a new SSH session."`
 	Timeout   int    `json:"timeout,omitempty" jsonschema:"Timeout in seconds (default 900, max 86400)."`
 	RequestID string `json:"request_id,omitempty" jsonschema:"Reuse this unique key when retrying an identical submission."`
+	NoWait    bool   `json:"no_wait,omitempty" jsonschema:"Return immediately for a known long-running command. Does not change the execution timeout."`
 }
 
 // A masked audit summary is not an idempotency key. Retain only an encrypted
@@ -89,6 +89,16 @@ func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
 	if !u.allows(in.Target) {
 		return fail(403, "令牌没有此目标的访问权限")
 	}
+	// Both new submissions and retries may wait for the same worker. Release
+	// the lock first so it can finish and other requests can cancel or submit.
+	respond := func(v Event) error {
+		worker := a.running[v.ID]
+		unlock()
+		if v.State == "pending" || in.NoWait || r.URL.Query().Get("wait") != "true" {
+			return reply(w, v)
+		}
+		return a.waitForTask(w, r, v, worker)
+	}
 	// A retry reads the original task even if the host is now unavailable.
 	// Only a new submission needs a usable host.
 	var nonce any
@@ -108,8 +118,7 @@ func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
 			if !same || v.Target != in.Target || v.Timeout != in.Timeout {
 				return fail(409, "请求标识已用于其他任务")
 			}
-			unlock()
-			return reply(w, v)
+			return respond(v)
 		}
 		if e != sql.ErrNoRows {
 			return e
@@ -171,8 +180,41 @@ func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
 	if !u.Admin {
 		v.IP = ""
 	}
-	unlock()
-	return reply(w, v)
+	return respond(v)
+}
+
+func (a *App) waitForTask(w http.ResponseWriter, r *http.Request, v Event, worker *taskWorker) error {
+	if worker != nil {
+		select {
+		case <-worker.done:
+		case <-time.After(3 * time.Second):
+		case <-r.Context().Done():
+			return r.Context().Err()
+		}
+	}
+	// An accepted task outlives both the request and a revoked grant.
+	// Recheck access before returning any newly available output.
+	u, err := a.authenticate(r)
+	if err != nil || !u.allows(v.Target) {
+		return fail(403, fmt.Sprintf("任务 #%d 已提交，当前无法读取结果，请在工作台核对", v.ID))
+	}
+	latest, err := a.getEvent(r.Context(), u, v.ID, true)
+	if err != nil {
+		v.Msg = "已提交，暂时无法读取最新状态。请按编号查询，无需重新提交。"
+		return reply(w, v)
+	}
+	if latest.State == "queued" || latest.State == "running" || latest.State == "canceling" {
+		latest.Output = ""
+	}
+	// Bound the first result on the wire as well as in the AI context.
+	if len(latest.Output) > outputBudget || len(jsonBytes(latest.Output))-2 > outputBudget {
+		page, err := tailPage(latest, 50, 0)
+		if err != nil {
+			return err
+		}
+		return reply(w, page)
+	}
+	return reply(w, latest)
 }
 
 func (a *App) taskCommand(id int64) (string, error) {
@@ -198,8 +240,8 @@ func (a *App) collectTaskStops(rows *sql.Rows, err error) (func(), error) {
 		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
-		if stop := a.running[id]; stop != nil {
-			stops = append(stops, stop)
+		if worker := a.running[id]; worker != nil {
+			stops = append(stops, worker.cancel)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -274,7 +316,7 @@ func (a *App) taskAction(w http.ResponseWriter, r *http.Request, u Actor) error 
 				next = "canceled"
 			}
 		} else if action == "cancel" && a.running[id] != nil && (v.State == "running" || v.State == "queued") {
-			next, stop = "canceling", a.running[id]
+			next, stop = "canceling", a.running[id].cancel
 		} else {
 			return fail(409, "此任务无法再取消或拒绝")
 		}
@@ -321,13 +363,20 @@ func (a *App) taskAction(w http.ResponseWriter, r *http.Request, u Actor) error 
 	return reply(w, v)
 }
 
+type taskWorker struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
 // Queue and cancellation are owned by the server, never the originating HTTP request.
 func (a *App) startLocked(v Event) {
 	ctx, cancel := context.WithCancel(context.Background())
-	a.running[v.ID] = cancel
+	worker := &taskWorker{cancel: cancel, done: make(chan struct{})}
+	a.running[v.ID] = worker
 	a.jobs.Add(1)
 	go func() {
 		defer a.jobs.Done()
+		defer close(worker.done)
 		defer cancel()
 		defer func() { a.tasksMu.Lock(); delete(a.running, v.ID); a.tasksMu.Unlock() }()
 		select {
@@ -341,31 +390,6 @@ func (a *App) startLocked(v Event) {
 	}()
 }
 
-type limitedOutput struct {
-	mu       sync.Mutex
-	b        bytes.Buffer
-	overflow bool
-}
-
-func (o *limitedOutput) Write(b []byte) (int, error) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	n := min(len(b), 1024*1024-o.b.Len())
-	if n < len(b) {
-		o.overflow = true
-	}
-	o.b.Write(b[:n])
-	return len(b), nil
-}
-func (o *limitedOutput) bytes() []byte {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	s := o.b.String()
-	if o.overflow {
-		s += "\n[仅保留前 1 MiB 输出]"
-	}
-	return []byte(redact(s))
-}
 func (a *App) run(parent context.Context, v Event) {
 	ctx, cancel := context.WithTimeout(parent, time.Duration(v.Timeout)*time.Second)
 	defer cancel()
@@ -373,7 +397,7 @@ func (a *App) run(parent context.Context, v Event) {
 	started := false
 	result := func(e error) {
 		cause := ctx.Err()
-		data := output.bytes()
+		data, _ := output.snapshot(-1)
 		a.tasksMu.Lock()
 		defer a.tasksMu.Unlock()
 		// Honor a cancellation accepted before the final write. Keep the
@@ -470,7 +494,7 @@ func (a *App) run(parent context.Context, v Event) {
 	go func() { done <- s.Wait() }()
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
-	last, truncated := 0, false
+	var last int64
 	var warned time.Time
 	for {
 		select {
@@ -481,16 +505,14 @@ func (a *App) run(parent context.Context, v Event) {
 			result(ctx.Err())
 			return
 		case <-tick.C:
-			output.mu.Lock()
-			n, overflow := output.b.Len(), output.overflow
-			output.mu.Unlock()
-			if n == last && truncated == overflow {
+			snapshot, n := output.snapshot(last)
+			if n == last {
 				continue
 			}
 			// The command and SSH login were durably recorded before Start.
 			// A failed progress snapshot must not interrupt or re-run the
 			// command. Retry the latest bounded buffer even if it stays idle.
-			data := a.seal(fmt.Sprint("result:", v.ID), output.bytes())
+			data := a.seal(fmt.Sprint("result:", v.ID), snapshot)
 			if _, err := a.db.ExecContext(ctx, "UPDATE events SET updated=?,result=? WHERE id=?", now(), data, v.ID); err != nil {
 				if ctx.Err() == nil && time.Since(warned) >= time.Minute {
 					warned = time.Now()
@@ -498,7 +520,7 @@ func (a *App) run(parent context.Context, v Event) {
 				}
 				continue
 			}
-			last, truncated = n, overflow
+			last = n
 		}
 	}
 }
