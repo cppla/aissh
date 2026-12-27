@@ -306,7 +306,6 @@ function confirmAction(title, text, label, fn) {
 async function copy(text) {
   try {
     await navigator.clipboard.writeText(text)
-    toast('已复制')
     return true
   } catch {
     const message = '浏览器不允许自动复制，请选中内容手动复制'
@@ -317,6 +316,16 @@ async function copy(text) {
   }
 }
 
+function setupCommands() {
+  const command = (id, name, text) =>
+    `<div class="setup-command"><div><small>${name}<span role="status"></span></small><code id="setup-${id}">${text}</code></div>
+      ${ib('Copy', '复制' + name + '命令', 'copycode', 'setup-' + id)}</div>`
+  return `<div class="setup-commands" aria-label="在服务器上获取初始化码" role="group">
+    ${standalone ? command('docker', 'Docker 单容器', 'docker exec aissh aissh setup-code') :
+      command('compose', 'Docker Compose', 'docker compose exec aissh aissh setup-code') +
+      command('native', '直接运行（项目目录）', 'bin/aissh setup-code')}
+  </div>`
+}
 function loginView(setup) {
   const title = setup ? '初始化工作台' : '登录工作台'
   const named = !setup && usernameRequired
@@ -327,8 +336,8 @@ function loginView(setup) {
  <section class="auth-pane">
  <form class="signin">
  <div class="welcome"><h1>${title}</h1>
- <p>${setup ? '验证初始化码，并为管理员设置密码。' : named ? '使用管理员账号登录 AiSSH。' : '输入管理员密码，进入 AiSSH。'}</p></div>
- ${setup ? field('一次性初始化码', '<input name="setup" autocomplete="off" required placeholder="粘贴服务端生成的初始化码">', `<small>在服务器上运行以下命令获取</small><div class="code">${standalone ? 'docker exec' : 'docker compose exec'} aissh aissh setup-code${ib('Copy', '复制命令', 'copycode')}</div>`) : ''}
+ <p>${setup ? '在服务器上获取初始化码，再设置管理员密码。' : named ? '使用管理员账号登录 AiSSH。' : '输入管理员密码，进入 AiSSH。'}</p></div>
+ ${setup ? field('一次性初始化码', '<input name="setup" autocomplete="off" spellcheck="false" autocapitalize="none" required placeholder="粘贴下方命令返回的初始化码">') + setupCommands() : ''}
  ${named ? field('管理员账号', `<div class="input icon-input">${i('User')}<input type="text" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required placeholder="请输入账号"></div>`) : '<input type="hidden" name="username" autocomplete="username" value="admin">'}
  ${field(setup ? '设置密码' : '管理员密码', password('password', setup ? 'new-password' : 'current-password', setup ? '至少 12 位' : '请输入密码'))}
  ${setup ? field('确认密码', password('confirm', 'new-password', '再次输入密码')) : ''}
@@ -1623,8 +1632,12 @@ const actions = {
   copycode: async (id, el) => {
     const text = id ? document.getElementById(id).textContent : el.parentNode.textContent.trim()
     if (await copy(text)) {
+      const status = $('.setup-command [role="status"]', el.parentNode)
+      if (status) status.textContent = '已复制'
+      else toast('已复制')
       el.innerHTML = i('Check')
       setTimeout(() => {
+        if (status) status.textContent = ''
         if (el.isConnected) el.innerHTML = i('Copy')
       }, 1400)
     }
