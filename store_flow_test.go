@@ -1,6 +1,58 @@
 package main
 
-import "testing"
+import (
+	"bytes"
+	"fmt"
+	"strings"
+	"testing"
+)
+
+func TestRetryPreservesFirstExitAndBoundsOutput(t *testing.T) {
+	s := testServer(t)
+	u := Actor{ID: "admin", Admin: true}
+	first, err := s.event(u, "command", Host{}, "true", "running", 1)
+	must(t, err)
+	second, err := s.event(u, "task", Host{}, "fixture", "running", 0)
+	must(t, err)
+	snapshot := s.seal(fmt.Sprint("result:", second), []byte("partial output"))
+	_, err = s.db.Exec("UPDATE events SET result=? WHERE id=?", snapshot, second)
+	must(t, err)
+	_, err = s.db.Exec(`CREATE TEMP TRIGGER no_results BEFORE UPDATE OF state ON events
+ BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END`)
+	must(t, err)
+	code := 0
+	if err := s.finish(first, "success", "", &code, nil); err == nil {
+		t.Fatal("lost write did not surface an error")
+	}
+	at := s.pendingEnds[first].at
+	code = 1
+	if err := s.finish(first, "interrupted", "disconnect", nil, nil); err == nil {
+		t.Fatal("second write unexpectedly succeeded")
+	}
+	if err := s.finish(second, "failed", "exit 1", &code, bytes.Repeat([]byte("x"), pendingOutputLimit)); err == nil {
+		t.Fatal("oversized result unexpectedly persisted")
+	}
+	if s.pendingBytes != 0 || len(s.pendingEnds) != 2 {
+		t.Fatal("queue dropped metadata or exceeded the output limit")
+	}
+	_, err = s.db.Exec("DROP TRIGGER no_results")
+	must(t, err)
+	must(t, s.retryEnds())
+	must(t, s.retryEnds())
+	finished, err := s.getEvent(u, first, true)
+	must(t, err)
+	if finished.Updated != at || finished.State != "success" || finished.Code == nil || *finished.Code != 0 {
+		t.Fatalf("terminal teardown overwrote known exit: %+v", finished)
+	}
+	job, err := s.getEvent(u, second, true)
+	must(t, err)
+	if job.State != "failed" || job.Output != "partial output" || !strings.Contains(job.Msg, "未能保存完整输出") {
+		t.Fatal("did not preserve last available output with an explicit warning")
+	}
+	if len(s.pendingEnds) != 0 || s.pendingBytes != 0 {
+		t.Fatal("queue did not drain")
+	}
+}
 
 func TestStorePagesAfterWorkspaceRemoval(t *testing.T) {
 	a := testServer(t)

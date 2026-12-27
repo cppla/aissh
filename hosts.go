@@ -136,40 +136,47 @@ func (h *Host) readIdentity(dir string) error {
 	return nil
 }
 func (a *App) host(id string) (Host, error) {
+	h, _, err := a.hostSnapshot(id)
+	return h, err
+}
+
+// Each SSH host save seals the credential with a fresh nonce, even on a
+// rename. The stored blob also identifies the exact revision we just read.
+func (a *App) hostSnapshot(id string) (Host, []byte, error) {
 	if id == "cloud" && a.cloud != nil {
-		return *a.cloud, nil
+		return *a.cloud, nil, nil
 	}
 	var h Host
 	var data, sec []byte
 	e := a.db.QueryRow("SELECT public,secret FROM hosts WHERE id=?", id).Scan(&data, &sec)
 	if e == sql.ErrNoRows {
-		return h, fail(404, "目标不存在或未配置")
+		return h, nil, fail(404, "目标不存在或未配置")
 	}
 	if e != nil {
-		return h, e
+		return h, nil, e
 	}
 	if e = json.Unmarshal(data, &h); e != nil {
-		return h, e
+		return h, nil, e
 	}
 	if h.Workspace != nil {
 		if !workspaceID.MatchString(id) || id != h.ID || a.manager == nil {
-			return h, fail(503, "工作空间未配置")
+			return h, nil, fail(503, "工作空间未配置")
 		}
 		if h.Workspace.expired() {
-			return h, fail(410, "临时 CloudShell 已到期")
+			return h, nil, fail(410, "临时 CloudShell 已到期")
 		}
 		if h.Workspace.State != "running" || h.Fingerprint == "" {
-			return h, fail(409, "请先在网页启动 CloudShell")
+			return h, nil, fail(409, "请先在网页启动 CloudShell")
 		}
 		e = h.workspaceIdentity(a.channels)
-		return h, e
+		return h, nil, e
 	}
 	plain, e := a.open("host:"+id, sec)
 	if e != nil {
-		return h, e
+		return h, nil, e
 	}
 	e = json.Unmarshal(plain, &h.secret)
-	return h, e
+	return h, sec, e
 }
 func (a *App) hosts(u Actor) ([]Host, error) {
 	list := []Host{}
@@ -250,6 +257,17 @@ func connectSSH(ctx context.Context, h Host, enroll bool) (*ssh.Client, string, 
 	_ = conn.SetDeadline(time.Time{})
 	return ssh.NewClient(c, ch, req), "", nil
 }
+func interruptedConnection(ctx context.Context) (state, msg string) {
+	switch context.Cause(ctx) {
+	case errBrowserDisconnected:
+		return "interrupted", errBrowserDisconnected.Error()
+	case context.DeadlineExceeded:
+		return "timeout", "连接等待超时"
+	default:
+		return "canceled", "连接已取消"
+	}
+}
+
 func (a *App) loginSSH(ctx context.Context, u Actor, h Host, parent int64) (*ssh.Client, error) {
 	id, e := a.event(u, "ssh", h, "SSH 登录", "running", parent)
 	if e != nil {
@@ -257,7 +275,11 @@ func (a *App) loginSSH(ctx context.Context, u Actor, h Host, parent int64) (*ssh
 	}
 	client, _, e := connectSSH(ctx, h, false)
 	if e != nil {
-		a.finish(id, "failed", message(e), nil, nil)
+		state, msg := "failed", message(e)
+		if ctx.Err() != nil {
+			state, msg = interruptedConnection(ctx)
+		}
+		a.finish(id, state, msg, nil, nil)
 		return nil, e
 	}
 	if err := a.finish(id, "success", "", nil, nil); err != nil {
@@ -303,8 +325,9 @@ func (a *App) saveHost(w http.ResponseWriter, r *http.Request, u Actor) error {
 		return reply(w, map[string]string{"fingerprint": pin})
 	}
 	action := "添加主机"
+	var previous []byte
 	if h.ID != "" {
-		old, e := a.host(h.ID)
+		old, version, e := a.hostSnapshot(h.ID)
 		if e != nil {
 			return e
 		}
@@ -314,6 +337,7 @@ func (a *App) saveHost(w http.ResponseWriter, r *http.Request, u Actor) error {
 		if h.secret.Secret == "" && h.Auth == old.Auth {
 			h.secret = old.secret
 		}
+		previous = version
 		action = "更新主机"
 	} else {
 		h.ID = randomID(12)
@@ -328,7 +352,7 @@ func (a *App) saveHost(w http.ResponseWriter, r *http.Request, u Actor) error {
 	c.Close()
 	data := a.seal("host:"+h.ID, jsonBytes(h.secret))
 	// Authentication may take seconds. Do not hold a SQLite transaction
-	// across the network request or report a deleted host as updated.
+	// across the network request or overwrite a concurrent change.
 	tx, e := a.db.Begin()
 	if e != nil {
 		return e
@@ -338,7 +362,7 @@ func (a *App) saveHost(w http.ResponseWriter, r *http.Request, u Actor) error {
 	if action == "添加主机" {
 		result, e = tx.Exec("INSERT INTO hosts(id,name,public,secret) VALUES(?,?,?,?)", h.ID, h.Name, jsonBytes(h), data)
 	} else {
-		result, e = tx.Exec("UPDATE hosts SET name=?,public=?,secret=? WHERE id=?", h.Name, jsonBytes(h), data, h.ID)
+		result, e = tx.Exec("UPDATE hosts SET name=?,public=?,secret=? WHERE id=? AND secret=?", h.Name, jsonBytes(h), data, h.ID, previous)
 	}
 	if e != nil {
 		if strings.Contains(e.Error(), "UNIQUE") {
@@ -349,7 +373,7 @@ func (a *App) saveHost(w http.ResponseWriter, r *http.Request, u Actor) error {
 	if n, err := result.RowsAffected(); err != nil {
 		return err
 	} else if n != 1 {
-		return fail(409, "主机已移除，请刷新后重试")
+		return fail(409, "主机已被修改或移除，请刷新后重试")
 	}
 	if _, e = insertEvent(tx, u, "host", h, action+" · "+h.Fingerprint, "success", 0); e != nil {
 		return e
@@ -373,8 +397,8 @@ func (a *App) removeHost(w http.ResponseWriter, r *http.Request, u Actor) error 
 			return err
 		}
 	}
-	a.tasksMu.Lock()
-	defer a.tasksMu.Unlock()
+	unlock := lockUntilReply(&a.tasksMu)
+	defer unlock()
 	h, e := a.host(r.PathValue("id"))
 	if e != nil {
 		return e
@@ -410,5 +434,6 @@ func (a *App) removeHost(w http.ResponseWriter, r *http.Request, u Actor) error 
 	if e = tx.Commit(); e != nil {
 		return e
 	}
+	unlock()
 	return reply(w, map[string]bool{"ok": true})
 }

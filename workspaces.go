@@ -152,8 +152,8 @@ func (a *App) createWorkspace(w http.ResponseWriter, r *http.Request, u Actor) e
 	if err := decode(w, r, &in); err != nil {
 		return err
 	}
-	a.workspaceMu.Lock()
-	defer a.workspaceMu.Unlock()
+	unlock := lockUntilReply(&a.workspaceMu)
+	defer unlock()
 	if err := r.Context().Err(); err != nil {
 		return err
 	}
@@ -200,6 +200,7 @@ func (a *App) createWorkspace(w http.ResponseWriter, r *http.Request, u Actor) e
 		return err
 	}
 	a.finish(event, "success", "", nil, nil)
+	unlock()
 	return reply(w, h)
 }
 
@@ -227,8 +228,8 @@ func (a *App) workspaceAction(w http.ResponseWriter, r *http.Request, u Actor) e
 	if err := decode(w, r, &in); err != nil {
 		return err
 	}
-	a.workspaceMu.Lock()
-	defer a.workspaceMu.Unlock()
+	unlock := lockUntilReply(&a.workspaceMu)
+	defer unlock()
 	if err := r.Context().Err(); err != nil {
 		return err
 	}
@@ -270,6 +271,7 @@ func (a *App) workspaceAction(w http.ResponseWriter, r *http.Request, u Actor) e
 		return err
 	}
 	a.finish(event, "success", "", nil, nil)
+	unlock()
 	if action == "delete" {
 		return reply(w, object{"ok": true})
 	}

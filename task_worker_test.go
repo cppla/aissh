@@ -7,6 +7,47 @@ import (
 	"time"
 )
 
+func TestCompletedWorkerRetriesStorageWithoutRerunningSSH(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	host, calls := sshFixture(t)
+	host.ID = "cloud"
+	s.cloud = &host
+	_, err := s.db.Exec(`CREATE TEMP TRIGGER block_worker_result BEFORE UPDATE OF state ON events
+ WHEN OLD.kind='task' AND NEW.state='failed' BEGIN SELECT RAISE(ABORT, 'result unavailable'); END`)
+	must(t, err)
+	spec := TaskSpec{Target: "cloud", Command: "fixture", RequestID: "one-execution"}
+	var v Event
+	must(t, json.Unmarshal(s.call("POST", "tasks", spec, "", 200), &v))
+	s.jobs.Wait()
+	read := func() Event {
+		t.Helper()
+		row, err := s.getEvent(Actor{Admin: true}, v.ID, true)
+		must(t, err)
+		return row
+	}
+	if read().State != "running" || calls.Load() != 1 || len(s.running) != 0 {
+		t.Fatal("expected a completed worker whose final write was blocked")
+	}
+	_, err = s.db.Exec("DROP TRIGGER block_worker_result")
+	must(t, err)
+	drain, err := s.auditWriter(t.TempDir())
+	must(t, err)
+	drain()
+	got := read()
+	if got.State != "failed" || got.Code == nil || *got.Code != 7 || got.Output != "fixture-output\n" {
+		t.Fatalf("worker result missing after storage recovered: %s, code %v, output %q", got.State, got.Code, got.Output)
+	}
+	var retry Event
+	must(t, json.Unmarshal(s.call("POST", "tasks", spec, "", 200), &retry))
+	s.jobs.Wait()
+	var cleared bool
+	must(t, s.db.QueryRow("SELECT secret IS NULL FROM events WHERE id=?", v.ID).Scan(&cleared))
+	if !cleared || retry.ID != v.ID || retry.State != got.State || calls.Load() != 1 {
+		t.Fatal("recovery resubmitted the command or kept an executable copy")
+	}
+}
+
 func TestWorkerCancelBeforeFinalWrite(t *testing.T) {
 	s := testServer(t)
 	// The empty synthetic host fails locally before dialing.

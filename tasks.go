@@ -65,8 +65,8 @@ func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
 	if in.Timeout < 1 || in.Timeout > 86400 || len(in.RequestID) > 100 {
 		return fail(400, "超时范围 1 至 86400 秒，请求标识最长 100 字节")
 	}
-	a.tasksMu.Lock()
-	defer a.tasksMu.Unlock()
+	unlock := lockUntilReply(&a.tasksMu)
+	defer unlock()
 	if !u.Admin {
 		grant, e := a.tokenActor("id", u.ID)
 		if e != nil {
@@ -96,6 +96,7 @@ func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
 			if !same || v.Target != in.Target || v.Timeout != in.Timeout {
 				return fail(409, "请求标识已用于其他任务")
 			}
+			unlock()
 			return reply(w, v)
 		}
 		if e != sql.ErrNoRows {
@@ -143,18 +144,25 @@ func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
 			return e
 		}
 	}
-	if e = tx.Commit(); e != nil {
+	// Capture the complete event before committing. A failed read must
+	// not leave a queued job with no worker. Only the response omits IP.
+	v, e := readEvent(tx.QueryRow("SELECT "+fields+" FROM events WHERE id=?", id))
+	if e != nil {
 		return e
 	}
-	v, e := a.getEvent(u, id, false)
-	if e != nil {
+	if e = tx.Commit(); e != nil {
 		return e
 	}
 	if state == "queued" {
 		a.startLocked(v)
 	}
+	if !u.Admin {
+		v.IP = ""
+	}
+	unlock()
 	return reply(w, v)
 }
+
 func (a *App) taskCommand(id int64) (string, error) {
 	var b []byte
 	if err := a.db.QueryRow("SELECT secret FROM events WHERE id=?", id).Scan(&b); err != nil {
@@ -181,8 +189,9 @@ func (a *App) taskAction(w http.ResponseWriter, r *http.Request, u Actor) error 
 	if err != nil {
 		return err
 	}
-	a.tasksMu.Lock()
-	defer a.tasksMu.Unlock()
+	action := r.PathValue("action")
+	unlock := lockUntilReply(&a.tasksMu)
+	defer unlock()
 	v, e := a.getEvent(u, id, false)
 	if e != nil {
 		return e
@@ -190,7 +199,6 @@ func (a *App) taskAction(w http.ResponseWriter, r *http.Request, u Actor) error 
 	if v.Kind != "task" {
 		return fail(404, "找不到任务")
 	}
-	action := r.PathValue("action")
 	if action != "cancel" && !u.Admin {
 		return fail(403, "需要管理员审批")
 	}
@@ -264,6 +272,7 @@ func (a *App) taskAction(w http.ResponseWriter, r *http.Request, u Actor) error 
 	if e != nil {
 		return e
 	}
+	unlock()
 	return reply(w, v)
 }
 

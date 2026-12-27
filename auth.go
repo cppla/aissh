@@ -123,8 +123,8 @@ func (a *App) signIn(w http.ResponseWriter, r *http.Request) error {
 		return e
 	}
 	u := a.identity(r)
-	a.authMu.Lock()
-	defer a.authMu.Unlock()
+	unlock := lockUntilReply(&a.authMu)
+	defer unlock()
 	a.pruneLocked()
 	if len(a.failures[u.IP]) >= 6 || len(a.failures["*"]) >= 30 {
 		return fail(429, "尝试次数过多，请一分钟后重试")
@@ -185,11 +185,12 @@ func (a *App) signIn(w http.ResponseWriter, r *http.Request) error {
 	ctx, stop := context.WithTimeout(context.Background(), 12*time.Hour)
 	a.sessions[digest(key)] = &session{expires: time.Now().Add(12 * time.Hour), ctx: ctx, stop: stop}
 	a.cookie(w, key, 43200)
+	unlock()
 	return reply(w, object{"ok": true, "username": a.adminName})
 }
 func (a *App) signOut(w http.ResponseWriter, r *http.Request, u Actor) error {
-	a.authMu.Lock()
-	defer a.authMu.Unlock()
+	unlock := lockUntilReply(&a.authMu)
+	defer unlock()
 	if c, e := r.Cookie("aissh_session"); e == nil {
 		delete(a.sessions, digest(c.Value))
 	}
@@ -198,6 +199,7 @@ func (a *App) signOut(w http.ResponseWriter, r *http.Request, u Actor) error {
 	if err := a.record(u, "login", Host{}, "退出工作台", "success", 0); err != nil {
 		return err
 	}
+	unlock()
 	return reply(w, map[string]bool{"ok": true})
 }
 func (a *App) changePassword(w http.ResponseWriter, r *http.Request, u Actor) error {
@@ -208,8 +210,8 @@ func (a *App) changePassword(w http.ResponseWriter, r *http.Request, u Actor) er
 	if e := decode(w, r, &in); e != nil {
 		return e
 	}
-	a.authMu.Lock()
-	defer a.authMu.Unlock()
+	unlock := lockUntilReply(&a.authMu)
+	defer unlock()
 	a.pruneLocked()
 	if len(a.failures[u.IP]) >= 6 {
 		return fail(429, "请一分钟后重试")
@@ -233,6 +235,7 @@ func (a *App) changePassword(w http.ResponseWriter, r *http.Request, u Actor) er
 		delete(a.sessions, key)
 	}
 	a.cookie(w, "", -1)
+	unlock()
 	return reply(w, map[string]bool{"ok": true})
 }
 
@@ -324,8 +327,8 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 		}
 		slices.Sort(in.Hosts)
 		in.Hosts = slices.Compact(in.Hosts)
-		a.tasksMu.Lock()
-		defer a.tasksMu.Unlock()
+		unlock := lockUntilReply(&a.tasksMu)
+		defer unlock()
 		for _, id := range in.Hosts {
 			if _, err := a.host(id); err != nil {
 				return err
@@ -352,11 +355,12 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 		if e = tx.Commit(); e != nil {
 			return e
 		}
+		unlock()
 		return reply(w, map[string]any{"id": id, "token": raw, "expires": expires})
 	case "DELETE":
 		id := r.PathValue("id")
-		a.tasksMu.Lock()
-		defer a.tasksMu.Unlock()
+		unlock := lockUntilReply(&a.tasksMu)
+		defer unlock()
 		tx, e := a.db.Begin()
 		if e != nil {
 			return e
@@ -378,6 +382,7 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 		if e = tx.Commit(); e != nil {
 			return e
 		}
+		unlock()
 		return reply(w, map[string]bool{"ok": true})
 	default:
 		list := []tokenInfo{}

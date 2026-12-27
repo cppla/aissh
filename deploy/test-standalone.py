@@ -326,6 +326,10 @@ done; echo isolated""") == "isolated"
     assert command(a, "cat ~/proof", token=token) == "dev"
     assert command(remote, "echo ssh-after-recreate") == "ssh-after-recreate"
     assert api("tasks/" + str(ran["id"]), token=token)["output"] == "cli-ok"
+    query = "?q=%23" + str(ran["id"])
+    for endpoint in ("tasks", "events"):
+        assert [event["id"] for event in api(endpoint + query)] == [ran["id"]]
+    assert api("export" + query)["id"] == ran["id"]
     print("Passwords, scoped grants, SSH credentials, host pins, work files and history survived.", flush=True)
     # Lose the container in the middle of a task. Nothing should resubmit it.
     once = api("tasks", {"target": a, "command": "echo called >> ~/once; sleep 60"})
@@ -357,8 +361,15 @@ done; echo isolated""") == "isolated"
     assert any(v["kind"] == "ssh" and v.get("target") == remote for v in lines)
     assert any(v.get("command") == "echo ssh-persist" and v["host"] == "SSH fixture · shell@target:2222"
                and v.get("exit_code") == 0 for v in lines)
-    assert any(v.get("command") == "printf cli-ok" and v["source"] == "CLI" for v in lines)
-    assert any(v.get("command") == "printf mcp-ok" and v["source"] == "MCP" and v["state"] == "success" for v in lines)
+    for source in ("CLI", "MCP"):
+        # The submitter and the SSH login must stay linked even after the
+        # container and the web session used to read the records are gone.
+        task, = [v for v in lines if v.get("command") == "printf " + source.lower() + "-ok"
+                 and v["source"] == source and v["state"] == "success"]
+        login, = [v for v in lines if v.get("parent") == task["id"] and v["kind"] == "ssh"
+                  and v["state"] == "success"]
+        assert task["ip"] and login["ip"] == task["ip"] and login["source"] == source
+        assert login["target"] == task["target"] == a and login["owner"] == task["owner"]
     assert any(v["id"] == once["id"] and v["state"] == "interrupted" for v in lines)
     assert [v["seq"] for v in lines] == list(range(1, len(lines) + 1))
     assert any(v.get("target") == b and v["owner"] == "system" for v in lines)

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -15,10 +16,68 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 )
+
+type checkingResponseWriter struct {
+	http.ResponseWriter
+	check func()
+}
+
+func (w checkingResponseWriter) Write(b []byte) (int, error) {
+	w.check()
+	return w.ResponseWriter.Write(b)
+}
+
+// All operations in this test are synchronous, with no competing workers.
+// A lock held in Write would also be held across a slow network response.
+func TestMutationsReleaseLocksBeforeReply(t *testing.T) {
+	check := func(s *testApp) {
+		handler := s.handler
+		s.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler.ServeHTTP(checkingResponseWriter{w, func() {
+				for _, mu := range []*sync.Mutex{&s.authMu, &s.tasksMu, &s.workspaceMu} {
+					if !mu.TryLock() {
+						t.Errorf("%s %s still holds a shared lock while replying", r.Method, r.URL.Path)
+						continue
+					}
+					mu.Unlock()
+				}
+			}}, r)
+		})
+	}
+	password := randomID(18)
+	s := testAdminServer(t, t.TempDir(), &initialAdmin{Username: "ops", Hash: newPassword(password)})
+	check(s)
+	login := object{"username": "ops", "password": password}
+	s.call("POST", "login", login, "", 200)
+	h, _ := sshFixture(t)
+	var saved Host
+	must(t, json.Unmarshal(s.call("POST", "hosts", hostFormFixture{h, h.secret}, "", 200), &saved))
+	g := s.grant(saved.ID, false)
+	spec := TaskSpec{Target: saved.ID, Command: "pwd", RequestID: "submit-once"}
+	var first, retry Event
+	must(t, json.Unmarshal(s.call("POST", "tasks", spec, g.Token, 200), &first))
+	must(t, json.Unmarshal(s.call("POST", "tasks", spec, g.Token, 200), &retry))
+	if first.ID == 0 || retry.ID != first.ID {
+		t.Fatal("retry returned a different task")
+	}
+	s.call("POST", fmt.Sprintf("tasks/%d/cancel", first.ID), object{}, g.Token, 200)
+	s.call("DELETE", "tokens/"+g.ID, nil, "", 200)
+	s.call("DELETE", "hosts/"+saved.ID, nil, "", 200)
+	s.call("POST", "logout", object{}, "", 200)
+	s.call("POST", "login", login, "", 200)
+	s.call("POST", "password", object{"current": password, "password": randomID(18)}, "", 200)
+
+	spaces, _ := workspaceServer(t)
+	check(spaces)
+	space := spaces.space("test", 0)
+	spaces.call("POST", "workspaces/"+space.ID+"/stop", object{}, "", 200)
+	spaces.call("DELETE", "workspaces/"+space.ID, object{"confirm": space.Name}, "", 200)
+}
 
 func TestServerLifecycle(t *testing.T) {
 	if dir := os.Getenv("AISSH_TEST_SERVE_DIR"); dir != "" {
@@ -174,6 +233,34 @@ func TestRequestIDsRejectOverflow(t *testing.T) {
 		s.call("GET", path, nil, "", 400)
 	}
 	s.call("POST", "tasks/"+over+"/cancel", map[string]string{}, "", 400)
+}
+
+func TestSearchDisplayedEventNumberAndHistoricalTarget(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	h := Host{ID: "retired-host-id", Name: "Build", Address: "build.example", User: "ci", Port: 22}
+	u := Actor{ID: "previous-agent-id", Name: "CI", Source: "MCP", IP: "192.0.2.40"}
+	id, err := s.event(u, "task", h, "pwd", "success", 0)
+	must(t, err)
+	number := fmt.Sprintf("#%d", id)
+	must(t, s.record(Actor{ID: "admin"}, "access", Host{}, "批准任务 "+number, "success", id))
+	must(t, s.record(Actor{ID: "admin"}, "task", Host{ID: "new-host-id", Name: "Build"}, "echo "+number+"0", "success", 0))
+	for _, q := range []string{number, " " + number + " ", h.ID, u.ID, "build.example", "192.0.2.40"} {
+		for _, endpoint := range []string{"events", "tasks", "export"} {
+			body := s.call("GET", endpoint+"?q="+url.QueryEscape(q), nil, "", 200)
+			var found []Event
+			if endpoint == "export" {
+				var v Event
+				must(t, json.Unmarshal(body, &v))
+				found = append(found, v)
+			} else {
+				must(t, json.Unmarshal(body, &found))
+			}
+			if len(found) != 1 || found[0].ID != id {
+				t.Fatalf("%s search %q failed to identify event %d", endpoint, q, id)
+			}
+		}
+	}
 }
 
 func TestWatchedRecordStatesIncludeSecondPage(t *testing.T) {

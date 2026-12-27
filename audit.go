@@ -227,24 +227,29 @@ func (a *App) auditWriter(dir string) (func(), error) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		var warn time.Time
+		var warn, warnEnds time.Time
+		stopping := false
 		for {
-			n, e := a.flushAudit(dir)
-			if e != nil && !errors.Is(e, sql.ErrConnDone) && time.Since(warn) > time.Minute {
-				warn = time.Now()
-				log.Printf("审计日志写入失败，记录保留在数据库中等待重试: %v", e)
+			if err := a.retryEnds(); err != nil && (stopping || time.Since(warnEnds) > time.Minute) {
+				warnEnds = time.Now()
+				log.Printf("仍有执行结果未保存到数据库: %v", err)
 			}
-			if n > 0 && e == nil {
-				continue
+			for {
+				n, e := a.flushAudit(dir)
+				if e != nil && !errors.Is(e, sql.ErrConnDone) && time.Since(warn) > time.Minute {
+					warn = time.Now()
+					log.Printf("审计日志写入失败，记录保留在数据库中等待重试: %v", e)
+				}
+				if e != nil || n == 0 {
+					break
+				}
+			}
+			if stopping {
+				return
 			}
 			select {
 			case <-ctx.Done():
-				for {
-					n, e := a.flushAudit(dir)
-					if e != nil || n == 0 {
-						return
-					}
-				}
+				stopping = true
 			case <-time.After(500 * time.Millisecond):
 			}
 		}

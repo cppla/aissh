@@ -74,6 +74,38 @@ func TestHostRenameAndCredentials(t *testing.T) {
 	}
 }
 
+func TestHostEditDuringSSHLoginKeepsNewerCredential(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	h, _ := sshFixture(t)
+	var edit Host
+	must(t, json.Unmarshal(s.call("POST", "hosts", hostFormFixture{h, h.secret}, "", 200), &edit))
+	// Simulate a second save committing a credential-only change while
+	// the old form is still waiting on its SSH check.
+	newer := credential{Secret: randomID(24)}
+	_, err := s.db.Exec("CREATE TEMP TABLE newer_host(secret BLOB)")
+	must(t, err)
+	_, err = s.db.Exec("INSERT INTO newer_host VALUES (?)", s.seal("host:"+edit.ID, jsonBytes(newer)))
+	must(t, err)
+	_, err = s.db.Exec(`CREATE TEMP TRIGGER concurrent_save AFTER UPDATE OF state ON events
+		WHEN NEW.kind='ssh' AND NEW.state='success' BEGIN
+		UPDATE hosts SET secret=(SELECT secret FROM newer_host) WHERE id=NEW.target;
+		END`)
+	must(t, err)
+	edit.Name = "stale rename"
+	s.call("POST", "hosts", edit, "", 409)
+	got, err := s.host(edit.ID)
+	must(t, err)
+	if got.Name != h.Name || got.secret != newer {
+		t.Error("a slow SSH check overwrote the newer save")
+	}
+	events, err := s.events(Actor{Admin: true}, "host", "", "", edit.ID, 0)
+	must(t, err)
+	if len(events) != 1 {
+		t.Error("a rejected edit was recorded as successful")
+	}
+}
+
 func TestHostChangeAuditRollback(t *testing.T) {
 	s := testServer(t)
 	s.setup()

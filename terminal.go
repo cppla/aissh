@@ -385,11 +385,14 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 		return nil
 	}
 	state, msg := "failed", "无法启动远端终端"
+	opened := false
 	var exitCode *int
 	tag := randomID(18)
 	audit := streamAudit{a: a, u: u, h: h, id: id, start: time.Now(), prefix: []byte("\x1b]777;" + tag + ";")}
 	defer func() {
-		if state == "success" && exitCode == nil {
+		if !opened && ctx.Err() != nil {
+			state, msg = interruptedConnection(ctx)
+		} else if state == "success" && exitCode == nil {
 			switch context.Cause(ctx) {
 			case errBrowserDisconnected:
 				state, msg = "interrupted", errBrowserDisconnected.Error()
@@ -416,6 +419,27 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 			status("error", msg)
 		} else {
 			status("closed", "终端连接已结束")
+		}
+	}()
+	// WebSocket close frames are only processed while reading. Start the
+	// reader before dialing so a closed tab also cancels a slow handshake.
+	type packet struct {
+		kind websocket.MessageType
+		data []byte
+	}
+	incoming := make(chan packet, 4)
+	go func() {
+		for {
+			typ, data, err := ws.Read(ctx)
+			if err != nil {
+				cancel(browserClose(err))
+				return
+			}
+			select {
+			case incoming <- packet{typ, data}:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 	c, e := a.loginSSH(ctx, u, h, id)
@@ -449,6 +473,7 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 		return nil
 	}
 	handshake.Stop()
+	opened = true
 	status("open", strconv.FormatInt(id, 10))
 	state, msg = "success", "终端已关闭"
 	exited := make(chan error, 1)
@@ -456,13 +481,14 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 	go func() {
 		defer cancel(nil)
 		for {
-			typ, data, err := ws.Read(ctx)
-			if err != nil {
-				cancel(browserClose(err))
+			var p packet
+			select {
+			case p = <-incoming:
+			case <-ctx.Done():
 				return
 			}
-			if typ == websocket.MessageBinary {
-				if _, err = input.Write(data); err != nil {
+			if p.kind == websocket.MessageBinary {
+				if _, err := input.Write(p.data); err != nil {
 					return
 				}
 			} else {
@@ -470,7 +496,7 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 					Cols int
 					Rows int
 				}
-				if json.Unmarshal(data, &size) == nil {
+				if json.Unmarshal(p.data, &size) == nil {
 					width, height := dimensions(size.Cols, size.Rows)
 					if session.WindowChange(height, width) != nil {
 						return

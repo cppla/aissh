@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -47,6 +48,15 @@ func decode(w http.ResponseWriter, r *http.Request, out any) error {
 	}
 	return nil
 }
+
+// Defer the returned function for error paths and call it explicitly
+// before writing a successful response. A slow client must never hold a
+// lock needed for unrelated logins, task dispatch or workspace maintenance.
+func lockUntilReply(mu *sync.Mutex) func() {
+	mu.Lock()
+	return sync.OnceFunc(mu.Unlock)
+}
+
 func reply(w http.ResponseWriter, data any) error {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	return json.NewEncoder(w).Encode(data)

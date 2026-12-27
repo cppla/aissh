@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -73,6 +74,10 @@ type App struct {
 	running map[int64]func()
 	workers chan struct{}
 	jobs    sync.WaitGroup
+
+	finishMu     sync.Mutex
+	pendingEnds  map[int64]eventEnd
+	pendingBytes int
 }
 
 func now() int64 { return time.Now().UnixMilli() }
@@ -276,16 +281,87 @@ func (a *App) record(u Actor, kind string, h Host, detail, state string, parent 
 	_, err := a.event(u, kind, h, detail, state, parent)
 	return err
 }
+
+// The command has already ended. Only its final audit write may be retried.
+// Never keep an executable command or plaintext output in this queue.
+type eventEnd struct {
+	at         int64
+	state, msg string
+	code       *int
+	sealed     []byte
+}
+
+const pendingOutputLimit = 8 << 20
+
+// Called under finishMu. Keep the original completion timestamp and avoid
+// overwriting a final state if SQLite committed before reporting an error.
+func (a *App) writeEnd(id int64, end eventEnd) error {
+	_, err := a.db.Exec(`UPDATE events SET updated=?,state=?,msg=?,code=?,result=COALESCE(?,result),secret=NULL
+ WHERE id=? AND state IN ('running','queued','canceling','pending')`,
+		end.at, end.state, end.msg, end.code, end.sealed, id)
+	if err == nil {
+		a.pendingBytes -= len(a.pendingEnds[id].sealed)
+		delete(a.pendingEnds, id)
+	}
+	return err
+}
+
 func (a *App) finish(id int64, state, msg string, code *int, result []byte) error {
-	var data []byte
+	end := eventEnd{at: now(), state: state, msg: msg}
+	if code != nil {
+		end.code = new(*code)
+	}
 	if result != nil {
-		data = a.seal(fmt.Sprint("result:", id), result)
+		end.sealed = a.seal(fmt.Sprint("result:", id), result)
 	}
-	if _, err := a.db.Exec("UPDATE events SET updated=?,state=?,msg=?,code=?,result=?,secret=NULL WHERE id=?", now(), state, msg, code, data, id); err != nil {
-		log.Printf("审计写入失败 #%d: %v", id, err)
-		return err
+	a.finishMu.Lock()
+	defer a.finishMu.Unlock()
+	// Terminal teardown can call finish again with less information, such
+	// as 'interrupted' after a known command exit. Prefer the first result.
+	if original, ok := a.pendingEnds[id]; ok {
+		return a.writeEnd(id, original)
 	}
-	return nil
+	err := a.writeEnd(id, end)
+	if err == nil {
+		return nil
+	}
+	if a.pendingEnds == nil {
+		a.pendingEnds = make(map[int64]eventEnd)
+	}
+	if len(end.sealed)+a.pendingBytes > pendingOutputLimit {
+		end.sealed = nil
+		end.msg = strings.TrimSpace(end.msg + " 存储异常，未能保存完整输出")
+	}
+	a.pendingBytes += len(end.sealed)
+	a.pendingEnds[id] = end
+	log.Printf("审计写入失败 #%d，将重试保存结果: %v", id, err)
+	return err
+}
+
+func (a *App) retryEnds() error {
+	// Allow fresh completions between retries. A busy database may block
+	// each attempt for several seconds, so don't wait that long per entry.
+	a.finishMu.Lock()
+	ids := make([]int64, 0, len(a.pendingEnds))
+	for id := range a.pendingEnds {
+		ids = append(ids, id)
+	}
+	a.finishMu.Unlock()
+	var first error
+	start := time.Now()
+	for _, id := range ids {
+		a.finishMu.Lock()
+		if end, ok := a.pendingEnds[id]; ok {
+			if err := a.writeEnd(id, end); err != nil && first == nil {
+				first = err
+			}
+		}
+		a.finishMu.Unlock()
+		if first != nil && time.Since(start) >= time.Second {
+			break
+		}
+	}
+	return first
 }
 
 func (a *App) getEvent(u Actor, id int64, output bool) (Event, error) {
@@ -348,8 +424,18 @@ func (a *App) events(u Actor, kind, q, state, target string, before int64) ([]Ev
 	if before > 0 {
 		add("id<?", before)
 	}
-	if q != "" {
-		add("instr(lower(detail||' '||actor||' '||label||' '||ip||' '||source||' '||id),lower(?))>0", strings.TrimSpace(q))
+	if q = strings.TrimSpace(q); q != "" {
+		// The UI prints #123. Look up that exact event, even if other
+		// commands or approval messages happen to mention its number.
+		if n, err := strconv.ParseInt(strings.TrimPrefix(q, "#"), 10, 64); strings.HasPrefix(q, "#") && err == nil && n > 0 {
+			add("id=?", n)
+		} else {
+			text := "detail||' '||actor||' '||label||' '||source||' '||target||' '||id"
+			if u.Admin {
+				text += "||' '||ip||' '||owner"
+			}
+			add("instr(lower("+text+"),lower(?))>0", q)
+		}
 	}
 	rows, err := a.db.Query(query+" ORDER BY id DESC LIMIT 50", args...)
 	if err != nil {

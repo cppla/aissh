@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -147,6 +150,62 @@ func TestTerminalSSHExitAudit(t *testing.T) {
 				}
 				if v.State != tc.state || (tc.code < 0) != (v.Code == nil) || v.Code != nil && *v.Code != tc.code {
 					t.Fatalf("wrong %s exit result: %+v", kind, v)
+				}
+			}
+		})
+	}
+}
+
+func TestBrowserDisconnectDuringSSHHandshake(t *testing.T) {
+	for _, normal := range []bool{true, false} {
+		t.Run(fmt.Sprintf("normal=%v", normal), func(t *testing.T) {
+			s := testServer(t)
+			s.setup()
+			// The local fixture accepts TCP but does not send an SSH banner.
+			l, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			must(t, err)
+			defer l.Close()
+			must(t, l.SetDeadline(time.Now().Add(5*time.Second)))
+			s.cloud = &Host{ID: "cloud", Address: "127.0.0.1", Port: l.Addr().(*net.TCPAddr).Port,
+				User: "tester", Auth: "password", secret: credential{Secret: "fixture"}}
+			web := httptest.NewServer(s.handler)
+			defer web.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(web.URL, "http")+"/api/terminal/cloud", &websocket.DialOptions{
+				HTTPHeader: http.Header{"Origin": {web.URL}, "Cookie": {s.cookie.Name + "=" + s.cookie.Value}},
+			})
+			must(t, err)
+			defer ws.CloseNow()
+			peer, err := l.Accept()
+			must(t, err)
+			defer peer.Close()
+			must(t, peer.SetReadDeadline(time.Now().Add(2*time.Second)))
+			reader := bufio.NewReader(peer)
+			_, err = reader.ReadString('\n')
+			must(t, err)
+			closed := make(chan error, 1)
+			go func() {
+				if normal {
+					closed <- ws.Close(websocket.StatusNormalClosure, "close tab")
+				} else {
+					closed <- ws.CloseNow()
+				}
+			}()
+			if _, err := reader.ReadByte(); err != io.EOF {
+				t.Fatalf("SSH connection outlived browser during handshake: %v", err)
+			}
+			must(t, <-closed)
+			s.jobs.Wait()
+			want := "interrupted"
+			if normal {
+				want = "canceled"
+			}
+			for _, kind := range []string{"ssh", "terminal"} {
+				rows, err := s.events(Actor{Admin: true}, kind, "", "", "", 0)
+				must(t, err)
+				if len(rows) != 1 || rows[0].State != want || rows[0].Code != nil {
+					t.Fatalf("%s during connect, want %s, got %+v", kind, want, rows)
 				}
 			}
 		})
