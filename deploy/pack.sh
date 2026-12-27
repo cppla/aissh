@@ -9,7 +9,7 @@ fi
 case "${1:-$(docker version --format '{{.Server.Arch}}')}" in
   arm64|aarch64) arch=arm64; platform=linux/arm64 ;;
   amd64|x86_64)  arch=amd64; platform=linux/amd64 ;;
-  armv7|arm/v7|armv7l) arch=armv7; platform=linux/arm/v7 ;;
+  arm|armv7|arm/v7|armv7l) arch=armv7; platform=linux/arm/v7 ;;
   *) echo 'Specify amd64, arm64 or armv7.' >&2; exit 1 ;;
 esac
 stage=$(mktemp -d)

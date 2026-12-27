@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -41,6 +42,40 @@ func (a *App) password() ([]byte, error) {
 	}
 	return b, err
 }
+
+func authEvent(tx *sql.Tx, u Actor, kind, detail string) error {
+	ts := now()
+	_, err := tx.Exec(`INSERT INTO events(at,updated,kind,actor,owner,source,ip,target,label,detail,state)
+		VALUES(?,?,?,?,?,?,?,'','',?,'success')`, ts, ts, kind, u.Name, u.ID, u.Source, u.IP, redact(detail))
+	return err
+}
+
+// Commit the password and audit together before changing any browser sessions.
+func (a *App) saveWebPassword(u Actor, pass string, setup bool) error {
+	query, detail := "UPDATE settings SET v=? WHERE k='password'", "修改密码，已注销所有浏览器"
+	if setup {
+		query, detail = "INSERT INTO settings(k,v) VALUES('password',?)", "初始化管理员"
+	}
+	hash := newPassword(pass)
+	tx, err := a.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(query, hash); err != nil {
+		return err
+	}
+	if err = authEvent(tx, u, "login", detail); err != nil {
+		return err
+	}
+	if setup {
+		if err = authEvent(tx, u, "login", "登录工作台"); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (a *App) cookie(w http.ResponseWriter, value string, age int) {
 	http.SetCookie(w, &http.Cookie{Name: "aissh_session", Path: "/", Value: value, MaxAge: age, SameSite: http.SameSiteStrictMode, HttpOnly: true, Secure: strings.HasPrefix(a.origin, "https://")})
 }
@@ -121,14 +156,12 @@ func (a *App) signIn(w http.ResponseWriter, r *http.Request) error {
 		if !validNewPassword(in.Password) {
 			return fail(400, "请设置至少 12 位密码")
 		}
-		if _, e = a.db.Exec("INSERT INTO settings(k,v) VALUES('password',?)", newPassword(in.Password)); e != nil {
+		if e = a.saveWebPassword(u, in.Password, true); e != nil {
 			return e
 		}
-		if e = os.Remove(path); e != nil {
-			return e
-		}
-		if e = a.record(u, "login", Host{}, "初始化管理员", "success", 0); e != nil {
-			return e
+		// The code is already inactive. initAdmin retries cleanup on startup.
+		if e = os.Remove(path); e != nil && !os.IsNotExist(e) {
+			log.Printf("无法清理已失效的初始化码: %v", e)
 		}
 	} else {
 		// Do the password check even for a wrong username. A password-only
@@ -138,9 +171,9 @@ func (a *App) signIn(w http.ResponseWriter, r *http.Request) error {
 		if !passwordOK || !usernameOK {
 			return reject()
 		}
-	}
-	if err = a.record(u, "login", Host{}, "登录工作台", "success", 0); err != nil {
-		return err
+		if err = a.record(u, "login", Host{}, "登录工作台", "success", 0); err != nil {
+			return err
+		}
 	}
 	delete(a.failures, u.IP)
 	if len(a.sessions) >= 32 {
@@ -194,7 +227,7 @@ func (a *App) changePassword(w http.ResponseWriter, r *http.Request, u Actor) er
 	if !validNewPassword(in.Password) {
 		return fail(400, "新密码至少 12 位，最多 256 字节")
 	}
-	if _, e = a.db.Exec("UPDATE settings SET v=? WHERE k='password'", newPassword(in.Password)); e != nil {
+	if e = a.saveWebPassword(u, in.Password, false); e != nil {
 		return e
 	}
 	for key, s := range a.sessions {
@@ -202,9 +235,6 @@ func (a *App) changePassword(w http.ResponseWriter, r *http.Request, u Actor) er
 		delete(a.sessions, key)
 	}
 	a.cookie(w, "", -1)
-	if e = a.record(u, "login", Host{}, "修改密码，已注销所有浏览器", "success", 0); e != nil {
-		return e
-	}
 	return reply(w, map[string]bool{"ok": true})
 }
 
@@ -308,7 +338,7 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 		if in.Auto {
 			mode = "自动执行"
 		}
-		if _, e = tx.Exec("INSERT INTO events(at,updated,kind,actor,owner,source,ip,target,label,detail,state) VALUES(?,?,'access',?,?,?,?,?,?,?,'success')", now(), now(), u.Name, u.ID, u.Source, u.IP, "", "", "创建令牌 "+in.Name+" ["+id+"] · "+mode+" · "+strings.Join(in.Hosts, ", ")); e != nil {
+		if e = authEvent(tx, u, "access", "创建令牌 "+in.Name+" ["+id+"] · "+mode+" · "+strings.Join(in.Hosts, ", ")); e != nil {
 			return e
 		}
 		if e = tx.Commit(); e != nil {
@@ -319,17 +349,25 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 		id := r.PathValue("id")
 		a.tasksMu.Lock()
 		defer a.tasksMu.Unlock()
+		tx, e := a.db.Begin()
+		if e != nil {
+			return e
+		}
+		defer tx.Rollback()
+		ts := now()
 		var name string
-		if e := a.db.QueryRow("SELECT name FROM tokens WHERE id=? AND revoked=0", id).Scan(&name); e != nil {
+		if e = tx.QueryRow("UPDATE tokens SET revoked=? WHERE id=? AND revoked=0 RETURNING name", ts, id).Scan(&name); e == sql.ErrNoRows {
 			return fail(404, "找不到有效令牌")
-		}
-		if _, e := a.db.Exec("UPDATE tokens SET revoked=? WHERE id=?", now(), id); e != nil {
+		} else if e != nil {
 			return e
 		}
-		if _, e := a.db.Exec("UPDATE events SET state='rejected',secret=NULL,updated=?,msg='令牌已撤销' WHERE owner=? AND state='pending'", now(), id); e != nil {
+		if _, e = tx.Exec("UPDATE events SET state='rejected',secret=NULL,updated=?,msg='令牌已撤销' WHERE owner=? AND kind='task' AND state='pending'", ts, id); e != nil {
 			return e
 		}
-		if e := a.record(u, "access", Host{}, "撤销令牌 "+name+" ["+id+"]", "success", 0); e != nil {
+		if e = authEvent(tx, u, "access", "撤销令牌 "+name+" ["+id+"]"); e != nil {
+			return e
+		}
+		if e = tx.Commit(); e != nil {
 			return e
 		}
 		return reply(w, map[string]bool{"ok": true})

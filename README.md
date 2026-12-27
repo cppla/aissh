@@ -72,7 +72,7 @@ docker run -d \
 
 ### 管理员登录
 
-- `USER` 和 `PASSWORD` 仅用于单容器首次初始化。账号区分大小写，允许 1 至 64 个字母、数字或下划线，首字符后还可使用 `.`、`-` 和 `@`。密码至少 **12 个字符**，最多 256 字节。首次部署只传一个变量、传入空值或密码过短都会阻止启动。
+- `USER` 和 `PASSWORD` 仅用于单容器首次初始化。账号区分大小写，允许 1 至 64 个字母、数字或下划线，首字符后还可使用 `.`、`-` 和 `@`。密码至少 **12 个字符**，最多 256 字节，不能全为空白或包含回车、换行。首次部署只传一个变量或传入无效值都会阻止启动。
 - `root` 是示例 Web 管理员名称。CloudShell 仍以普通用户运行，CLI 和 MCP 仍需单独授权的令牌。管理员密码按 Argon2id 加盐存储。
 - **已有账号优先**。在网页修改密码后，重启或重建会沿用数据库中的账号和密码。首次登录后即可在下次重建时移除这两项环境变量。已完成旧版初始化的实例继续使用原密码登录。
 - 命令行中的密码可能留在终端历史里。[Docker 会把环境变量保留在容器配置中](https://docs.docker.com/engine/cli/proxy/#configure-the-docker-client)。不想在 Docker 配置中保存密码时，首次部署同时省略 `USER` 和 `PASSWORD`，执行 `docker exec aissh aissh setup-code` 获取一次性初始化码，再去网页设置密码。两种方式都没有默认密码或公开注册。
@@ -124,6 +124,27 @@ grep -h '"command":' /data/aissh/config/logs/audit-*.jsonl | tail -20
 - 点空间旁的 `…` 可停止、启动、重启、重建、删除或授权 AI。重建会结束该空间的进程，保留主目录、身份、授权和原到期时间。永久删除须输入完整名称。
 - 临时空间到期会断开终端、中断任务、拒绝待审批命令、回收工作文件和授权。服务离线期间到期的空间会在启动时补清理。历史审计、任务输出、回放和已有备份保留。
 - 只有网页登录的管理员可以管理空间。AI 默认逐条审批。删除空间会移除其令牌授权，只授权给该空间的令牌会失效。重新创建同名空间会得到新 ID。
+
+### 在 CloudShell 使用 Debian
+
+默认空间和新建空间都使用 **Debian 13（trixie）和 Bash**。打开终端就能使用 Git、OpenSSH、SCP、rsync、curl、wget、Python 3、Nano、Vim Tiny、less、tree、tar、zip 和 unzip。交互式 Bash 支持 Tab 补全。可以先试试这些命令。
+
+```bash
+cat /etc/os-release
+cat /proc/cpuinfo
+free -h
+df -h
+ps aux
+top -bn1
+ping -c 3 127.0.0.1
+```
+
+- 直接运行 `top` 会定时刷新，按 `q` 退出。AI 或脚本建议使用 `top -b -n 1`。单容器中，`top`、`ps`、`ps aux`、`ps -ef` 仅列出当前空间的进程和程序名，省略命令参数。CPU、内存、负载和任务总数等汇总反映共享系统，`nproc` 可查看当前可用的逻辑核数。
+- 默认空间可联网，新增空间默认断网。需要 `ping`、`ip addr`、`ip -br addr`、`ip route`、`dig +short` 时请选择允许联网的空间。`dig` 调用 `kdig`，支持常用查询。外部主机或网络可能禁止 ICMP。系统不需要额外授予原始套接字权限。
+- 单容器通过只读查询提供常用的 `top`、`ps`、`lscpu`、`df` 和 `ip` 视图，只支持部分选项。进程目录、其他空间的连接详情、修改网络设置等操作仍受限制。需要完整的独立进程和网络视图时，可使用 [Compose 独立容器](deploy/COMPOSE.md)。
+- 系统目录只读。把脚本、`~/.ssh/config` 和项目放在自己的主目录。Python 项目可用 `python3 -m venv ~/.venv` 创建环境，再执行 `source ~/.venv/bin/activate` 使用其中的 pip。
+
+**从 Alpine 单容器版升级**　构建新镜像，按上面的[备份步骤](#持久数据和备份)停机和备份，再用原目录重建容器。登录信息、历史记录、空间 ID 和工作文件保留，原有 `~/.bashrc` 不会被覆盖。依赖 Alpine、musl 或特定 Python 版本的可执行文件和虚拟环境可能需要在 Debian 中重建。使用 Compose 的旧空间请看[升级说明](deploy/COMPOSE.md)。
 
 ### 权限和隔离范围
 
@@ -188,7 +209,7 @@ MCP 提交任务请使用 `list_hosts` 返回的准确 ID。受管空间的 `wor
 
 ## 离线部署
 
-需要离线安装时直接在源码目录运行 `sh deploy/pack.sh`，默认使用 Docker 引擎的架构，也可指定 `amd64`、`arm64` 或 `armv7`。例如 `sh deploy/pack.sh arm64` 生成 `dist/aissh-linux-arm64.tar.gz`，包含一份镜像、Compose 文件和启动脚本。跨架构打包需要构建器能执行目标平台的 Alpine 指令。
+需要离线安装时直接在源码目录运行 `sh deploy/pack.sh`，默认使用 Docker 引擎的架构，也可指定 `amd64`、`arm64` 或 `armv7`。例如 `sh deploy/pack.sh arm64` 生成 `dist/aissh-linux-arm64.tar.gz`，包含一份镜像、Compose 文件和启动脚本。跨架构打包需要构建器能运行目标平台的 Debian 工具。
 
 ## 开发与验证
 
@@ -196,6 +217,9 @@ MCP 提交任务请使用 `list_hosts` 返回的准确 ID。受管空间的 `wor
 go test -race ./...
 go vet ./...
 # 可选，使用一次性 Docker 项目，含真实的 1 分钟到期测试
+# 设置 AISSH_TEST_PTY 后也会通过 WebSocket 测试交互终端、top 和命令审计
+go build -o bin/test-pty deploy/testdata/pty.go
+export AISSH_TEST_PTY="$PWD/bin/test-pty"
 python3 -B deploy/test-standalone.py
 python3 -B deploy/test-workspaces.py
 go build -o bin/aissh .

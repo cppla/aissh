@@ -1,4 +1,4 @@
-import { $, i, ib, h, page, api, currentHost, toast, standalone } from './app.js'
+import { $, i, ib, h, page, api, currentHost, toast, standalone, sshLabel } from './app.js'
 export const tabs = []
 let sequence = 0,
   chosen = '',
@@ -35,6 +35,7 @@ function terminal(readOnly = false) {
     theme,
     cursorBlink: !readOnly,
     cursorStyle: 'block',
+    cursorInactiveStyle: 'none',
     scrollback: 10000,
     allowProposedApi: false,
     disableStdin: readOnly,
@@ -43,6 +44,13 @@ function terminal(readOnly = false) {
   })
 }
 const current = () => tabs.find((t) => t.uid === chosen)
+// Queue RIS (ESC c) with the output bytes so pending writes and partial UTF-8 end before reset.
+const resetSequence = new Uint8Array([0x1b, 0x63])
+// Full-screen programs such as Vim own their Escape key.
+export function inAlternateScreen(target) {
+  const t = current()
+  return t?.node.contains(target) && t.term.buffer.active.type === 'alternate'
+}
 function status() {
   const t = current(),
     bar = $('#statusbar')
@@ -54,7 +62,7 @@ function status() {
   const online = t.state === 'open',
     lost = t.state === 'closed'
   bar.innerHTML = `<span class="connection ${t.state}"><b></b>${online ? '已连接' : lost ? '已断开' : '连接中'}</span>
- <span class="path">${t.host.workspace ? h(t.host.name) + ' · ' + (t.host.workspace.network ? '允许联网' : '网络关闭') : standalone && t.host.id === 'cloud' ? 'CloudShell · ' + h(t.host.user) : h(t.host.user) + '@' + h(t.host.address) + ':' + t.host.port}</span>
+ <span class="path">${t.host.workspace ? h(t.host.name) + ' · ' + (t.host.workspace.network ? '允许联网' : '网络关闭') : standalone && t.host.id === 'cloud' ? 'CloudShell · ' + h(t.host.user) : h(sshLabel(t.host))}</span>
  ${lost ? `<button data-act="reconnect" data-id="${t.uid}">${i('RefreshCw', 13)}重新连接</button>` : ''}
  <span class="spacer"></span>${t.record ? `<span class="audit-type" title="${t.tracked ? 'Bash 命令与终端输出' : '当前仅记录终端输出，后台任务始终逐条记录'}">${t.tracked ? 'Bash 命令' : '仅输出'} · ${t.limited ? '回放已满' : '回放'}</span>` : ''}${t.record ? `<button data-act="detail" title="查看终端记录" data-id="${h(t.record)}">${i('FileClock', 14)} 记录 #${h(t.record)}</button>` : ''}
  <span class="size">${t.term.cols} × ${t.term.rows}</span><span class="encoding">UTF-8</span>`
@@ -64,8 +72,10 @@ export function layout() {
     screens = $('#screens')
   if (!bar) return
   const focus = $('.shell').classList.contains('focus')
-  $('.focus-mode').innerHTML = i(focus ? 'Minimize' : 'Maximize')
-  $('.focus-mode').title = focus ? '退出专注模式 (Esc)' : '专注模式'
+  const toggle = $('.focus-mode')
+  toggle.innerHTML = i(focus ? 'Minimize' : 'Maximize')
+  toggle.title = focus ? '退出专注模式 (Esc)' : '专注模式'
+  toggle.setAttribute('aria-label', focus ? '退出专注模式' : '专注模式')
   bar.innerHTML = tabs
     .map(
       (t) => `<div class="tab ${chosen === t.uid ? 'active' : ''}">
@@ -87,7 +97,8 @@ export function fit() {
     if (!t || page !== 'terminal' || t.node.hidden || !t.node.clientWidth) return
     t.fit.fit()
     status()
-    if (!$('#dialog').open && !$('.shell')?.classList.contains('mobile-open')) t.term.focus()
+    if (t.state === 'open' && !$('#dialog').open && !$('.shell')?.classList.contains('mobile-open'))
+      t.term.focus()
   })
 }
 export function activate(uid) {
@@ -108,7 +119,7 @@ export function clearTerminal() {
   const t = current()
   if (t) {
     t.term.clear()
-    t.term.focus()
+    if (t.state === 'open') t.term.focus()
   }
 }
 function banner(t) {
@@ -118,25 +129,40 @@ function banner(t) {
     end = '\x1b[0m'
   t.term.writeln('')
   const label = t.host.workspace ? ' · ' + t.host.name.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, '') : ''
-  t.term.writeln('  ' + lilac + '❯_   ' + end + '\x1b[1mAiSSH  ' + lilac + 'CloudShell' + end + label)
+  const system = standalone ? ' · Debian 13' : ''
+  t.term.writeln('  ' + lilac + '❯_   ' + end + '\x1b[1mAiSSH  ' + lilac + 'CloudShell' + end + system + label)
   const expires = t.host.workspace?.expires
   const mode = expires
     ? '临时目录 · ' + new Date(expires).toLocaleString('sv-SE') + ' 到期删除'
     : '持久化目录'
   const home = standalone ? '/config/workspaces/' + t.host.id : '/home/shell'
   t.term.writeln('  ' + lilac + '     ' + muted + home + ' · ' + mode + end)
+  if (t.host.workspace && !t.host.workspace.network)
+    t.term.writeln('       ' + muted + '此空间未联网，ping 和 SSH 等网络命令不可用。' + end)
   t.term.writeln('')
 }
 function attach(t) {
   const term = t.term,
     fitAddon = t.fit
+  term.options.disableStdin = true
+  term.textarea.tabIndex = -1
   fitAddon.fit()
+  const { cols, rows } = term
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws'
   const sock = new WebSocket(
-    `${scheme}://${location.host}/api/terminal/${encodeURIComponent(t.host.id)}?cols=${term.cols}&rows=${term.rows}`,
+    `${scheme}://${location.host}/api/terminal/${encodeURIComponent(t.host.id)}?cols=${cols}&rows=${rows}`,
   )
   t.socket = sock
   sock.binaryType = 'arraybuffer'
+  const disconnected = (message) => {
+    if (t.socket !== sock || t.state === 'closed') return
+    t.state = 'closed'
+    term.options.disableStdin = true
+    term.textarea.tabIndex = -1
+    term.blur()
+    term.writeln('\r\n\x1b[33m' + message + '\x1b[0m')
+    layout()
+  }
   sock.onmessage = (e) => {
     if (t.socket !== sock) return
     if (typeof e.data !== 'string') {
@@ -153,28 +179,23 @@ function attach(t) {
       status()
     } else if (msg.state === 'open') {
       t.state = 'open'
+      if (term.cols !== cols || term.rows !== rows)
+        sock.send(JSON.stringify({ cols: term.cols, rows: term.rows }))
+      term.options.disableStdin = false
+      term.textarea.tabIndex = 0
       t.record = msg.message
       banner(t)
       layout()
       if (t === current()) fit()
-    } else {
-      t.state = 'closed'
-      term.writeln('\r\n\x1b[33m' + msg.message + '\x1b[0m')
-      layout()
-    }
+    } else disconnected(msg.message)
   }
-  sock.onclose = () => {
-    if (t.socket !== sock) return
-    if (t.state !== 'closed') term.writeln('\r\n\x1b[33m连接已断开，可点击下方重新连接。\x1b[0m')
-    t.state = 'closed'
-    layout()
-  }
+  sock.onclose = () => disconnected('连接已断开，可点击下方重新连接。')
 }
 export function reconnect(uid) {
   const t = tabs.find((t) => t.uid === uid)
   if (!t) return
   t.socket?.close()
-  t.term.reset()
+  t.term.write(resetSequence)
   t.state = 'connecting'
   t.record = null
   t.tracked = false
@@ -202,7 +223,7 @@ export function openTerminal(host) {
     }
   })
   term.onResize((size) => {
-    if (t.socket?.readyState === 1) t.socket.send(JSON.stringify(size))
+    if (t.state === 'open' && t.socket?.readyState === 1) t.socket.send(JSON.stringify(size))
     if (current() === t) status()
   })
   tabs.push(t)
@@ -240,6 +261,7 @@ export function disposeAll() {
 export function disposeReplay() {
   if (player) {
     clearTimeout(player.timer)
+    player.resize.disconnect()
     player.term?.dispose()
     player = null
   }
@@ -247,7 +269,14 @@ export function disposeReplay() {
 export async function playRecording(id) {
   const root = $('#player')
   root.innerHTML = '<small>正在读取会话输出…</small>'
-  const data = await api('recordings/' + id)
+  let data
+  try {
+    data = await api('recordings/' + id)
+  } catch (err) {
+    if (!root.isConnected) return
+    root.replaceChildren()
+    throw err
+  }
   if (!root.isConnected) return
   if (!data.length) {
     root.innerHTML = '<p class="explain">暂时没有终端输出</p>'
@@ -256,16 +285,22 @@ export async function playRecording(id) {
   root.innerHTML = `<div class="replay-actions"><span>终端输出 · 只读</span><button class="btn" id="replay">${i('Play', 15)}回放</button></div><div class="replay"></div>`
   const term = terminal(true),
     fit = new FitAddon.FitAddon()
-  const p = (player = { term })
+  const surface = $('.replay', root)
+  const resize = new ResizeObserver(() => {
+    if (player === p && surface.clientWidth) fit.fit()
+  })
+  const p = (player = { term, resize })
   term.loadAddon(fit)
-  term.open($('.replay'))
+  term.open(surface)
+  term.textarea.tabIndex = -1
   fit.fit()
+  resize.observe(surface)
   const write = (b) => term.write(Uint8Array.from(atob(b.data), (x) => x.charCodeAt(0)))
   for (const frame of data) write(frame)
   const b = $('#replay')
   b.onclick = () => {
     clearTimeout(p.timer)
-    term.reset()
+    term.write(resetSequence)
     let index = 0
     b.innerHTML = i('RotateCcw', 15) + '重新回放'
     function step() {

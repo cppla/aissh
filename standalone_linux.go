@@ -51,32 +51,44 @@ func checkMounts() error {
 	if err != nil {
 		return err
 	}
-	config, ssl := false, false
-	for line := range strings.SplitSeq(string(b), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 6 {
-			continue
-		}
-		switch fields[4] {
-		case "/config":
-			config = true
-		case "/ssl":
-			ssl = strings.Contains(","+fields[5]+",", ",ro,")
-		}
-	}
-	if !config {
-		return errors.New("请挂载持久目录 -v /data/aissh/config:/config")
-	}
-	if !ssl {
-		return errors.New("请只读挂载证书目录 -v /data/aissh/ssl:/ssl:ro")
+	if err = checkMountInfo(string(b)); err != nil {
+		return err
 	}
 	if _, err := os.Stat("/var/run/docker.sock"); !os.IsNotExist(err) {
 		return errors.New("单容器模式无需 Docker 套接字，请移除 docker.sock 挂载")
 	}
 	for _, p := range []string{"/config/aissh.db", "/config/master.key"} {
 		if _, err := os.Lstat(p); !os.IsNotExist(err) {
-			return errors.New("检测到旧数据，请将完整的旧数据目录放入 /config/data，防止创建空库")
+			return errors.New("检测到旧数据，请恢复完整的单容器 /config 备份，旧 Compose 数据请使用兼容部署")
 		}
+	}
+	return nil
+}
+
+func checkMountInfo(mounts string) error {
+	config, ssl := false, false
+	for line := range strings.SplitSeq(mounts, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 6 {
+			continue
+		}
+		switch fields[4] {
+		case "/config":
+			config = strings.Contains(","+fields[5]+",", ",rw,")
+			// Optional mountinfo fields precede the separator and filesystem type.
+			_, fs, _ := strings.Cut(line, " - ")
+			if strings.HasPrefix(fs, "tmpfs ") || strings.HasPrefix(fs, "ramfs ") {
+				return errors.New("/config 不能使用临时文件系统，请挂载持久目录")
+			}
+		case "/ssl":
+			ssl = strings.Contains(","+fields[5]+",", ",ro,")
+		}
+	}
+	if !config {
+		return errors.New("请挂载可读写的持久目录 -v /data/aissh/config:/config")
+	}
+	if !ssl {
+		return errors.New("请只读挂载证书目录 -v /data/aissh/ssl:/ssl:ro")
 	}
 	return nil
 }
@@ -91,16 +103,38 @@ func checkStorage(base string) error {
 	}
 	hasDB, hasKey := present("data/aissh.db"), present("data/master.key")
 	hasDefault := present("private/cloud/state.json")
+	incomplete := errors.New("数据不完整，请恢复原 /config 下的数据库、master.key 和工作空间身份")
 	if hasDB != hasKey || hasDB && !hasDefault ||
 		!hasDB && (present("data/setup-code") || hasDefault && !present("data")) {
-		return errors.New("数据不完整，请恢复原 /config 下的数据库、master.key 和工作空间身份")
+		return incomplete
 	}
-	if hasDB {
-		for _, path := range []string{"data/aissh.db", "data/master.key"} {
-			info, err := os.Lstat(filepath.Join(base, path))
-			if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-				return fmt.Errorf("无效的持久文件 /config/%s，请恢复备份", path)
+	if !hasDB {
+		// service.lock and the service logs can predate database creation.
+		// SQLite sidecars, daily audit files and user spaces cannot.
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			if present("data/aissh.db" + suffix) {
+				return incomplete
 			}
+		}
+		for _, dir := range []string{"logs", "private", "workspaces"} {
+			entries, err := os.ReadDir(filepath.Join(base, dir))
+			if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			for _, entry := range entries {
+				name := entry.Name()
+				if dir == "logs" && strings.HasPrefix(name, "audit-") && strings.HasSuffix(name, ".jsonl") ||
+					dir != "logs" && workspaceID.MatchString(name) {
+					return incomplete
+				}
+			}
+		}
+		return nil
+	}
+	for _, path := range []string{"data/aissh.db", "data/master.key", "private/cloud/state.json"} {
+		info, err := os.Lstat(filepath.Join(base, path))
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			return fmt.Errorf("无效的持久文件 /config/%s，请恢复备份", path)
 		}
 	}
 	return nil
@@ -199,7 +233,7 @@ func standalone() error {
 		if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 			return err
 		}
-		return syscall.Exec("/sbin/tini", []string{"tini", "--", launchPath, "standalone"}, os.Environ())
+		return syscall.Exec("/usr/bin/tini", []string{"tini", "--", launchPath, "standalone"}, os.Environ())
 	}
 	init, err := os.ReadFile("/proc/1/comm")
 	if err != nil || os.Getppid() != 1 || (string(init) != "tini\n" && string(init) != "docker-init\n") {

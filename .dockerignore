@@ -11,4 +11,5 @@ deploy/*
 !deploy/sshd_config
 !deploy/sshd_local
 !deploy/workspace-shell.c
+!deploy/cloud-view
 !LICENSE

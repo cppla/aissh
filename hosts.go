@@ -276,9 +276,21 @@ func (a *App) saveHost(w http.ResponseWriter, r *http.Request, u Actor) error {
 	h.Name = strings.TrimSpace(h.Name)
 	h.Group = strings.TrimSpace(h.Group)
 	h.Address = strings.TrimSpace(h.Address)
+	// Store IPv6 literals without brackets. JoinHostPort adds them when dialing.
+	if s := h.Address; strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") && strings.Contains(s, ":") {
+		h.Address = s[1 : len(s)-1]
+	}
 	h.User = strings.TrimSpace(h.User)
 	if !h.valid() || h.Workspace != nil || workspaceID.MatchString(h.ID) {
 		return fail(400, "请检查名称、地址、端口和 SSH 用户名，CloudShell 为保留名称")
+	}
+	// Check before contacting the host. The UNIQUE constraint still handles concurrent saves.
+	var duplicate bool
+	if e := a.db.QueryRow("SELECT EXISTS(SELECT 1 FROM hosts WHERE name=? AND id<>?)", h.Name, h.ID).Scan(&duplicate); e != nil {
+		return e
+	}
+	if duplicate {
+		return fail(409, "该名称已用于主机或工作空间")
 	}
 	if r.URL.Path == "/api/hosts/fingerprint" {
 		_, pin, e := connectSSH(r.Context(), h, true)
@@ -319,7 +331,7 @@ func (a *App) saveHost(w http.ResponseWriter, r *http.Request, u Actor) error {
 	}
 	if e != nil {
 		if strings.Contains(e.Error(), "UNIQUE") {
-			return fail(409, "已有同名主机")
+			return fail(409, "该名称已用于主机或工作空间")
 		}
 		return e
 	}

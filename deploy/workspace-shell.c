@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/landlock.h>
 #include <sched.h>
 #include <seccomp.h>
@@ -36,7 +37,7 @@ static void allow(int rules, const char *path, uint64_t access) {
     close(entry.parent_fd);
 }
 
-static void filesystem(const char *home, const char *temp) {
+static void filesystem(const char *home, const char *temp, const char *reports) {
     int abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
     if (abi < 1) fail("CloudShell requires Linux Landlock");
     uint64_t read = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
@@ -51,15 +52,16 @@ static void filesystem(const char *home, const char *temp) {
     };
     int rules = syscall(SYS_landlock_create_ruleset, &policy, sizeof(policy.handled_access_fs), 0);
     check(rules, "landlock_create_ruleset");
-    allow(rules, "/bin", tools);
-    allow(rules, "/lib", tools);
+    // Debian uses a merged /usr. /bin, /sbin and /lib are symlinks.
     allow(rules, "/usr", tools);
     allow(rules, "/etc", read);
     const char *devices[] = {"/dev/null", "/dev/zero", "/dev/tty", "/dev/random", "/dev/urandom", NULL};
     for (int i = 0; devices[i]; ++i)
         allow(rules, devices[i], LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE);
-    const char *stats[] = {"/proc/uptime", "/proc/meminfo", "/proc/loadavg", "/proc/cpuinfo", NULL};
+    const char *stats[] = {"/proc/uptime", "/proc/meminfo", "/proc/loadavg", "/proc/cpuinfo",
+                           "/proc/stat", "/proc/vmstat", "/proc/version", NULL};
     for (int i = 0; stats[i]; ++i) allow(rules, stats[i], LANDLOCK_ACCESS_FS_READ_FILE);
+    if (reports) allow(rules, reports, read);
     allow(rules, home, work);
     allow(rules, temp, work);
     check(syscall(SYS_landlock_restrict_self, rules, 0), "landlock_restrict_self");
@@ -124,9 +126,10 @@ int main(int argc, char **argv) {
     if (probe) dir = "cloud";
     if (!dir || !(strcmp(dir, "cloud") == 0 || (strlen(dir) == 27 && !strncmp(dir, "cs-", 3) &&
                   strspn(dir + 3, "0123456789abcdef") == 24))) return 126;
-    char home[80], temp[80];
+    char home[80], temp[80], reports[96];
     snprintf(home, sizeof(home), "/config/workspaces/%s", dir);
     snprintf(temp, sizeof(temp), "/run/aissh/tmp/%s", dir);
+    snprintf(reports, sizeof(reports), "/run/aissh/channels/%s/reports", dir);
     struct stat st;
     if (!probe && (!name || lstat(home, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid())) return 126;
     int net = getenv("AISSH_NET") && !strcmp(getenv("AISSH_NET"), "1");
@@ -139,9 +142,11 @@ int main(int argc, char **argv) {
     limit(RLIMIT_CORE, 0);
     limit(RLIMIT_NOFILE, 1024);
     limit(RLIMIT_NPROC, 128);
-    limit(RLIMIT_AS, (rlim_t)mem * 1024 * 1024);
+    // Avoid wrapping at 4 GiB or selecting RLIM_INFINITY on 32-bit ARM.
+    uint64_t bytes = (uint64_t)mem << 20;
+    limit(RLIMIT_AS, bytes >= ULONG_MAX ? ULONG_MAX - 1 : (rlim_t)bytes);
     restrict_cpu(cores);
-    filesystem(home, temp);
+    filesystem(home, temp, probe ? NULL : reports);
     filter(net);
     if (probe) return 0;
     check(setenv("HOME", home, 1), "HOME");
@@ -149,7 +154,7 @@ int main(int argc, char **argv) {
     check(setenv("TMPDIR", temp, 1), "TMPDIR");
     check(setenv("SHELL", "/bin/bash", 1), "SHELL");
     check(setenv("HISTFILE", "/dev/null", 1), "HISTFILE");
-    check(setenv("PATH", "/usr/local/bin:/usr/bin:/bin", 1), "PATH");
+    check(setenv("PATH", "/usr/local/libexec/cloud-tools:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", 1), "PATH");
     check(setenv("LANG", "C.UTF-8", 1), "LANG");
     execl("/bin/bash", "bash", "--noprofile", "--norc", "-c", argv[2], (char *)NULL);
     fail("exec bash");

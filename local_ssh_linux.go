@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -36,16 +37,43 @@ func channelFile(path string, data []byte, mode os.FileMode) error {
 	return os.Chmod(path, mode)
 }
 
-func (s *localSpace) start() error {
-	for _, path := range []string{s.channel(), s.temp()} {
-		if err := os.RemoveAll(path); err != nil {
-			return err
-		}
+// OpenSSH looks up the home in passwd, not just $HOME. Use a root-owned
+// runtime link per account so ~/.ssh/config and known_hosts follow the
+// workspace even when the account slot is later assigned to another space.
+func (s *localSpace) accountHome() string { return runDir + "/home-" + s.user() }
+
+func (s *localSpace) removeRuntimeFiles() error {
+	err := os.Remove(s.accountHome())
+	if errors.Is(err, os.ErrNotExist) {
+		err = nil
 	}
+	return errors.Join(err, os.RemoveAll(s.temp()), os.RemoveAll(s.channel()))
+}
+
+func (s *localSpace) start() (err error) {
+	if s.runtime != nil {
+		return nil
+	}
+	if err := s.removeRuntimeFiles(); err != nil {
+		return err
+	}
+	// A failed start may already have published the session key and FIFOs.
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, s.removeRuntimeFiles())
+		}
+	}()
 	if err := ownDir(s.channel(), 0, 0, 0711); err != nil {
 		return err
 	}
 	if err := ownDir(s.temp(), s.uid(), s.uid(), 0700); err != nil {
+		return err
+	}
+	if err := os.Symlink(s.home(), s.accountHome()); err != nil {
+		return err
+	}
+	views := s.reports()
+	if err := s.prepareReports(views); err != nil {
 		return err
 	}
 	for _, name := range []string{"host", "id"} {
@@ -83,7 +111,13 @@ func (s *localSpace) start() error {
 		"-o", "AllowUsers=" + s.user(), "-o", "AuthorizedKeysFile=" + s.channel() + "/id.pub",
 		"-o", fmt.Sprintf("SetEnv=AISSH_WORKSPACE=%s AISSH_NET=%d AISSH_CORES=%d AISSH_MEMORY=%d",
 			s.ID, network, int(s.Spec.CPU), s.Spec.Memory)}
-	go rt.serve(args)
+	dir := s.channel() + "/reports"
+	ctx, cancel := context.WithCancel(context.Background())
+	rt.wg.Go(func() { rt.reports(ctx, dir, views) })
+	go func() {
+		defer cancel()
+		rt.serve(args)
+	}()
 	return nil
 }
 
@@ -99,7 +133,7 @@ func (rt *shellRuntime) serve(args []string) {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
-		err = rt.launch(conn, args)
+		err = rt.launch(conn, exec.Command("/usr/sbin/sshd", args...))
 		_ = conn.Close()
 		if err != nil {
 			log.Printf("CloudShell sshd: %v", err)
@@ -107,7 +141,7 @@ func (rt *shellRuntime) serve(args []string) {
 	}
 }
 
-func (rt *shellRuntime) launch(conn *net.UnixConn, args []string) error {
+func (rt *shellRuntime) launch(conn *net.UnixConn, cmd *exec.Cmd) error {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if len(rt.sessions) >= 16 {
@@ -121,7 +155,6 @@ func (rt *shellRuntime) launch(conn *net.UnixConn, args []string) error {
 	if err = unix.SetNonblock(int(f.Fd()), false); err != nil {
 		return err
 	}
-	cmd := exec.Command("/usr/sbin/sshd", args...)
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "TZ=" + env("TZ", "UTC")}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = f, f, log.Writer()
 	cmd.WaitDelay = time.Second
@@ -149,6 +182,24 @@ func (rt *shellRuntime) close() {
 	rt.wg.Wait()
 }
 
+func matchesAccount(uid string, status []byte, readErr error) (bool, error) {
+	if readErr != nil {
+		// A process can exit before opening /proc/PID/status (ENOENT)
+		// or after opening it but before reading it (ESRCH).
+		if errors.Is(readErr, os.ErrNotExist) || errors.Is(readErr, unix.ESRCH) {
+			return false, nil
+		}
+		return false, readErr
+	}
+	for line := range strings.SplitSeq(string(status), "\n") {
+		if strings.HasPrefix(line, "Uid:") {
+			ids := strings.Fields(line)
+			return len(ids) >= 2 && ids[1] == uid, nil
+		}
+	}
+	return false, nil
+}
+
 // Only in the container's private PID namespace. Reap detached workspace
 // processes before removing data or making the account available for reuse.
 // Pin each process before checking its UID so PID reuse cannot target a peer.
@@ -156,6 +207,7 @@ func stopAccount(uid int) error {
 	if uid <= 20000 || uid > 20000+maxWorkspaces {
 		return errors.New("invalid workspace uid")
 	}
+	account := strconv.Itoa(uid)
 	for tries := 0; tries < 40; tries++ {
 		entries, err := os.ReadDir("/proc")
 		if err != nil {
@@ -175,23 +227,17 @@ func stopAccount(uid int) error {
 				return err
 			}
 			data, err := os.ReadFile("/proc/" + entry.Name() + "/status")
-			if err != nil && !os.IsNotExist(err) {
+			match, err := matchesAccount(account, data, err)
+			if err != nil {
 				unix.Close(fd)
 				return err
 			}
-			for line := range strings.SplitSeq(string(data), "\n") {
-				if !strings.HasPrefix(line, "Uid:") {
-					continue
+			if match {
+				found = true
+				if err = unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
+					unix.Close(fd)
+					return err
 				}
-				ids := strings.Fields(line)
-				if len(ids) >= 2 && ids[1] == strconv.Itoa(uid) {
-					found = true
-					if err = unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
-						unix.Close(fd)
-						return err
-					}
-				}
-				break
 			}
 			unix.Close(fd)
 		}
@@ -211,5 +257,5 @@ func (s *localSpace) stop() error {
 	if err := stopAccount(s.uid()); err != nil {
 		return err
 	}
-	return errors.Join(os.RemoveAll(s.temp()), os.RemoveAll(s.channel()))
+	return s.removeRuntimeFiles()
 }

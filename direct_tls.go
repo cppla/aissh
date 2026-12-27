@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -26,8 +28,13 @@ type workerInput struct {
 func directTLS(origin string, files tlsFiles) (*tls.Config, error) {
 	u, err := url.Parse(origin)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Path != "" ||
-		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		u.RawQuery != "" || u.ForceQuery || strings.Contains(origin, "#") {
 		return nil, errors.New("单容器部署需要 AISSH_ORIGIN=https://域名:端口")
+	}
+	if port := u.Port(); port != "" || strings.HasSuffix(u.Host, ":") {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return nil, errors.New("AISSH_ORIGIN 的端口应在 1 到 65535 之间")
+		}
 	}
 	pair, err := tls.X509KeyPair(files.Certificate, files.Key)
 	if err != nil {

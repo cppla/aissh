@@ -42,6 +42,9 @@ CREATE TABLE IF NOT EXISTS events (
  secret BLOB, result BLOB, nonce TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS dedup ON events(owner,nonce) WHERE nonce IS NOT NULL;
+CREATE TABLE IF NOT EXISTS masked_requests (
+ event_id INTEGER PRIMARY KEY, sealed_digest BLOB NOT NULL
+);
 CREATE INDEX IF NOT EXISTS by_kind ON events(kind,id);
 CREATE INDEX IF NOT EXISTS by_owner ON events(owner,kind,id);
 CREATE INDEX IF NOT EXISTS task_state ON events(kind,state,id);
@@ -295,6 +298,8 @@ func (a *App) events(u Actor, kind, q, state, target string, before int64) ([]Ev
 	if !u.Admin {
 		kind = "task"
 		add("owner=?", u.ID)
+		// Removed workspaces must not consume slots in the 50-row page.
+		add("target IN (SELECT value FROM json_each(?))", string(jsonBytes(u.Hosts)))
 	}
 	if kind != "" {
 		add("kind=?", kind)
@@ -324,9 +329,6 @@ func (a *App) events(u Actor, kind, q, state, target string, before int64) ([]Ev
 		}
 		if !u.Admin {
 			v.IP = ""
-			if !u.allows(v.Target) {
-				continue
-			}
 		}
 		list = append(list, v)
 	}

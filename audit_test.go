@@ -105,13 +105,129 @@ func TestAuditShutdownFlushAndRecovery(t *testing.T) {
 	}
 }
 
+func TestAuditRotationRetry(t *testing.T) {
+	s := testServer(t)
+	dir := t.TempDir()
+	u := Actor{ID: "admin", Name: "test", Source: "Web", IP: "192.0.2.1"}
+	h := Host{ID: "dev", Name: "demo", Address: "host.example", User: "ops", Port: 22}
+	must(t, s.record(u, "login", Host{}, "登录工作台", "success", 0))
+	must(t, s.record(u, "host", h, "添加主机", "success", 0))
+	must(t, s.record(u, "command", h, "echo example", "success", 42))
+	midnight := time.Date(2025, 2, 1, 0, 0, 0, 0, time.Local)
+	_, err := s.db.Exec("UPDATE audit_pending SET ts=?+seq-3", midnight.UnixMilli())
+	must(t, err)
+	previous := filepath.Join(dir, "audit-2025-01-31.jsonl")
+	next := filepath.Join(dir, "audit-2025-02-01.jsonl")
+	must(t, os.Mkdir(next, 0700))
+	for _, want := range []int{2, 0} {
+		if n, err := s.flushAudit(dir); err == nil || n != want {
+			t.Fatalf("blocked rotation committed %d records, want %d and an error, got %v", n, want, err)
+		}
+	}
+	must(t, os.Remove(next))
+	_, err = s.flushAudit(dir)
+	must(t, err)
+	before, err := os.ReadFile(previous)
+	must(t, err)
+	after, err := os.ReadFile(next)
+	must(t, err)
+	if bytes.Count(before, []byte("\n")) != 2 || bytes.Count(after, []byte("\n")) != 1 {
+		t.Fatalf("unexpected records after retry: %s / %s", before, after)
+	}
+	for i, raw := range bytes.Split(bytes.TrimSpace(append(before, after...)), []byte("\n")) {
+		var l auditLine
+		must(t, json.Unmarshal(raw, &l))
+		if l.Sequence != int64(i+1) || l.Kind != []string{"login", "host", "command"}[i] || l.IP != u.IP {
+			t.Fatalf("incorrect record after rotation: %+v", l)
+		}
+		if i > 0 && (l.Host != h.label() || l.Target != h.ID) {
+			t.Fatalf("missing host: %+v", l)
+		}
+		if i == 2 && (l.Command != "echo example" || l.Detail != "" || l.Parent != 42) {
+			t.Fatalf("incorrect command: %+v", l)
+		}
+	}
+}
+
+func TestAuditRestartAfterPartialWrite(t *testing.T) {
+	dir, logs := t.TempDir(), t.TempDir()
+	a, err := newApp(dir, "")
+	must(t, err)
+	u := Actor{ID: "admin", Name: "test", Source: "Web"}
+	id, err := a.event(u, "command", Host{ID: "demo"}, "echo 示例", "running", 42)
+	must(t, err)
+	pending, err := a.auditBatch()
+	must(t, err)
+	if len(pending) != 1 || pending[0].State != "running" {
+		t.Fatalf("expected one running command: %+v", pending)
+	}
+	raw, err := json.Marshal(pending[0])
+	must(t, err)
+	// Simulate a short write ending inside a multi-byte character.
+	path := filepath.Join(logs, "audit-"+pending[0].Time[:10]+".jsonl")
+	must(t, os.WriteFile(path, raw[:bytes.Index(raw, []byte("示"))+1], 0600))
+	must(t, a.db.Close())
+
+	a, err = newApp(dir, "")
+	must(t, err)
+	defer a.db.Close()
+	drain, err := a.auditWriter(logs)
+	must(t, err)
+	drain()
+	files, err := filepath.Glob(filepath.Join(logs, "audit-*.jsonl"))
+	must(t, err)
+	var all []byte
+	for _, path := range files {
+		b, err := os.ReadFile(path)
+		must(t, err)
+		all = append(all, b...)
+	}
+	lines := bytes.Split(bytes.TrimSuffix(all, []byte("\n")), []byte("\n"))
+	if len(lines) != 2 || !bytes.Equal(lines[0], raw) {
+		t.Fatalf("incorrect recovery: %s", all)
+	}
+	var last auditLine
+	must(t, json.Unmarshal(lines[1], &last))
+	if last.Sequence != 2 || last.EventID != id || last.State != "interrupted" || last.Command != "echo 示例" {
+		t.Fatalf("missing interruption: %+v", last)
+	}
+}
+
+func TestAuditAppendPreservesEarlierRecords(t *testing.T) {
+	previous := `{"seq":1,"detail":"` + strings.Repeat("x", 1024) + `"}`
+	rows := []auditLine{{Sequence: 2, Kind: "login"}, {Sequence: 3, Kind: "host"}}
+	var pending bytes.Buffer
+	must(t, encodeAudit(&pending, rows))
+	want := previous + "\n" + pending.String()
+	for _, prefix := range []string{
+		previous,            // Existing unrelated record without its final LF.
+		want[:len(want)-10], // One pending record and part of the next.
+		want[:len(want)-1],  // Only the final LF is missing.
+	} {
+		path := filepath.Join(t.TempDir(), "audit.jsonl")
+		must(t, os.WriteFile(path, []byte(prefix), 0600))
+		f, err := openLogFile(path, os.O_RDWR)
+		must(t, err)
+		err = appendAudit(f, rows)
+		must(t, f.Close())
+		must(t, err)
+		got, err := os.ReadFile(path)
+		must(t, err)
+		if string(got) != want {
+			t.Errorf("unexpected content after recovery at byte %d: %s", len(prefix), got)
+		}
+	}
+}
+
 func TestAuditLogRejectsSymlink(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "link")
 	must(t, os.Symlink(filepath.Join(dir, "other"), path))
-	if f, err := openLog(path); err == nil {
-		f.Close()
-		t.Fatal("log followed a symlink")
+	for _, access := range []int{os.O_WRONLY, os.O_RDWR} {
+		if f, err := openLogFile(path, access); err == nil {
+			f.Close()
+			t.Fatal("log followed a symlink")
+		}
 	}
 }
 

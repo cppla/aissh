@@ -9,6 +9,7 @@ AuthorizedKeysFile /bridge/id.pub
 DisableForwarding yes
 PermitTunnel no
 PermitUserEnvironment no
+SetEnv LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 PrintMotd no
 MaxAuthTries 3
 ClientAliveInterval 60

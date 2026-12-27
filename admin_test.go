@@ -82,6 +82,7 @@ func TestDockerAdminAuthentication(t *testing.T) {
 func TestDockerAdminFirstRunValidation(t *testing.T) {
 	for _, pair := range [][2]string{
 		{"root", "short"}, {"root", strings.Repeat("a", 257)}, {"root", strings.Repeat(" ", 14)},
+		{"root", randomID(18) + "\n"}, {"root", "\r" + randomID(18)},
 		{"", randomID(18)}, {"my account", randomID(18)}, {"root\n", randomID(18)}, {"root", ""},
 	} {
 		t.Setenv("USER", pair[0])
@@ -99,6 +100,33 @@ func TestDockerAdminFirstRunValidation(t *testing.T) {
 			t.Fatal("unexpected setup fallback")
 		}
 	}
+}
+
+func TestDockerAdminEnvironmentPresence(t *testing.T) {
+	// Clear inherited values while letting t.Setenv restore both on cleanup.
+	t.Setenv("USER", "")
+	t.Setenv("PASSWORD", "")
+	must(t, os.Unsetenv("USER"))
+	must(t, os.Unsetenv("PASSWORD"))
+	if dockerAdmin() != nil {
+		t.Fatal("absent credentials should allow setup by code")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "setup-code")
+	first := testAdminServer(t, dir, dockerAdmin())
+	code, err := os.ReadFile(path)
+	must(t, err)
+	must(t, first.db.Close())
+	for _, item := range [][2]string{{"USER", "root"}, {"PASSWORD", randomID(18)}} {
+		t.Setenv(item[0], item[1])
+		if s, err := newAppWithAdmin(dir, "", dockerAdmin()); err == nil {
+			s.db.Close()
+			t.Fatalf("accepted %s alone", item[0])
+		}
+		must(t, os.Unsetenv(item[0]))
+	}
+	restarted := testAdminServer(t, dir, dockerAdmin())
+	restarted.call("POST", "login", object{"setup": strings.TrimSpace(string(code)), "password": randomID(18)}, "", 200)
 }
 
 func TestDockerAdminSetupCompatibility(t *testing.T) {

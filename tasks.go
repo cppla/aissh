@@ -3,11 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +21,32 @@ type TaskSpec struct {
 	Command   string `json:"command" jsonschema:"Single shell invocation. No secrets. Runs in a new SSH session."`
 	Timeout   int    `json:"timeout,omitempty" jsonschema:"Timeout in seconds (default 900, max 86400)."`
 	RequestID string `json:"request_id,omitempty" jsonschema:"Reuse this unique key when retrying an identical submission."`
+}
+
+// A masked audit summary is not an idempotency key. Retain only an encrypted
+// digest for such requests, so clearing the original command on completion
+// does not turn two different inputs into the same retry.
+func (a *App) sameCommand(v Event, cmd string) (bool, error) {
+	if !strings.Contains(v.Detail, "••••••") {
+		return v.Detail == cmd, nil
+	}
+	var sealed []byte
+	err := a.db.QueryRow("SELECT sealed_digest FROM masked_requests WHERE event_id=?", v.ID).Scan(&sealed)
+	if err == sql.ErrNoRows {
+		// An older completed task has no verifiable original. Never submit
+		// a second copy or falsely report a match.
+		if v.State != "pending" && v.State != "queued" && v.State != "running" && v.State != "canceling" {
+			return false, nil
+		}
+		previous, err := a.taskCommand(v.ID)
+		return previous == cmd, err
+	}
+	if err != nil {
+		return false, err
+	}
+	original, err := a.open(fmt.Sprint("retry:", v.ID), sealed)
+	sum := sha256.Sum256([]byte(cmd))
+	return bytes.Equal(original, sum[:]), err
 }
 
 func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
@@ -39,31 +65,35 @@ func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
 	if in.Timeout < 1 || in.Timeout > 86400 || len(in.RequestID) > 100 {
 		return fail(400, "超时范围 1 至 86400 秒，请求标识最长 100 字节")
 	}
-	if !u.allows(in.Target) {
-		return fail(403, "令牌没有此目标的访问权限")
-	}
 	a.tasksMu.Lock()
 	defer a.tasksMu.Unlock()
 	if !u.Admin {
-		if _, e := a.tokenActor("id", u.ID); e != nil {
+		grant, e := a.tokenActor("id", u.ID)
+		if e != nil {
 			return e
 		}
+		u.Hosts = grant.Hosts
 	}
-	h, e := a.host(in.Target)
-	if e != nil {
-		return e
+	if !u.allows(in.Target) {
+		return fail(403, "令牌没有此目标的访问权限")
 	}
+	// A retry reads the original task even if the host is now unavailable.
+	// Only a new submission needs a usable host.
 	var nonce any
 	if in.RequestID != "" {
 		nonce = in.RequestID
 		var id int64
-		e = a.db.QueryRow("SELECT id FROM events WHERE owner=? AND nonce=?", u.ID, nonce).Scan(&id)
+		e := a.db.QueryRow("SELECT id FROM events WHERE owner=? AND nonce=?", u.ID, nonce).Scan(&id)
 		if e == nil {
 			v, err := a.getEvent(u, id, false)
 			if err != nil {
 				return err
 			}
-			if v.Detail != redact(in.Command) || v.Target != h.ID || v.Timeout != in.Timeout {
+			same, err := a.sameCommand(v, in.Command)
+			if err != nil {
+				return err
+			}
+			if !same || v.Target != in.Target || v.Timeout != in.Timeout {
 				return fail(409, "请求标识已用于其他任务")
 			}
 			return reply(w, v)
@@ -71,6 +101,10 @@ func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
 		if e != sql.ErrNoRows {
 			return e
 		}
+	}
+	h, e := a.host(in.Target)
+	if e != nil {
+		return e
 	}
 	var count int
 	if e = a.db.QueryRow("SELECT count(*) FROM events WHERE kind='task' AND state IN ('pending','running','queued') AND owner=?", u.ID).Scan(&count); e != nil {
@@ -89,8 +123,9 @@ func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
 		return e
 	}
 	defer tx.Rollback()
+	detail := redact(in.Command)
 	res, e := tx.Exec(`INSERT INTO events(at,updated,kind,actor,owner,source,ip,target,label,detail,state,timeout,nonce)
- VALUES(?,?,'task',?,?,?,?,?,?,?,?,?,?)`, ts, ts, u.Name, u.ID, u.Source, u.IP, h.ID, h.label(), redact(in.Command), state, in.Timeout, nonce)
+ VALUES(?,?,'task',?,?,?,?,?,?,?,?,?,?)`, ts, ts, u.Name, u.ID, u.Source, u.IP, h.ID, h.label(), detail, state, in.Timeout, nonce)
 	if e != nil {
 		return e
 	}
@@ -100,6 +135,13 @@ func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
 	}
 	if _, e = tx.Exec("UPDATE events SET secret=? WHERE id=?", a.seal(fmt.Sprint("task:", id), []byte(in.Command)), id); e != nil {
 		return e
+	}
+	if nonce != nil && strings.Contains(detail, "••••••") {
+		sum := sha256.Sum256([]byte(in.Command))
+		sealed := a.seal(fmt.Sprint("retry:", id), sum[:])
+		if _, e = tx.Exec("INSERT INTO masked_requests(event_id,sealed_digest) VALUES(?,?)", id, sealed); e != nil {
+			return e
+		}
 	}
 	if e = tx.Commit(); e != nil {
 		return e
@@ -121,8 +163,24 @@ func (a *App) taskCommand(id int64) (string, error) {
 	cmd, e := a.open(fmt.Sprint("task:", id), b)
 	return string(cmd), e
 }
+
+// Expired grants cannot be approved. Don't leave their requests and original
+// commands in the queue, where they would also prevent stopping a workspace.
+func (a *App) expireApprovals() error {
+	a.tasksMu.Lock()
+	defer a.tasksMu.Unlock()
+	ts := now()
+	_, err := a.db.Exec(`UPDATE events SET state='rejected',secret=NULL,updated=?,msg='原令牌已失效'
+		WHERE kind='task' AND state='pending' AND owner!='admin'
+		AND NOT EXISTS (SELECT 1 FROM tokens WHERE id=events.owner AND revoked=0 AND expires>?)`, ts, ts)
+	return err
+}
+
 func (a *App) taskAction(w http.ResponseWriter, r *http.Request, u Actor) error {
-	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	id, err := eventID(r)
+	if err != nil {
+		return err
+	}
 	a.tasksMu.Lock()
 	defer a.tasksMu.Unlock()
 	v, e := a.getEvent(u, id, false)
@@ -237,12 +295,21 @@ func (a *App) run(parent context.Context, v Event) {
 	defer cancel()
 	output := &limitedOutput{}
 	result := func(e error) {
+		cause := ctx.Err()
+		data := output.bytes()
+		a.tasksMu.Lock()
+		defer a.tasksMu.Unlock()
+		// Honor a cancellation accepted before the final write. Keep the
+		// execution deadline independent of output processing and lock waits.
+		if err := parent.Err(); err != nil {
+			cause = err
+		}
 		state := "success"
 		msg := ""
 		var code *int
-		if ctx.Err() != nil {
+		if cause != nil {
 			state = "canceled"
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			if errors.Is(cause, context.DeadlineExceeded) {
 				state = "timeout"
 			}
 			msg = "已停止等待并请求中断。已派生的远端进程可能继续运行，请核实。"
@@ -261,9 +328,7 @@ func (a *App) run(parent context.Context, v Event) {
 			c := 0
 			code = &c
 		}
-		a.tasksMu.Lock()
-		defer a.tasksMu.Unlock()
-		a.finish(v.ID, state, msg, code, output.bytes())
+		a.finish(v.ID, state, msg, code, data)
 	}
 	u := Actor{ID: v.Owner, Name: v.Actor, Source: v.Source, IP: v.IP, Admin: v.Owner == "admin"}
 	if !u.Admin {

@@ -1,0 +1,169 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// Speak MCP over stdio to the real command entry point. The child has only a
+// temporary server and grant in its environment, independent of local logins.
+func TestMCPContract(t *testing.T) {
+	if os.Getenv("AISSH_TEST_MCP_CHILD") == "1" {
+		if err := command([]string{"mcp"}); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0) // Keep the test runner's PASS line off the JSON-RPC stream.
+	}
+	s, _ := workspaceServer(t)
+	space := s.space("Codex", 60)
+	cloud, logins := sshFixture(t)
+	cloud.ID = "cloud"
+	s.cloud = &cloud
+	var g grant
+	must(t, json.Unmarshal(s.call("POST", "tokens", object{
+		"name": "MCP test", "days": 1, "hosts": []string{cloud.ID, space.ID},
+	}, "", 200), &g))
+	api := httptest.NewServer(s.handler)
+	defer api.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	exe, err := os.Executable()
+	must(t, err)
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestMCPContract$")
+	cmd.Env = []string{"AISSH_TEST_MCP_CHILD=1", "GOMAXPROCS=2", "AISSH_URL=" + api.URL, "AISSH_TOKEN=" + g.Token}
+	cmd.Stderr = os.Stderr
+	client := mcp.NewClient(&mcp.Implementation{Name: "contract-test", Version: "1"}, nil)
+	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
+	must(t, err)
+	defer func() { must(t, session.Close()) }()
+
+	tools, err := session.ListTools(ctx, nil)
+	must(t, err)
+	checkMCPToolSchemas(t, tools.Tools)
+
+	// A nil output means the caller expects a readable tool error.
+	call := func(name string, args object, out any) string {
+		t.Helper()
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		must(t, err)
+		if len(res.Content) == 0 {
+			t.Fatalf("%s missing text result", name)
+		}
+		text, ok := res.Content[0].(*mcp.TextContent)
+		if !ok || strings.TrimSpace(text.Text) == "" {
+			t.Fatalf("%s missing readable text", name)
+		}
+		if out == nil {
+			if !res.IsError {
+				t.Fatalf("%s expected tool error", name)
+			}
+			return text.Text
+		}
+		if res.IsError || res.StructuredContent == nil {
+			t.Fatalf("%s: %s", name, text.Text)
+		}
+		must(t, json.Unmarshal(jsonBytes(res.StructuredContent), out))
+		return text.Text
+	}
+
+	var hosts struct{ Hosts []Host }
+	call("list_hosts", object{}, &hosts)
+	if len(hosts.Hosts) != 2 || hosts.Hosts[0].ID != cloud.ID || hosts.Hosts[1].ID != space.ID ||
+		hosts.Hosts[1].Workspace == nil || hosts.Hosts[1].Workspace.Expires != space.Workspace.Expires ||
+		hosts.Hosts[1].Workspace.State != "running" {
+		t.Fatalf("missing workspace metadata: %+v", hosts.Hosts)
+	}
+	var list struct{ Tasks []Event }
+	call("list_tasks", object{}, &list)
+	if list.Tasks == nil || len(list.Tasks) != 0 {
+		t.Fatalf("expected an empty task array, got %+v", list)
+	}
+	call("run_command", object{"target": space.ID}, nil)
+	call("get_task", object{"id": 0}, nil)
+	args := object{"target": space.ID, "command": "pwd", "timeout": 37, "request_id": "repeat"}
+	var pending, retry, canceled Event
+	call("run_command", args, &pending)
+	call("run_command", args, &retry)
+	if pending.ID <= 0 || pending.ID != retry.ID || pending.State != "pending" ||
+		pending.Source != "MCP" || pending.Target != space.ID || pending.Timeout != 37 {
+		t.Fatalf("expected one pending task: %+v, %+v", pending, retry)
+	}
+	args["command"] = "date"
+	var conflict struct{ Error string }
+	must(t, json.Unmarshal(s.call("POST", "tasks", args, g.Token, 409), &conflict))
+	if msg := call("run_command", args, nil); conflict.Error == "" || !strings.Contains(msg, conflict.Error) {
+		t.Fatalf("missing API conflict detail: %s", msg)
+	}
+	call("cancel_task", object{"id": pending.ID}, &canceled)
+	if canceled.ID != pending.ID || canceled.State != "canceled" {
+		t.Fatalf("unexpected cancellation: %+v", canceled)
+	}
+	var job, result Event
+	call("run_command", object{"target": cloud.ID, "command": "fixture"}, &job)
+	if job.State != "pending" || job.Timeout != 900 || logins.Load() != 0 {
+		t.Fatalf("expected approval before execution: %+v", job)
+	}
+	s.call("POST", "tasks/"+strconv.FormatInt(job.ID, 10)+"/approve", object{}, "", 200)
+	s.jobs.Wait()
+	call("get_task", object{"id": job.ID}, &result)
+	if result.ID != job.ID || result.State != "failed" || result.Code == nil || *result.Code != 7 ||
+		result.Output != "fixture-output\n" || logins.Load() != 1 {
+		t.Fatalf("remote exit status and output should be task data: %+v", result)
+	}
+	call("list_tasks", object{}, &list)
+	if len(list.Tasks) != 2 || list.Tasks[0].ID != job.ID || list.Tasks[1].ID != pending.ID {
+		t.Fatalf("unexpected task history: %+v", list)
+	}
+}
+
+func checkMCPToolSchemas(t *testing.T, tools []*mcp.Tool) {
+	t.Helper()
+	byName := map[string]*mcp.Tool{}
+	for _, tool := range tools {
+		byName[tool.Name] = tool
+	}
+	for name, required := range map[string][]string{
+		"list_hosts": nil, "run_command": {"command", "target"}, "list_tasks": nil,
+		"get_task": {"id"}, "cancel_task": {"id"},
+	} {
+		tool := byName[name]
+		if tool == nil || tool.Description == "" || tool.OutputSchema == nil {
+			t.Fatalf("missing tool or metadata for %s", name)
+		}
+		var schema struct {
+			Type       string
+			Required   []string
+			Properties map[string]struct{ Type string }
+		}
+		must(t, json.Unmarshal(jsonBytes(tool.InputSchema), &schema))
+		slices.Sort(schema.Required)
+		if schema.Type != "object" || !slices.Equal(schema.Required, required) {
+			t.Fatalf("%s input schema: %v", name, tool.InputSchema)
+		}
+		fields := required
+		if name == "run_command" {
+			fields = append(fields, "timeout", "request_id")
+		}
+		for _, field := range fields {
+			want := "string"
+			if field == "id" || field == "timeout" {
+				want = "integer"
+			}
+			if schema.Properties[field].Type != want {
+				t.Errorf("%s.%s should be %s", name, field, want)
+			}
+		}
+	}
+}

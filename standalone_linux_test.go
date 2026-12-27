@@ -5,8 +5,27 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestStandaloneMountInfo(t *testing.T) {
+	const config = "48 30 8:1 /app /config rw,nosuid shared:11 - ext4 /dev/sda1 rw\n"
+	const ssl = "49 30 8:1 /keys /ssl ro,relatime - ext4 /dev/sda1 rw\n"
+	must(t, checkMountInfo(config+ssl))
+	for _, mounts := range []string{
+		config,
+		ssl,
+		strings.Replace(config, "rw,", "ro,", 1) + ssl,
+		config + strings.Replace(ssl, "ro,", "rw,", 1),
+		strings.Replace(config, "ext4", "tmpfs", 1) + ssl,
+		strings.Replace(config, "ext4", "ramfs", 1) + ssl,
+	} {
+		if checkMountInfo(mounts) == nil {
+			t.Errorf("invalid mount configuration accepted: %s", mounts)
+		}
+	}
+}
 
 func TestStandaloneCertificateSelection(t *testing.T) {
 	dir := t.TempDir()
@@ -16,11 +35,15 @@ func TestStandaloneCertificateSelection(t *testing.T) {
 	for _, file := range []string{"example.pem", "example.key", "unrelated.pem"} {
 		must(t, os.WriteFile(filepath.Join(dir, file), nil, 0600))
 	}
+	must(t, os.Symlink("example.pem", filepath.Join(dir, "linked.pem")))
+	must(t, os.WriteFile(filepath.Join(dir, "linked.key"), nil, 0600))
+	must(t, os.Symlink("example.key", filepath.Join(dir, "unrelated.key")))
 	c, k, err := certificatePaths(dir, "", "")
 	must(t, err)
 	if c != filepath.Join(dir, "example.pem") || k != filepath.Join(dir, "example.key") {
 		t.Fatal("wrong certificate selected")
 	}
+	must(t, os.Remove(filepath.Join(dir, "unrelated.key")))
 	must(t, os.WriteFile(filepath.Join(dir, "unrelated.key"), nil, 0600))
 	if _, _, err = certificatePaths(dir, "", ""); err == nil {
 		t.Fatal("ambiguous certificates accepted")
@@ -32,6 +55,32 @@ func TestStandaloneCertificateSelection(t *testing.T) {
 		if _, _, err = certificatePaths(dir, c, bad); err == nil {
 			t.Fatalf("unexpected key path %q accepted", bad)
 		}
+	}
+}
+
+func TestStandaloneMissingDatabaseAndKey(t *testing.T) {
+	base := t.TempDir()
+	for _, dir := range []string{"private/cloud", "workspaces/cloud", "logs", "data"} {
+		must(t, os.MkdirAll(filepath.Join(base, dir), 0700))
+	}
+	for _, file := range []string{"private/cloud/state.json", "private/manager.log", "data/service.lock", "logs/aissh.log"} {
+		must(t, os.WriteFile(filepath.Join(base, file), []byte("sample"), 0600))
+	}
+	must(t, checkStorage(base)) // Web stopped after taking its lock, before creating the database.
+	for _, name := range []string{
+		"data/setup-code", "data/aissh.db-wal", "data/aissh.db-shm", "data/aissh.db-journal",
+		"logs/audit-2026-01-01.jsonl", "private/cs-000000000000000000000001", "workspaces/cs-000000000000000000000001",
+	} {
+		path := filepath.Join(base, name)
+		if strings.HasPrefix(filepath.Base(name), "cs-") {
+			must(t, os.Mkdir(path, 0700))
+		} else {
+			must(t, os.WriteFile(path, nil, 0600))
+		}
+		if checkStorage(base) == nil {
+			t.Errorf("accepted new database with leftover %s", name)
+		}
+		must(t, os.Remove(path))
 	}
 }
 
@@ -54,6 +103,11 @@ func TestStandaloneIncompleteRestore(t *testing.T) {
 	}
 	write("data/master.key")
 	must(t, checkStorage(base))
+	must(t, os.Truncate(filepath.Join(base, "private/cloud/state.json"), 0))
+	if checkStorage(base) == nil {
+		t.Fatal("empty workspace identity accepted")
+	}
+	write("private/cloud/state.json")
 	must(t, os.Truncate(filepath.Join(base, "data/aissh.db"), 0))
 	if checkStorage(base) == nil {
 		t.Fatal("empty database accepted")

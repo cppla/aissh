@@ -1,0 +1,176 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestServerLifecycle(t *testing.T) {
+	if dir := os.Getenv("AISSH_TEST_SERVE_DIR"); dir != "" {
+		must(t, serve(dir))
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestServerLifecycle$")
+	cmd.Env = []string{"GOMAXPROCS=2", "AISSH_TEST_SERVE_DIR=" + t.TempDir(), "AISSH_LISTEN=127.0.0.1:0"}
+	output, err := cmd.StderrPipe()
+	must(t, err)
+	must(t, cmd.Start())
+	lines := bufio.NewScanner(output)
+	for lines.Scan() {
+		_, addr, ok := strings.Cut(lines.Text(), "AiSSH listening on ")
+		if !ok {
+			continue
+		}
+		client := http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+		res, err := client.Get("http://" + addr + "/healthz")
+		must(t, err)
+		body, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		must(t, err)
+		if res.StatusCode != 200 || string(body) != "ok\n" {
+			t.Fatalf("health check returned HTTP %d %q", res.StatusCode, body)
+		}
+		must(t, cmd.Process.Signal(syscall.SIGTERM))
+		must(t, cmd.Wait())
+		return
+	}
+	t.Fatal("service did not start", cmd.Wait())
+}
+
+func TestServerBusyListener(t *testing.T) {
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	must(t, err)
+	defer busy.Close()
+	dir := t.TempDir()
+	logDir := t.TempDir()
+	t.Setenv("AISSH_LISTEN", busy.Addr().String())
+	t.Setenv("AISSH_LOG_DIR", logDir)
+	for _, key := range []string{"AISSH_STANDALONE", "AISSH_ORIGIN", "AISSH_MANAGER_SOCKET", "AISSH_CLOUD_DIR"} {
+		t.Setenv(key, "")
+	}
+	mask := syscall.Umask(0077)
+	defer syscall.Umask(mask)
+	if err = serve(dir); !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("expected address in use, got %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(logDir, "aissh.log"))
+	must(t, err)
+	if bytes.Contains(data, []byte("listening on")) || !bytes.Contains(data, []byte(busy.Addr().String())) {
+		t.Errorf("misleading startup log: %s", data)
+	}
+	for _, name := range []string{"aissh.db", "master.key", "setup-code"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("failed listen initialized %s", name)
+		}
+	}
+}
+
+func TestServerExportAuditFailure(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	_, err := s.db.Exec(`CREATE TEMP TRIGGER stop_export BEFORE INSERT ON events
+		WHEN NEW.kind='access' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END`)
+	must(t, err)
+	r := httptest.NewRequest("GET", "http://localhost/api/export", nil)
+	r.AddCookie(s.cookie)
+	w := httptest.NewRecorder()
+	s.handler.ServeHTTP(w, r)
+	var body struct{ Error string }
+	if w.Code != 500 || w.Result().Header.Get("Content-Disposition") != "" ||
+		json.Unmarshal(w.Body.Bytes(), &body) != nil || body.Error != "服务内部错误" {
+		t.Fatalf("expected one JSON error before download, got HTTP %d %s", w.Code, w.Body)
+	}
+}
+
+func TestServerExportInterrupted(t *testing.T) {
+	s := testServer(t)
+	u := Actor{Admin: true}
+	for range 51 {
+		must(t, s.record(u, "login", Host{}, "test", "success", 0))
+	}
+	// Simulate an unreadable event in the second page.
+	_, err := s.db.Exec("UPDATE events SET msg=NULL WHERE id=1")
+	must(t, err)
+	w := httptest.NewRecorder()
+	defer func() {
+		if recover() != http.ErrAbortHandler || bytes.Count(w.Body.Bytes(), []byte("\n")) != 50 {
+			t.Fatal("partial export was not aborted after the first page")
+		}
+		var state string
+		must(t, s.db.QueryRow("SELECT state FROM events WHERE kind='access'").Scan(&state))
+		if state != "failed" {
+			t.Fatalf("partial export recorded as %s", state)
+		}
+	}()
+	_ = s.exportLogs(w, httptest.NewRequest("GET", "/api/export", nil), u)
+}
+
+func TestServerEmbeddedWeb(t *testing.T) {
+	handler := (&App{}).router()
+	for _, name := range []string{"index.html", "app.js", "term.js", "style.css", "vendor/icons.js", "vendor/xterm.js"} {
+		path := "/" + name
+		if name == "index.html" {
+			path = "/"
+		}
+		want, err := web.ReadFile("web/" + name)
+		must(t, err)
+		r := httptest.NewRequest("GET", "http://localhost"+path, nil)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || !bytes.Equal(w.Body.Bytes(), want) {
+			t.Errorf("missing or stale asset %s", name)
+		}
+		if strings.HasSuffix(name, ".js") && !strings.Contains(w.Header().Get("Content-Type"), "javascript") {
+			t.Errorf("invalid module content type for %s", name)
+		}
+	}
+}
+
+func TestServerBrowserOrigin(t *testing.T) {
+	handler := (&App{origin: "https://SSH.Example.com:443"}).router()
+	for _, tc := range []struct {
+		host, origin string
+		status       int
+	}{
+		{"ssh.example.com", "https://ssh.example.com", 404},
+		{"SSH.Example.com:443", "https://SSH.Example.com:443", 404},
+		{"ssh.example.com:8443", "https://ssh.example.com", 403},
+		{"ssh.example.com", "https://ssh.example.com:8443", 403},
+		{"ssh.example.com", "http://ssh.example.com", 403},
+		{"ssh.example.com", "https://another.example.com", 403},
+	} {
+		r := httptest.NewRequest("GET", "https://"+tc.host+"/api/missing", nil)
+		r.Header.Set("Origin", tc.origin)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != tc.status {
+			t.Errorf("host %q origin %q: HTTP %d, want %d", tc.host, tc.origin, w.Code, tc.status)
+		}
+	}
+}
+
+func TestRequestIDsRejectOverflow(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	const over = "9223372036854775808"
+	for _, path := range []string{"events/" + over, "tasks/" + over, "recordings/" + over, "events?before=" + over, "tasks?before=-1", "events/0"} {
+		s.call("GET", path, nil, "", 400)
+	}
+	s.call("POST", "tasks/"+over+"/cancel", map[string]string{}, "", 400)
+}

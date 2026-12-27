@@ -121,9 +121,10 @@ func (m localManager) call(ctx context.Context, in managerRequest) (runtimeState
 }
 
 type dockerManager struct {
-	mu      sync.Mutex
-	project string
-	docker  *http.Client
+	mu       sync.Mutex
+	project  string
+	docker   *http.Client
+	channels string
 }
 
 type object = map[string]any
@@ -183,6 +184,13 @@ func filters(items ...string) string {
 	return url.QueryEscape(string(jsonBytes(map[string][]string{"label": items})))
 }
 func (m *dockerManager) name(id string) string { return m.project + "-" + id }
+func (m *dockerManager) channel(id string) string {
+	root := m.channels
+	if root == "" {
+		root = channelsDir
+	}
+	return filepath.Join(root, id)
+}
 func (m *dockerManager) owned(l labels, id string) bool {
 	return workspaceID.MatchString(id) && l[labelProject] == m.project && l[labelWorkspace] == id
 }
@@ -280,7 +288,7 @@ func (m *dockerManager) config(id, image string, s resources) object {
 		"HostConfig": object{
 			"NetworkMode": network, "Init": true, "ReadonlyRootfs": true,
 			"CapDrop":     []string{"ALL"},
-			"CapAdd":      []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID", "SYS_CHROOT", "KILL"},
+			"CapAdd":      []string{"AUDIT_WRITE", "CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID", "SYS_CHROOT", "KILL"},
 			"SecurityOpt": []string{"no-new-privileges:true"},
 			"PidsLimit":   256, "Memory": int64(s.Memory) << 20, "MemorySwap": int64(s.Memory) << 20,
 			"NanoCpus":      int64(s.CPU * 1e9),
@@ -313,13 +321,13 @@ func (m *dockerManager) createHome(ctx context.Context, id string, s resources) 
 	}
 	return created, nil
 }
-func (m *dockerManager) provision(ctx context.Context, id, image string, s resources) (string, error) {
+func (m *dockerManager) provision(ctx context.Context, id, image string, s resources, old containerInfo) (string, error) {
 	if s.Network {
 		if err := m.network(ctx, id, true); err != nil {
 			return "", err
 		}
 	}
-	dir := filepath.Join(channelsDir, id)
+	dir := m.channel(id)
 	if err := os.Mkdir(dir, 0711); err != nil && !errors.Is(err, os.ErrExist) {
 		return "", err
 	}
@@ -329,6 +337,11 @@ func (m *dockerManager) provision(ctx context.Context, id, image string, s resou
 	// The entrypoint refuses to initialize secrets unless Docker mounted
 	// exactly this subdirectory. Never expose all channels on an old engine.
 	if err := secureFile(filepath.Join(dir, ".workspace"), []byte(id)); err != nil && !os.IsExist(err) {
+		return "", err
+	}
+	// Keep the previous container until the image, network and channel are
+	// ready. Only container creation needs the old name to be released.
+	if err := m.removeContainer(ctx, old); err != nil {
 		return "", err
 	}
 	var out struct{ ID string }
@@ -359,7 +372,7 @@ func (m *dockerManager) destroy(ctx context.Context, id string, c containerInfo,
 		return err
 	}
 	_ = os.Remove(filepath.Join("/control", "resume-"+id))
-	if err := os.RemoveAll(filepath.Join(channelsDir, id)); err != nil {
+	if err := os.RemoveAll(m.channel(id)); err != nil {
 		return err
 	}
 	// Remove the labelled volume last: it is also the retry record for the
@@ -437,13 +450,11 @@ func (m *dockerManager) operate(ctx context.Context, r managerRequest) (runtimeS
 		}
 		if r.Action == "create" {
 			v, err = m.createHome(ctx, id, spec)
-		} else {
-			err = m.removeContainer(ctx, c)
+			if err != nil {
+				return nil, err
+			}
 		}
-		if err != nil {
-			return nil, err
-		}
-		c.ID, err = m.provision(ctx, id, image, spec)
+		c.ID, err = m.provision(ctx, id, image, spec, c)
 		if err != nil {
 			var conflict apiError
 			if r.Action == "create" && errors.As(err, &conflict) && conflict.status == 409 {
@@ -468,7 +479,7 @@ func (m *dockerManager) operate(ctx context.Context, r managerRequest) (runtimeS
 	}
 	// A force-removed relay may leave a stale socket behind. Only a fresh
 	// listener from this start may signal readiness to the Web process.
-	if err = os.Remove(filepath.Join(channelsDir, id, "ssh.sock")); err != nil && !os.IsNotExist(err) {
+	if err = os.Remove(filepath.Join(m.channel(id), "ssh.sock")); err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
 	if r.Action == "stop" {

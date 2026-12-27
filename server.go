@@ -128,7 +128,14 @@ func (a *App) router() http.Handler {
 		if r.URL.Path == "/api/tasks" {
 			kind = "task"
 		}
-		before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
+		var before int64
+		if cursor := q.Get("before"); cursor != "" {
+			var err error
+			before, err = strconv.ParseInt(cursor, 10, 64)
+			if err != nil || before < 0 {
+				return fail(400, "无效的分页位置")
+			}
+		}
 		events, e := a.events(u, kind, q.Get("q"), q.Get("state"), q.Get("target"), before)
 		if e != nil {
 			return e
@@ -139,7 +146,10 @@ func (a *App) router() http.Handler {
 	admin("GET /api/export", a.exportLogs)
 	authenticated("GET /api/tasks", list)
 	single := func(w http.ResponseWriter, r *http.Request, u Actor) error {
-		id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+		id, err := eventID(r)
+		if err != nil {
+			return err
+		}
 		v, e := a.getEvent(u, id, true)
 		if e != nil {
 			return e
@@ -162,7 +172,10 @@ func (a *App) router() http.Handler {
 	authenticated("GET /api/tasks/{id}", single)
 	admin("GET /api/events/{id}", single)
 	admin("GET /api/recordings/{id}", func(w http.ResponseWriter, r *http.Request, u Actor) error {
-		id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+		id, err := eventID(r)
+		if err != nil {
+			return err
+		}
 		return a.recording(w, id)
 	})
 	admin("GET /api/counts", func(w http.ResponseWriter, r *http.Request, u Actor) error {
@@ -200,13 +213,13 @@ func (a *App) router() http.Handler {
 				return
 			}
 			expected = "http://" + r.Host
-		} else if expected != "https://"+r.Host {
+		} else if !sameOrigin(expected, "https://"+r.Host) {
 			writeError(w, fail(403, "请求域名与 AISSH_ORIGIN 不匹配"))
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			origin := r.Header.Get("Origin")
-			if origin != "" && origin != expected || strings.HasPrefix(r.URL.Path, "/api/terminal/") && origin != expected {
+			if (origin != "" || strings.HasPrefix(r.URL.Path, "/api/terminal/")) && !sameOrigin(expected, origin) {
 				writeError(w, fail(403, "来源不匹配"))
 				return
 			}
@@ -220,6 +233,31 @@ func (a *App) router() http.Handler {
 		m.ServeHTTP(w, r)
 	})
 }
+
+func eventID(r *http.Request) (int64, error) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		return 0, fail(400, "无效的记录编号")
+	}
+	return id, nil
+}
+
+// Browsers lowercase the hostname and omit the default HTTPS port.
+func sameOrigin(expected, actual string) bool {
+	const https = "https://"
+	if expected == actual || !strings.HasPrefix(expected, https) || !strings.HasPrefix(actual, https) {
+		return expected == actual
+	}
+	host := func(origin string) string {
+		h := strings.TrimPrefix(origin, https)
+		if _, port, err := net.SplitHostPort(h); err == nil && port == "443" {
+			return strings.TrimSuffix(h, ":443")
+		}
+		return h
+	}
+	return strings.EqualFold(host(expected), host(actual))
+}
+
 func loopback(host string) bool {
 	if name, _, e := net.SplitHostPort(host); e == nil {
 		host = name
@@ -239,9 +277,10 @@ func serve(dir string) error {
 	origin := strings.TrimRight(os.Getenv("AISSH_ORIGIN"), "/")
 	if origin != "" {
 		u, e := url.Parse(origin)
-		if e != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		if e != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 			return errors.New("AISSH_ORIGIN 应为 https://ssh.example.com")
 		}
+		origin = "https://" + u.Host
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -264,7 +303,6 @@ func serve(dir string) error {
 	var input workerInput
 	var https net.Listener
 	s := &http.Server{Addr: addr, ReadHeaderTimeout: 8 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16384}
-	listen := s.ListenAndServe
 	if standalone {
 		if e := json.NewDecoder(io.LimitReader(os.Stdin, 4<<20)).Decode(&input); e != nil {
 			return errors.New("无法读取 HTTPS 启动配置")
@@ -279,15 +317,15 @@ func serve(dir string) error {
 			return e
 		}
 		defer https.Close()
-		// Bind both sockets before starting either ServeTLS loop. The
-		// original port remains available to existing 8443 deployments.
-		legacy, err := net.Listen("tcp", addr)
-		if err != nil {
-			return err
-		}
-		defer legacy.Close()
-		listen = func() error { return s.ServeTLS(legacy, "", "") }
 	}
+	// Bind before initializing data or starting background jobs. In standalone
+	// mode this keeps the original 8443 port alongside the inherited listener.
+	listener, e := net.Listen("tcp", addr)
+	if e != nil {
+		log.Printf("AiSSH 监听失败: %v", e)
+		return e
+	}
+	defer listener.Close()
 	a, e := newAppWithAdmin(dir, origin, input.Admin)
 	if e != nil {
 		return e
@@ -310,16 +348,17 @@ func serve(dir string) error {
 	defer stop()
 	if path := os.Getenv("AISSH_MANAGER_SOCKET"); path != "" {
 		a.manager = localManager{socketClient(path)}
-		a.jobs.Go(func() { a.monitorWorkspaces(ctx) })
 	}
+	a.jobs.Go(func() { a.maintain(ctx) })
 	done := make(chan error, 2)
 	if https != nil {
-		log.Printf("AiSSH HTTPS listening on %s and %s", https.Addr(), addr)
+		log.Printf("AiSSH HTTPS listening on %s and %s", https.Addr(), listener.Addr())
 		go func() { done <- s.ServeTLS(https, "", "") }()
+		go func() { done <- s.ServeTLS(listener, "", "") }()
 	} else {
-		log.Printf("AiSSH listening on %s", addr)
+		log.Printf("AiSSH listening on %s", listener.Addr())
+		go func() { done <- s.Serve(listener) }()
 	}
-	go func() { done <- listen() }()
 	select {
 	case e = <-done:
 		stop()
@@ -388,18 +427,33 @@ func main() {
 // Credentials, pending command bodies and binary recordings are excluded.
 func (a *App) exportLogs(w http.ResponseWriter, r *http.Request, u Actor) error {
 	q := r.URL.Query()
-	var before int64
-	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
-	w.Header().Set("Content-Disposition", "attachment; filename=aissh-"+time.Now().UTC().Format("20060102-150405")+".jsonl")
+	// Record the request before sending any bytes. Its ID also bounds the
+	// snapshot so the download never includes its own audit entry.
+	id, err := a.event(u, "access", Host{}, "导出审计记录", "running", 0)
+	if err != nil {
+		return err
+	}
+	state := "failed"
+	defer func() { a.finish(id, state, "", nil, nil) }()
+	before := id
 	enc := json.NewEncoder(w)
 	for {
 		rows, e := a.events(u, q.Get("kind"), q.Get("q"), q.Get("state"), q.Get("target"), before)
 		if e != nil {
-			return e
+			if before == id {
+				return e
+			}
+			// A JSON error would be mistaken for another row in the download.
+			log.Printf("导出审计记录失败: %v", e)
+			panic(http.ErrAbortHandler)
+		}
+		if before == id {
+			w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+			w.Header().Set("Content-Disposition", "attachment; filename=aissh-"+time.Now().UTC().Format("20060102-150405")+".jsonl")
 		}
 		for _, v := range rows {
 			if e = enc.Encode(v); e != nil {
-				return e
+				panic(http.ErrAbortHandler)
 			}
 		}
 		if len(rows) < 50 {
@@ -407,5 +461,6 @@ func (a *App) exportLogs(w http.ResponseWriter, r *http.Request, u Actor) error 
 		}
 		before = rows[len(rows)-1].ID
 	}
-	return a.record(u, "access", Host{}, "导出审计记录", "success", 0)
+	state = "success"
+	return nil
 }

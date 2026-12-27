@@ -64,7 +64,7 @@ extendedKeyUsage=serverAuth
             tar.add(path, arcname=path.name)
     subprocess.run(["docker", "run", "--rm", "-i", "--network", "none", "-v", FIXTURE + ":/site",
                     "--entrypoint", "sh", IMAGE, "-ec", "mkdir /site/config /site/admin /site/ssl; cd /site/ssl; "
-                    "tar xf -; chown 0:0 server.*; chmod 600 server.key"],
+                    "tar xf -; chown 0:0 server.*; chmod 600 server.key; chmod 644 server.pem"],
                    input=buf.getvalue(), check=True)
     docker("run", "-d", "--name", SSH, "--network", NAME, "--network-alias", "target",
            "--security-opt=no-new-privileges:true", IMAGE, "cloud")
@@ -199,6 +199,29 @@ def check_mcp(token, target):
         assert proc.wait(timeout=10) == 0
 
 
+def check_tools():
+    assert command("cloud", """. /etc/os-release
+test "$ID:$VERSION_ID" = debian:13 || exit 1
+for tool in bash ssh scp rsync curl wget git python3 tar unzip nano vim less grep ping top ps ip dig; do
+    command -v "$tool" >/dev/null || exit 1
+done
+test -n "$(head -c 1 /proc/cpuinfo)" && cat /proc/cpuinfo >/dev/null &&
+    free -m >/dev/null && uptime >/dev/null && lscpu >/dev/null && echo ok""") == "ok"
+    # Use only loopback and the private test network.
+    assert command("cloud", "ping -c1 -W2 127.0.0.1 >/dev/null && echo ok") == "ok"
+    assert "127.0.0.1" in command("cloud", "ip -br addr show")
+    assert command("cloud", "dig +short target")
+    assert "/config" in command("cloud", "df -h")
+    # ssh -G evaluates the per-user client configuration without connecting.
+    assert command("cloud", """mkdir -m 700 -p ~/.ssh &&
+printf 'Host test-alias\\n  Port 28022\\n' > ~/.ssh/config &&
+ssh -G test-alias 2>/dev/null | grep '^port '""") == "port 28022"
+    assert command("cloud", "top -bn1 | grep -c COMMAND") == "1"
+    assert command("cloud", "top -b -n 2 -d 0.1 | grep -c COMMAND") == "2"
+    assert command("cloud", "ps aux | grep -c COMMAND & ps aux | grep -c COMMAND & wait") == "1\n1"
+    print("Debian shell, CPU information, network, disk and scoped process reports passed.", flush=True)
+
+
 def run(tmp):
     base = fixtures(tmp)
     config = ["-v", base + "/config:/config"]
@@ -216,16 +239,28 @@ def run(tmp):
     remote = api("hosts", dict(host, fingerprint=pin, secret=key))["id"]
     assert command(remote, "echo ssh-persist") == "ssh-persist"
     print("HTTPS, initialization, private host login and pinned SSH passed.", flush=True)
+    check_tools()
+    t.check_terminal(docker("port", NAME, "8443"), tmp / "server.pem")
 
     default = next(h for h in api("hosts") if h["id"] == "cloud")
     assert command("cloud", "echo default > ~/proof; id -u") == "20000"
-    dev = api("workspaces", {"name": "Dev", "mode": "persistent"})
+    dev = api("workspaces", {"name": "Dev", "mode": "persistent", "memory": 4096})
     other = api("workspaces", {"name": "Temporary", "mode": "temporary", "ttlMinutes": 1, "network": True})
     a, b = dev["id"], other["id"]
     assert dev["fingerprint"] != other["fingerprint"]
     assert command(a, "echo dev > ~/proof; id -u") == "20001"
+    assert command(a, 'test ! -e ~/.ssh/config && test "$(realpath ~ws1)" = "$HOME" && echo ok') == "ok"
+    assert int(command(a, "ulimit -v")) in (4194303, 4194304)
     assert command(b, "test ! -f ~/proof && id -u") == "20002"
     assert command(b, 'python3 -c "import socket; socket.socket(); print(1)"') == "1"
+    assert command(b, "ping -c1 -W2 target >/dev/null && echo ok") == "ok"
+    assert command(a, """if ping -c1 -W1 127.0.0.1 >/dev/null 2>&1 || ip addr >/dev/null 2>&1; then
+    exit 1
+fi
+echo offline""") == "offline"
+    for invocation in ("ps aux", "ps -ef", "top -bn1"):
+        output = command(a, invocation)
+        assert "ws1" in output and "ws0" not in output and "ws2" not in output and "aissh" not in output
     assert command(a, """python3 - <<'PY'
 import socket
 try:
@@ -235,7 +270,7 @@ except PermissionError:
 PY""") == "offline"
     # Check actual opens, not just file modes. No secret bytes are returned.
     assert command(a, """for p in /config/data/aissh.db /config/data/master.key /config/logs/aissh.log \
-/ssl/server.key /run/aissh/channels/cloud/id /config/workspaces/cloud/proof; do
+/ssl/server.key /run/aissh/channels/cloud/id /config/workspaces/cloud/proof /proc/1/cmdline; do
   if head -c 1 "$p" >/dev/null 2>&1; then exit 1; fi
 done; echo isolated""") == "isolated"
     for op in ("restart", "rebuild", "stop", "start"):

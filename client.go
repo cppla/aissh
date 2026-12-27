@@ -45,10 +45,16 @@ func usage() {
 使用 AISSH_PROFILE 指定配置文件，或同时设置 AISSH_URL 与 AISSH_TOKEN。
 `)
 }
-func (p profile) validate() error {
-	u, e := url.Parse(p.URL)
-	if e != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Scheme != "https" && !(u.Scheme == "http" && loopback(u.Host)) {
+func validateProfileURL(address string) error {
+	u, e := url.Parse(address)
+	if e != nil || u.Hostname() == "" || u.User != nil || u.Path != "" || strings.ContainsAny(address, "?#") || u.Scheme != "https" && !(u.Scheme == "http" && loopback(u.Host)) {
 		return errors.New("请使用 HTTPS 地址，仅本地回环允许 HTTP")
+	}
+	return nil
+}
+func (p profile) validate() error {
+	if err := validateProfileURL(p.URL); err != nil {
+		return err
 	}
 	if !strings.HasPrefix(p.Token, "ais_") {
 		return errors.New("缺少 AiSSH 令牌")
@@ -75,7 +81,9 @@ func (p profile) request(ctx context.Context, path string, in, out any) error {
 		return e
 	}
 	defer resp.Body.Close()
-	d := json.NewDecoder(io.LimitReader(resp.Body, 10<<20))
+	bodyLimit := &io.LimitedReader{R: resp.Body, N: (10 << 20) + 1}
+	d := json.NewDecoder(bodyLimit)
+	d.UseNumber()
 	if resp.StatusCode != 200 {
 		var j struct{ Error string }
 		if d.Decode(&j) == nil && j.Error != "" {
@@ -83,7 +91,18 @@ func (p profile) request(ctx context.Context, path string, in, out any) error {
 		}
 		return fmt.Errorf("AiSSH HTTP %d", resp.StatusCode)
 	}
-	return d.Decode(out)
+	// Decode into the supplied pointer, retaining a top-level null as nil.
+	if e = d.Decode(&out); e != nil {
+		return e
+	}
+	e = d.Decode(&struct{}{})
+	if out == nil || e == nil || bodyLimit.N == 0 {
+		return errors.New("AiSSH 响应内容错误或过长")
+	}
+	if e != io.EOF {
+		return e
+	}
+	return nil
 }
 func (p profile) hosts(ctx context.Context) ([]Host, error) {
 	var v []Host
@@ -112,12 +131,25 @@ func (p profile) task(ctx context.Context, id int64, cancel bool) (Event, error)
 	e := p.request(ctx, path, in, &v)
 	return v, e
 }
-func profilePath() string {
-	home, _ := os.UserHomeDir()
-	return env("AISSH_PROFILE", filepath.Join(home, ".config", "aissh", "profile.json"))
+func profilePath() (string, error) {
+	if path := os.Getenv("AISSH_PROFILE"); path != "" {
+		return path, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", errors.New("无法确定用户主目录，请指定 AISSH_PROFILE")
+	}
+	return filepath.Join(home, ".config", "aissh", "profile.json"), nil
 }
 func login(url string) error {
 	p := profile{URL: strings.TrimRight(url, "/"), via: "CLI"}
+	if err := validateProfileURL(p.URL); err != nil {
+		return err
+	}
+	path, e := profilePath()
+	if e != nil {
+		return e
+	}
 	fmt.Fprint(os.Stderr, "访问令牌（输入不显示）: ")
 	token, e := term.ReadPassword(int(os.Stdin.Fd()))
 	fmt.Fprintln(os.Stderr)
@@ -131,7 +163,6 @@ func login(url string) error {
 	if _, e = p.hosts(context.Background()); e != nil {
 		return e
 	}
-	path := profilePath()
 	if e = os.MkdirAll(filepath.Dir(path), 0700); e != nil {
 		return e
 	}
@@ -147,12 +178,21 @@ func login(url string) error {
 	return nil
 }
 func loadProfile() (profile, error) {
-	p := profile{URL: strings.TrimRight(os.Getenv("AISSH_URL"), "/"), Token: os.Getenv("AISSH_TOKEN"), via: "CLI"}
+	p := profile{URL: os.Getenv("AISSH_URL"), Token: os.Getenv("AISSH_TOKEN"), via: "CLI"}
 	if p.URL == "" && p.Token == "" {
-		path := profilePath()
-		info, e := os.Stat(path)
+		path, e := profilePath()
 		if e != nil {
+			return p, e
+		}
+		info, e := os.Stat(path)
+		if errors.Is(e, os.ErrNotExist) {
 			return p, errors.New("请先 aissh login，或指定 AISSH_URL 和 AISSH_TOKEN")
+		}
+		if e != nil {
+			return p, e
+		}
+		if !info.Mode().IsRegular() {
+			return p, errors.New("AiSSH 配置路径须指向普通文件")
 		}
 		if info.Mode().Perm()&0077 != 0 {
 			return p, errors.New("请将 AiSSH 配置文件权限设为 0600")
@@ -164,19 +204,57 @@ func loadProfile() (profile, error) {
 		if e = json.Unmarshal(b, &p); e != nil {
 			return p, e
 		}
+	} else if p.URL == "" || p.Token == "" {
+		return p, errors.New("请同时设置 AISSH_URL 和 AISSH_TOKEN")
 	}
+	p.URL = strings.TrimRight(p.URL, "/")
 	return p, p.validate()
 }
 func command(args []string) error {
-	if args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		usage()
 		return nil
 	}
-	if args[0] == "login" {
+	var taskID int64
+	var spec TaskSpec
+	switch args[0] {
+	case "login":
 		if len(args) != 2 {
 			return errors.New("用法: aissh login URL")
 		}
 		return login(args[1])
+	case "hosts", "tasks", "mcp":
+		if len(args) != 1 {
+			return fmt.Errorf("用法: aissh %s", args[0])
+		}
+	case "task", "cancel":
+		if len(args) != 2 {
+			return errors.New("请指定任务编号")
+		}
+		var err error
+		taskID, err = strconv.ParseInt(args[1], 10, 64)
+		if err != nil || taskID <= 0 {
+			return errors.New("任务编号须为正整数")
+		}
+	case "run":
+		flags := flag.NewFlagSet("run", flag.ContinueOnError)
+		flags.IntVar(&spec.Timeout, "timeout", 900, "超时秒数")
+		flags.StringVar(&spec.RequestID, "key", "", "幂等标识")
+		if err := flags.Parse(args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		if flags.NArg() != 2 {
+			return errors.New("用法: aissh run [-timeout 900] [-key KEY] <目标> '命令'")
+		}
+		if spec.Timeout < 1 || spec.Timeout > 86400 || len(spec.RequestID) > 100 {
+			return errors.New("超时范围 1 至 86400 秒，请求标识最长 100 字节")
+		}
+		spec.Target, spec.Command = flags.Arg(0), flags.Arg(1)
+	default:
+		return errors.New("未知命令，请查看 aissh help")
 	}
 	p, e := loadProfile()
 	if e != nil {
@@ -188,23 +266,13 @@ func command(args []string) error {
 	case "hosts":
 		out, e = p.hosts(ctx)
 	case "run":
-		flags := flag.NewFlagSet("run", flag.ContinueOnError)
-		seconds := flags.Int("timeout", 900, "超时秒数")
-		key := flags.String("key", "", "幂等标识")
-		if err := flags.Parse(args[1:]); err != nil {
-			return err
-		}
-		if flags.NArg() != 2 {
-			return errors.New("用法: aissh run [-timeout 900] <目标> '命令'")
-		}
 		hosts, err := p.hosts(ctx)
 		if err != nil {
 			return err
 		}
-		name := flags.Arg(0)
 		id := ""
 		for _, h := range hosts {
-			if h.ID == name || h.Name == name {
+			if h.ID == spec.Target || h.Name == spec.Target {
 				if id != "" && id != h.ID {
 					return errors.New("目标不唯一，请使用 ID")
 				}
@@ -214,20 +282,15 @@ func command(args []string) error {
 		if id == "" {
 			return errors.New("目标不存在或未获授权")
 		}
-		out, e = p.run(ctx, TaskSpec{Target: id, Command: flags.Arg(1), Timeout: *seconds, RequestID: *key})
+		spec.Target = id
+		out, e = p.run(ctx, spec)
 	case "tasks":
 		e = p.request(ctx, "tasks", nil, &out)
 	case "task", "cancel":
-		if len(args) != 2 {
-			return errors.New("请指定任务编号")
-		}
-		id, _ := strconv.ParseInt(args[1], 10, 64)
-		out, e = p.task(ctx, id, args[0] == "cancel")
+		out, e = p.task(ctx, taskID, args[0] == "cancel")
 	case "mcp":
 		p.via = "MCP"
 		return p.mcp(ctx)
-	default:
-		return errors.New("未知命令，请查看 aissh help")
 	}
 	if e != nil {
 		return e

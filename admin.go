@@ -21,7 +21,10 @@ type initialAdmin struct {
 var adminUsername = regexp.MustCompile(`^[\p{L}\p{N}_][\p{L}\p{N}_.@-]{0,63}$`)
 
 func validNewPassword(s string) bool {
-	return len(s) <= 256 && utf8.ValidString(s) && utf8.RuneCountInString(s) >= 12 && strings.TrimSpace(s) != ""
+	// HTML password fields strip line breaks, so a password containing
+	// one cannot be entered later from the Web login form.
+	return len(s) <= 256 && utf8.ValidString(s) && utf8.RuneCountInString(s) >= 12 &&
+		strings.TrimSpace(s) != "" && !strings.ContainsAny(s, "\r\n")
 }
 
 func dockerAdmin() *initialAdmin {
@@ -76,7 +79,7 @@ func (a *App) initAdmin(preset *initialAdmin) error {
 			return errors.New("首次部署请同时设置 USER 和 PASSWORD，USER 为 1 至 64 位字母、数字、下划线，可包含 . @ -")
 		}
 		if len(preset.Hash) != 48 {
-			return errors.New("首次部署请同时设置 USER 和 PASSWORD，密码至少 12 个字符、最多 256 字节，不能全为空白")
+			return errors.New("首次部署请同时设置 USER 和 PASSWORD，密码至少 12 个字符、最多 256 字节，不能全为空白或包含换行符")
 		}
 		if err = a.saveInitialAdmin(preset); err != nil {
 			return err

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -26,11 +27,12 @@ import (
 // Docker dependency. The full image and actual SSH sessions have a separate
 // opt-in Compose integration test.
 type fixtureManager struct {
-	t       *testing.T
-	root    string
-	states  runtimeStates
-	calls   []managerRequest
-	offline bool
+	t           *testing.T
+	root        string
+	states      runtimeStates
+	calls       []managerRequest
+	offline     bool
+	delayAction string
 }
 
 func (f *fixtureManager) call(_ context.Context, r managerRequest) (runtimeStates, error) {
@@ -39,6 +41,9 @@ func (f *fixtureManager) call(_ context.Context, r managerRequest) (runtimeState
 	f.calls = append(f.calls, r)
 	if f.offline {
 		return nil, fail(503, "unavailable")
+	}
+	if r.Action == f.delayAction {
+		time.Sleep(time.Second)
 	}
 	switch r.Action {
 	case "create":
@@ -202,6 +207,83 @@ func TestExpiredCloudCleanupRetry(t *testing.T) {
 		t.Fatal("missing automatic expiry audit")
 	}
 }
+
+func TestWorkspaceCreationWaitDoesNotConsumeTTL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := workspaceServer(t)
+		// Hold the only DB connection until the request is waiting for admission.
+		conn, err := s.db.Conn(t.Context())
+		must(t, err)
+		go func() {
+			synctest.Wait()
+			time.Sleep(10 * time.Second)
+			conn.Close()
+		}()
+		h := s.space("短期", 1)
+		if h.Workspace.Created != now() || h.Workspace.Expires != now()+60000 {
+			t.Fatal("time spent waiting to create the workspace reduced its lifetime")
+		}
+	})
+}
+
+func TestWorkspaceExpiresWhileManagerBusy(t *testing.T) {
+	for _, action := range []string{"restart", "list"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, f := workspaceServer(t)
+				h := s.space("短期", 1)
+				time.Sleep(59 * time.Second)
+				f.delayAction = action
+				if action == "restart" {
+					s.call("POST", "workspaces/"+h.ID+"/restart", object{}, "", 410)
+				} else {
+					must(t, s.reconcile(t.Context()))
+				}
+				list, err := s.workspaceHosts()
+				must(t, err)
+				if len(list) != 0 || f.states[h.ID] != "" {
+					t.Fatal("workspace expired during manager call but stayed active")
+				}
+			})
+		})
+	}
+}
+
+func TestWorkspaceReconcileAfterServiceRestart(t *testing.T) {
+	s, f := workspaceServer(t)
+	persistent := s.space("持久", 0)
+	temporary := s.space("临时", 60)
+	elapsed := s.space("到期", 1)
+	g := s.grant(elapsed.ID, false)
+
+	// A stop and a create completed in the manager before the Web service
+	// saved their results. The manager also swept a space while Web was down.
+	must(t, s.state(persistent, "updating"))
+	f.states[persistent.ID] = "stopped"
+	pin := temporary.Fingerprint
+	temporary.Fingerprint = ""
+	must(t, s.state(temporary, "creating"))
+	elapsed.Workspace.Expires = now() - 1
+	must(t, s.state(elapsed, "running"))
+	must(t, s.db.Close())
+	delete(f.states, elapsed.ID)
+
+	restarted := testAdminServer(t, s.dir, nil)
+	restarted.manager, restarted.channels = f, f.root
+	must(t, restarted.reconcile(t.Context()))
+	restarted.call("GET", "hosts", nil, g.Token, 401)
+	stopped, err := restarted.workspaceHost(persistent.ID)
+	must(t, err)
+	if stopped.Workspace.State != "stopped" || stopped.Workspace.Expires != 0 || stopped.Fingerprint != persistent.Fingerprint {
+		t.Fatal("persistent state or identity changed")
+	}
+	running, err := restarted.host(temporary.ID)
+	must(t, err)
+	if running.Workspace.Expires != temporary.Workspace.Expires || running.Fingerprint != pin {
+		t.Fatal("temporary deadline or identity changed")
+	}
+}
+
 func TestWorkspaceValidationAndRollback(t *testing.T) {
 	s, f := workspaceServer(t)
 	s.call("POST", "workspaces/cloud/restart", object{}, "", 404)

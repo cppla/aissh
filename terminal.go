@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -46,14 +47,16 @@ fi
 }
 
 type streamAudit struct {
-	a                    *App
-	u                    Actor
-	h                    Host
-	id, current          int64
-	start                time.Time
-	prefix, carry, frame []byte
-	total                int
-	truncated, tracked   bool
+	a                      *App
+	u                      Actor
+	h                      Host
+	id, current            int64
+	start                  time.Time
+	prefix, carry, frame   []byte
+	total                  int
+	truncated, tracked     bool
+	partialLine, savedLine bool
+	escape                 []byte
 }
 
 var historyLine = regexp.MustCompile(`^[ \t]*[0-9]+[ *][ \t]*`)
@@ -89,6 +92,8 @@ func (s *streamAudit) mark(data []byte) error {
 			return e
 		}
 		s.current = id
+		s.partialLine, s.savedLine = false, false
+		s.escape = s.escape[:0]
 	case "end":
 		if s.current == 0 {
 			return nil
@@ -107,12 +112,69 @@ func (s *streamAudit) mark(data []byte) error {
 	return nil
 }
 
+// Track printable output across packets without modifying the PTY bytes.
+// Ignore formatting and restore the main line when a full-screen app exits.
+func (s *streamAudit) trackLine(chunk []byte) {
+	for _, c := range chunk {
+		switch {
+		case c == '\x1b':
+			s.escape = append(s.escape[:0], c)
+		case len(s.escape) == 0:
+			if c == '\n' || c == '\r' {
+				s.partialLine = false
+			} else if c >= ' ' && c != 0x7f {
+				s.partialLine = true
+			}
+		case len(s.escape) == 1:
+			if c == '[' || c == ']' || c >= ' ' && c <= '/' {
+				s.escape = append(s.escape, c)
+			} else {
+				s.escape = s.escape[:0]
+			}
+		case s.escape[1] == ']' && c != '\a':
+			// OSC text ends at BEL or ESC followed by a backslash.
+		case s.escape[1] == '[' && c < 0x40:
+			// Keep only enough CSI parameters to recognize screen switches.
+			if len(s.escape) < 8 {
+				s.escape = append(s.escape, c)
+			}
+		default:
+			switch string(s.escape) {
+			case "\x1b[?47", "\x1b[?1047", "\x1b[?1049":
+				if c == 'h' {
+					s.savedLine, s.partialLine = s.partialLine, false
+				} else if c == 'l' {
+					s.partialLine, s.savedLine = s.savedLine, false
+				}
+			}
+			s.escape = s.escape[:0]
+		}
+	}
+}
+
 // Extract markers across arbitrary SSH packet boundaries. The rest is binary
-// terminal output (including ANSI sequences), never HTML.
+// terminal output (including ANSI sequences), never HTML. A nil packet marks EOF.
 func (s *streamAudit) feed(data []byte) ([]byte, error) {
 	b := append(s.carry, data...)
 	s.carry = nil
 	var out []byte
+	emit := func(chunk []byte) {
+		if len(chunk) == 0 {
+			return
+		}
+		if s.current != 0 && (s.h.ID == "cloud" || s.h.Workspace != nil) {
+			s.trackLine(chunk)
+		}
+		out = append(out, chunk...)
+	}
+	if data == nil {
+		// A short prefix (e.g. a lone ESC) is ordinary output. Never
+		// expose an unfinished marker containing the full private prefix.
+		if len(b) < len(s.prefix) {
+			out = b
+		}
+		b = nil
+	}
 	for len(b) > 0 {
 		i := bytes.Index(b, s.prefix)
 		if i < 0 {
@@ -123,23 +185,30 @@ func (s *streamAudit) feed(data []byte) ([]byte, error) {
 					break
 				}
 			}
-			out = append(out, b[:len(b)-keep]...)
+			emit(b[:len(b)-keep])
 			s.carry = bytes.Clone(b[len(b)-keep:])
 			break
 		}
-		out = append(out, b[:i]...)
+		emit(b[:i])
 		b = b[i:]
 		j := bytes.IndexByte(b, 7)
 		if j < 0 {
 			if len(b) > 128*1024 {
-				out = append(out, b...)
+				emit(b)
 			} else {
 				s.carry = b
 			}
 			break
 		}
+		running := s.current != 0
 		if e := s.mark(b[len(s.prefix):j]); e != nil {
 			return nil, e
+		}
+		// Readline erases the whole prompt line on a resize. Keep a partial
+		// CloudShell result (e.g. printf without LF) on its own line, both
+		// live and in the recording. Never rewrite an external host's PTY.
+		if running && s.current == 0 && s.partialLine {
+			out = append(out, '\r', '\n')
 		}
 		b = b[j+1:]
 	}
@@ -153,6 +222,23 @@ func (s *streamAudit) feed(data []byte) ([]byte, error) {
 		}
 	}
 	return out, nil
+}
+
+// The last Bash command can terminate the shell (exit, exec, ...). In that
+// case there is no next prompt and SSH supplies the only exit status.
+func shellExit(err error) (state, msg string, code *int) {
+	if err == nil {
+		return "success", "终端已退出", new(0)
+	}
+	var exit *ssh.ExitError
+	if errors.As(err, &exit) {
+		if exit.Signal() != "" {
+			return "interrupted", "远端终端被信号中止", nil
+		}
+		n := exit.ExitStatus()
+		return "failed", fmt.Sprintf("终端已退出，退出码 %d", n), &n
+	}
+	return "interrupted", "SSH 连接中断，未收到退出码", nil
 }
 func (s *streamAudit) flush() error {
 	if len(s.frame) == 0 {
@@ -213,7 +299,6 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 	if e != nil {
 		return nil
 	}
-	defer ws.Close(websocket.StatusNormalClosure, "session ended")
 	ws.SetReadLimit(256 * 1024)
 	ctx, cancel := context.WithCancel(u.Session.ctx)
 	defer cancel()
@@ -222,6 +307,9 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 		ctx, end = context.WithDeadline(ctx, time.UnixMilli(h.Workspace.Expires))
 		defer end()
 	}
+	// Send the normal close frame before canceling the reader. Otherwise
+	// cancellation tears down the socket even on a clean shell exit.
+	defer ws.Close(websocket.StatusNormalClosure, "session ended")
 	write := func(t websocket.MessageType, b []byte) error {
 		timeout, stop := context.WithTimeout(ctx, 10*time.Second)
 		defer stop()
@@ -239,10 +327,13 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 		return nil
 	}
 	state, msg := "failed", "无法启动远端终端"
+	var exitCode *int
 	tag := randomID(18)
 	audit := streamAudit{a: a, u: u, h: h, id: id, start: time.Now(), prefix: []byte("\x1b]777;" + tag + ";")}
 	defer func() {
-		if audit.current != 0 {
+		if audit.current != 0 && exitCode != nil {
+			a.finish(audit.current, state, "", exitCode, nil)
+		} else if audit.current != 0 {
 			a.finish(audit.current, "interrupted", "终端已关闭，未收到退出码", nil, nil)
 		}
 		if audit.truncated {
@@ -251,8 +342,8 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 		if err := audit.flush(); err != nil {
 			state, msg = "failed", "保存终端输出失败"
 		}
-		a.finish(id, state, msg, nil, nil)
-		if state == "failed" {
+		a.finish(id, state, msg, exitCode, nil)
+		if state != "success" {
 			status("error", msg)
 		} else {
 			status("closed", "终端连接已结束")
@@ -291,7 +382,8 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 	handshake.Stop()
 	status("open", strconv.FormatInt(id, 10))
 	state, msg = "success", "终端已关闭"
-	go func() { _ = session.Wait(); wr.Close() }()
+	exited := make(chan error, 1)
+	go func() { exited <- session.Wait(); wr.Close() }()
 	go func() {
 		defer cancel()
 		for {
@@ -365,9 +457,6 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 				return nil
 			}
 		case b, ok := <-chunks:
-			if !ok {
-				return nil
-			}
 			tracked, limited := audit.tracked, audit.truncated
 			out, err := audit.feed(b)
 			if audit.tracked && !tracked {
@@ -381,6 +470,18 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 				return nil
 			}
 			if len(out) > 0 && write(websocket.MessageBinary, out) != nil {
+				return nil
+			}
+			if !ok {
+				// Drain stdout/stderr (including all audit markers) before
+				// using the SSH status. A browser disconnect has no status.
+				select {
+				case err := <-exited:
+					if ctx.Err() == nil {
+						state, msg, exitCode = shellExit(err)
+					}
+				case <-ctx.Done():
+				}
 				return nil
 			}
 		}

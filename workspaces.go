@@ -152,21 +152,22 @@ func (a *App) createWorkspace(w http.ResponseWriter, r *http.Request, u Actor) e
 	if err := decode(w, r, &in); err != nil {
 		return err
 	}
+	a.workspaceMu.Lock()
+	defer a.workspaceMu.Unlock()
+	if err := r.Context().Err(); err != nil {
+		return err
+	}
+	list, err := a.workspaceHosts()
+	if err != nil {
+		return err
+	}
+	// Waiting for another operation or for the DB must not consume the TTL.
 	h, err := in.host()
 	if err != nil {
 		return err
 	}
 	if a.standalone && h.Workspace.CPU != float64(int(h.Workspace.CPU)) {
 		return fail(400, "单容器模式支持 1、2 或 4 个逻辑核")
-	}
-	a.workspaceMu.Lock()
-	defer a.workspaceMu.Unlock()
-	if err = r.Context().Err(); err != nil {
-		return err
-	}
-	list, err := a.workspaceHosts()
-	if err != nil {
-		return err
 	}
 	if len(list) >= maxWorkspaces {
 		return fail(409, fmt.Sprintf("最多创建 %d 个工作空间，请先删除不再使用的空间", maxWorkspaces))
@@ -309,22 +310,23 @@ func (a *App) changeWorkspace(h *Host, action string) error {
 	if action == "delete" {
 		return a.forgetWorkspace(h.ID)
 	}
-	if states[h.ID] == "stopped" {
-		return a.state(*h, "stopped")
-	}
-	if states[h.ID] != "running" {
-		return fail(502, "未找到工作空间，请检查 CloudShell 管理服务")
-	}
+	state := states[h.ID]
 	// sshd and its Unix listener start after the Engine's start response.
-	for deadline := time.Now().Add(8 * time.Second); ; {
+	for deadline := time.Now().Add(8 * time.Second); state == "running" && !h.Workspace.expired(); {
 		err = h.workspaceIdentity(a.channels)
-		if err == nil {
-			return a.state(*h, "running")
-		}
-		if time.Now().After(deadline) || ctx.Err() != nil {
+		if err == nil || time.Now().After(deadline) || ctx.Err() != nil {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+	if a.cleanupIfDue(ctx, *h) {
+		return fail(410, "临时 CloudShell 已到期")
+	}
+	if state != "running" && state != "stopped" {
+		return fail(502, "未找到工作空间，请检查 CloudShell 管理服务")
+	}
+	if err == nil {
+		return a.state(*h, state)
 	}
 	if e := a.state(*h, "error"); e != nil {
 		return e
@@ -412,6 +414,19 @@ func (a *App) cleanupWorkspace(ctx context.Context, h Host) error {
 	}
 	return a.record(system, "workspace", h, detail, "success", 0)
 }
+
+// A manager call can outlast the remaining TTL. Never publish its stale
+// response, even if cleanup has to be retried on the next maintenance pass.
+func (a *App) cleanupIfDue(ctx context.Context, h Host) bool {
+	if !h.Workspace.expired() && h.Workspace.State != "deleting" {
+		return false
+	}
+	if err := a.cleanupWorkspace(ctx, h); err != nil {
+		log.Printf("workspace cleanup %s: %v", h.ID, err)
+	}
+	return true
+}
+
 func (a *App) reconcile(ctx context.Context) error {
 	a.workspaceMu.Lock()
 	defer a.workspaceMu.Unlock()
@@ -421,11 +436,7 @@ func (a *App) reconcile(ctx context.Context) error {
 	}
 	var pending []Host
 	for _, h := range list {
-		if h.Workspace.expired() || h.Workspace.State == "deleting" {
-			if e := a.cleanupWorkspace(ctx, h); e != nil {
-				log.Printf("workspace cleanup %s: %v", h.ID, e)
-			}
-		} else {
+		if !a.cleanupIfDue(ctx, h) {
 			pending = append(pending, h)
 		}
 	}
@@ -445,6 +456,9 @@ func (a *App) reconcile(ctx context.Context) error {
 		if state == "running" && h.workspaceIdentity(a.channels) != nil {
 			state = "error"
 		}
+		if a.cleanupIfDue(ctx, h) {
+			continue
+		}
 		if h.Workspace.State != state || pin != h.Fingerprint {
 			if err = a.state(h, state); err != nil {
 				return err
@@ -453,12 +467,17 @@ func (a *App) reconcile(ctx context.Context) error {
 	}
 	return nil
 }
-func (a *App) monitorWorkspaces(ctx context.Context) {
+func (a *App) maintain(ctx context.Context) {
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	for {
-		if err := a.reconcile(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("CloudShell sync: %v", err)
+		if err := a.expireApprovals(); err != nil && ctx.Err() == nil {
+			log.Printf("清理失效审批请求失败: %v", err)
+		}
+		if a.manager != nil {
+			if err := a.reconcile(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("CloudShell sync: %v", err)
+			}
 		}
 		select {
 		case <-ctx.Done():

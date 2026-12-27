@@ -183,6 +183,10 @@ func TestTokenScopeRevocationAndManualApproval(t *testing.T) {
 // A self-contained SSH fixture. It accepts a generated credential and sends
 // canned output for the test request. No external SSH server or shell needed.
 func sshFixture(t *testing.T) (Host, *atomic.Int32) {
+	return sshFixtureWithPTY(t, nil)
+}
+
+func sshFixtureWithPTY(t *testing.T, shell func(ssh.Channel, string)) (Host, *atomic.Int32) {
 	t.Helper()
 	_, key, e := ed25519.GenerateKey(rand.Reader)
 	must(t, e)
@@ -222,7 +226,13 @@ func sshFixture(t *testing.T) (Host, *atomic.Int32) {
 					}
 					go func() {
 						defer channel.Close()
+						pty := false
 						for req := range reqs {
+							if req.Type == "pty-req" && shell != nil {
+								pty = true
+								req.Reply(true, nil)
+								continue
+							}
 							if req.Type != "exec" {
 								req.Reply(false, nil)
 								continue
@@ -232,6 +242,10 @@ func sshFixture(t *testing.T) (Host, *atomic.Int32) {
 								return
 							}
 							req.Reply(true, nil)
+							if pty {
+								shell(channel, v.Command)
+								return
+							}
 							if v.Command == "wait" {
 								for range reqs {
 								}

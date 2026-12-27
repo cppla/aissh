@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 
 	"golang.org/x/crypto/ssh"
@@ -50,22 +51,33 @@ func (s *localSpace) valid(id string) bool {
 	return workspaceID.MatchString(id) && s.Slot >= 1 && s.Slot <= maxWorkspaces
 }
 
-func (s *localSpace) save() error {
-	path := s.private() + "/state.json"
+func syncSpaceDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
+
+func (s *localSpace) saveState(dir string, active, deleting bool) error {
+	next := *s
+	next.Active, next.Deleting = active, deleting
+	path := filepath.Join(dir, "state.json")
 	temp := path + "." + randomID(8)
-	if err := secureFile(temp, jsonBytes(s)); err != nil {
+	if err := secureFile(temp, jsonBytes(next)); err != nil {
+		if !os.IsExist(err) {
+			_ = os.Remove(temp)
+		}
 		return err
 	}
 	if err := os.Rename(temp, path); err != nil {
 		_ = os.Remove(temp)
 		return err
 	}
-	f, err := os.Open(s.private())
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return f.Sync()
+	// A failed write or rename leaves the previous state in effect.
+	s.Active, s.Deleting = active, deleting
+	return syncSpaceDir(dir)
 }
 
 func generateIdentity(path string) error {
@@ -123,28 +135,49 @@ func (m *standaloneManager) create(s *localSpace) error {
 			return err
 		}
 	}
-	if err = s.save(); err != nil {
+	if err = s.saveState(s.private(), s.Active, false); err != nil {
 		return err
 	}
 	m.spaces[s.ID] = s
 	return nil
 }
 
-func (m *standaloneManager) restore() error {
-	entries, err := os.ReadDir(privateDir)
+const retiredSpacePrefix = ".retired-"
+
+// Move the complete identity out of the live namespace before unlinking any
+// files. A crash during RemoveAll must not leave a live ID without state.json.
+func removeSpaceIdentity(dir string) error {
+	parent := filepath.Dir(dir)
+	retired := filepath.Join(parent, retiredSpacePrefix+filepath.Base(dir))
+	if err := os.Rename(dir, retired); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := syncSpaceDir(parent); err != nil {
+		return err
+	}
+	return os.RemoveAll(retired)
+}
+
+func (m *standaloneManager) loadSpaces(dir, homes string) error {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
 	used := map[int]bool{}
+	var retired []string
 	for _, entry := range entries {
 		id := entry.Name()
+		if retiredID, ok := strings.CutPrefix(id, retiredSpacePrefix); ok && workspaceID.MatchString(retiredID) && entry.IsDir() {
+			retired = append(retired, filepath.Join(dir, id))
+			continue
+		}
 		if id != "cloud" && !workspaceID.MatchString(id) {
 			continue
 		}
 		if !entry.IsDir() {
 			return fmt.Errorf("CloudShell 身份目录无效: %s", id)
 		}
-		state, err := os.ReadFile(filepath.Join(privateDir, id, "state.json"))
+		state, err := os.ReadFile(filepath.Join(dir, id, "state.json"))
 		if err != nil {
 			return err
 		}
@@ -155,17 +188,41 @@ func (m *standaloneManager) restore() error {
 		used[s.Slot] = true
 		m.spaces[id] = &s
 	}
+	// A partial backup can lose an entire identity directory. Without its
+	// state we cannot tell which account the remaining home still occupies.
+	entries, err = os.ReadDir(homes)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		id := entry.Name()
+		if (id == "cloud" || workspaceID.MatchString(id)) && m.spaces[id] == nil {
+			return fmt.Errorf("工作目录缺少对应身份，请恢复 /config/private/%s", id)
+		}
+	}
+	for _, path := range retired {
+		if err := os.RemoveAll(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *standaloneManager) restore() error {
+	if err := m.loadSpaces(privateDir, homesDir); err != nil {
+		return err
+	}
 	if m.spaces["cloud"] == nil {
 		if len(m.spaces) != 0 {
 			return errors.New("缺少默认 CloudShell 身份，请恢复完整的 /config")
 		}
-		if err = m.create(&localSpace{ID: "cloud", Active: true, Spec: resources{CPU: 1, Memory: 768, Network: true}}); err != nil {
+		if err := m.create(&localSpace{ID: "cloud", Active: true, Spec: resources{CPU: 1, Memory: 768, Network: true}}); err != nil {
 			return err
 		}
 	}
 	for id, s := range m.spaces {
 		if s.Deleting || s.Spec.expired() {
-			if err = m.destroy(s); err != nil {
+			if err := m.destroy(s); err != nil {
 				return err
 			}
 			continue
@@ -193,10 +250,10 @@ func (m *standaloneManager) destroy(s *localSpace) error {
 	if s.ID == "cloud" || !workspaceID.MatchString(s.ID) {
 		return errors.New("不能删除默认空间")
 	}
-	s.Active = false
-	s.Deleting = true
-	if err := s.save(); err != nil {
-		return err
+	if !s.Deleting {
+		if err := s.saveState(s.private(), false, true); err != nil {
+			return err
+		}
 	}
 	if err := s.stop(); err != nil {
 		return err
@@ -204,7 +261,10 @@ func (m *standaloneManager) destroy(s *localSpace) error {
 	if err := os.RemoveAll(s.home()); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(s.private()); err != nil {
+	if err := syncSpaceDir(homesDir); err != nil {
+		return err
+	}
+	if err := removeSpaceIdentity(s.private()); err != nil {
 		return err
 	}
 	delete(m.spaces, s.ID)
@@ -285,9 +345,10 @@ func (m *standaloneManager) operate(ctx context.Context, r managerRequest) (runt
 		if s.Spec.expired() || s.Deleting {
 			return nil, fail(410, "工作空间已到期或正在删除")
 		}
-		s.Active = r.Action != "stop"
-		if err := s.save(); err != nil {
-			return nil, err
+		if r.Action != "create" {
+			if err := s.saveState(s.private(), r.Action != "stop", false); err != nil {
+				return nil, err
+			}
 		}
 		if r.Action == "stop" || r.Action == "restart" || r.Action == "rebuild" {
 			if err := s.stop(); err != nil {

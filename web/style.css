@@ -288,6 +288,7 @@ strong {
   opacity: 0;
   pointer-events: none;
   max-width: 90%;
+  overflow-wrap: anywhere;
   background: #30323f;
   color: #fff;
   border: 1px solid #494a5e;
@@ -789,6 +790,13 @@ summary small {
   inset: 0;
   padding: 14px 7px 4px 19px;
 }
+/* FitAddon measures the computed width and height of the parent. Give
+   xterm the space inside the padding, including after a viewport change. */
+.screen,
+.replay {
+  box-sizing: content-box;
+  overflow: hidden;
+}
 #statusbar {
   flex-shrink: 0;
   min-height: 34px;
@@ -847,6 +855,9 @@ summary small {
 }
 #no-tab {
   height: 100%;
+  min-height: 0;
+  overflow: auto;
+  align-content: safe center;
 }
 .backdrop,
 .collapsed #sidebar,
@@ -905,6 +916,7 @@ dialog footer {
 }
 dialog footer {
   padding: 16px 24px;
+  flex-wrap: wrap;
   justify-content: flex-end;
   border-top: 1px solid var(--line);
 }
@@ -964,10 +976,13 @@ dialog footer {
 .pin code {
   display: block;
   font-size: 12px;
+  overflow-wrap: anywhere;
+  user-select: all;
 }
 .error {
   color: #ffadb2;
   background: #462930;
+  overflow-wrap: anywhere;
 }
 .explain {
   font-size: 14px;
@@ -1012,12 +1027,22 @@ dialog footer {
 .matches .icon {
   color: var(--purple);
 }
+.matches strong,
+.matches small {
+  max-width: 55%;
+}
 .matches small {
   margin-left: auto;
   font: 11px var(--mono);
 }
-.matches button:not(.btn):first-child {
+.matches [aria-selected='true'] {
   background: #2b2641;
+}
+.matches [role='option']:hover {
+  background: #35304f;
+}
+.matches .host-hint {
+  text-align: center;
 }
 .matches .btn {
   margin-top: 12px;
@@ -1043,6 +1068,7 @@ dialog footer {
   flex: 1;
 }
 .detail-line {
+  flex-wrap: wrap;
   gap: 12px;
   font-size: 12px;
   color: var(--muted);
@@ -1075,7 +1101,7 @@ dd {
   font-size: 13px;
 }
 .replay {
-  height: min(39vh, 385px);
+  height: calc(min(39vh, 385px) - 20px);
   padding: 10px;
   background: var(--bg);
   border-radius: 8px;
@@ -1448,7 +1474,8 @@ dd {
     width: 29px;
     height: 29px;
   }
-  .mobile-open #sidebar {
+  .mobile-open #sidebar,
+  .mobile-open .backdrop {
     top: 54px;
   }
   .tools {
@@ -1587,6 +1614,9 @@ dd {
     font-size: 11px;
     padding: 0 7px;
   }
+  dialog footer .btn {
+    padding-inline: 9px;
+  }
 }
 .audit-type {
   font-size: 11px;
@@ -1616,6 +1646,18 @@ dd {
   max-height: 44%;
   overflow-y: auto;
   flex: 0 1 auto;
+}
+/* A tall workspace list can leave no room for the host list in landscape. */
+@media (max-height: 540px) {
+  #sidebar {
+    overflow-y: auto;
+  }
+  #cloud,
+  #hostlist {
+    flex: none;
+    max-height: none;
+    overflow: visible;
+  }
 }
 #cloud .managed .ib {
   visibility: visible;

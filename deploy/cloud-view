@@ -1,0 +1,105 @@
+#!/bin/bash -p
+# In single-container mode only. User arguments never leave this shell.
+set -euo pipefail
+reports=/run/aissh/channels/${AISSH_WORKSPACE:?}/reports
+tool=${0##*/}
+report() {
+    # Bound opening the FIFO as well as reading it. Release the lock before
+    # printing to a potentially slow pager or terminal in another tab.
+    if ! frame=$(flock -w 5 "$reports" timeout -k 1 5 /bin/bash -p -c '
+        IFS= read -r -d "" data < "$1" && printf "%s" "$data"
+    ' _ "$reports/$1"); then
+        echo "CloudShell: $tool unavailable" >&2
+        exit 1
+    fi
+}
+case $tool in
+ps)
+    case "$*" in
+        ""|-A|-e|-a|a|x|ax) view=ps ;;
+        aux|-aux|auxw|auxww|u|ux|-u|axu|"-u $UID"|"-u $USER") view=aux ;;
+        "-u $UID -o pid,user,comm"|"-u $USER -o pid,user,comm"|"-o pid,user,comm") view=summary ;;
+        -ef|-efw|-efww|-f|ef|-fe) view=full ;;
+        -V|--version) exec /usr/bin/ps --version ;;
+        *) echo 'CloudShell: ps | ps aux | ps -ef   (current workspace only)' >&2; exit 2 ;;
+    esac
+    ;;
+df)
+    case "$*" in
+        ""|-k) view=df ;;
+        -h|--human-readable) view=human ;;
+        -Th|-hT|"-h -T"|"-T -h") view=types ;;
+        -i|--inodes) view=inodes ;;
+        *) exec /usr/bin/df "$@" ;;
+    esac
+    ;;
+ip)
+    if [[ ! -p $reports/addresses ]]; then
+        echo 'CloudShell: network disabled' >&2
+        exit 1
+    fi
+    args=$*
+    case "${args% show}" in
+        a|addr|address) view=addresses ;;
+        "-br a"|"-br addr"|"-br address") view=brief ;;
+        l|link) view=links ;;
+        r|route) view=routes ;;
+        -V|-Version) exec /usr/bin/ip -V ;;
+        *) echo 'CloudShell: ip addr | ip -br addr | ip link | ip route' >&2; exit 2 ;;
+    esac
+    ;;
+lscpu)
+    if (( $# )); then exec /usr/bin/lscpu "$@"; fi
+    view=lscpu
+    ;;
+top) view=top ;;
+*) exit 2 ;;
+esac
+if [[ $view != top ]]; then
+    report "$view"
+    printf '%s\n' "$frame"
+    exit
+fi
+batch=0
+count=0
+delay=3
+usage() {
+    echo 'CloudShell: top [-b] [-n count] [-d seconds]  (current workspace only, q to quit)' >&2
+    exit "$1"
+}
+while getopts ':bn:d:hV' flag; do
+    case $flag in
+        b) batch=1 ;;
+        n) [[ $OPTARG =~ ^[1-9][0-9]{0,7}$ ]] || usage 2; count=$OPTARG ;;
+        d) [[ $OPTARG =~ ^[0-9]+([.][0-9]+)?$ ]] || usage 2; delay=$OPTARG ;;
+        V) exec /usr/bin/top -V ;;
+        h) usage 0 ;;
+        *) usage 2 ;;
+    esac
+done
+(( OPTIND > $# )) || usage 2
+if [[ ! -t 0 || ! -t 1 || $count == 1 ]]; then
+    batch=1
+    if (( !count )); then count=1; fi
+fi
+if (( !batch )); then
+    if [[ $delay =~ ^0+([.]0+)?$ ]]; then delay=0.05; fi
+    trap 'printf "\033[?25h\033[?1049l"' EXIT
+    printf '\033[?1049h\033[?25l'
+fi
+while :; do
+    report top
+    if (( batch )); then
+        printf '%s\n' "$frame"
+    else
+        read -r rows cols <<<"$(stty size </dev/tty)"
+        visible=$(head -n "$((rows > 1 ? rows - 1 : 1))" <<<"$frame" | cut -c "1-$cols")
+        printf '\033[H\033[J%s' "$visible"
+    fi
+    if (( count && --count == 0 )); then break; fi
+    if (( batch )); then
+        sleep "$delay"
+    elif read -rsn1 -t "$delay" key && [[ $key == [qQ] ]]; then
+        break
+    fi
+done

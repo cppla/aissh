@@ -1,4 +1,5 @@
-FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS go-base
+FROM go-base AS build
 WORKDIR /src
 COPY go.* ./
 RUN go mod download
@@ -8,30 +9,51 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     if [ "$TARGETARCH" = "arm" ]; then export GOARM="${TARGETVARIANT#v}"; fi && \
     CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -trimpath -ldflags="-s -w" -o /out/aissh .
 
-FROM alpine:3.23 AS shell-build
-RUN apk add --no-cache build-base linux-headers libseccomp-dev
+# Use the public CA bundle from the Go stage to bootstrap Debian's own
+# signed packages over HTTPS, including on slim images without a CA bundle.
+FROM debian:trixie-slim AS debian-base
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
+
+FROM debian-base AS shell-build
+RUN --mount=type=bind,from=go-base,source=/etc/ssl/certs/ca-certificates.crt,target=/tmp/ca.crt \
+    export DEBIAN_FRONTEND=noninteractive && \
+    apt-get -o Acquire::Retries=3 -o Acquire::https::CaInfo=/tmp/ca.crt update && \
+    apt-get -o Acquire::Retries=3 -o Acquire::https::CaInfo=/tmp/ca.crt install -y --no-install-recommends \
+        gcc libc6-dev linux-libc-dev libseccomp-dev
 COPY deploy/workspace-shell.c /src/workspace-shell.c
 RUN cc -Os -Wall -Wextra -Werror -fstack-protector-strong -Wl,-z,relro,-z,now \
     -o /workspace-shell /src/workspace-shell.c -lseccomp
 
-FROM alpine:3.23
+FROM debian-base
 LABEL io.aissh.runtime="1"
 LABEL io.aissh.standalone="1"
-RUN apk add --no-cache ca-certificates tzdata openssh-server openssh-keygen socat \
-      bash coreutils curl git python3 less nano procps tini libseccomp && \
-    adduser -D -H -u 10001 aissh && mkdir -m 0700 /data && chown aissh /data && \
-    adduser -D -u 1000 -s /bin/bash shell && \
+RUN --mount=type=bind,from=go-base,source=/etc/ssl/certs/ca-certificates.crt,target=/tmp/ca.crt \
+    export DEBIAN_FRONTEND=noninteractive && \
+    apt-get -o Acquire::Retries=3 -o Acquire::https::CaInfo=/tmp/ca.crt update && \
+    apt-get -o Acquire::Retries=3 -o Acquire::https::CaInfo=/tmp/ca.crt install -y --no-install-recommends \
+        ca-certificates tzdata openssh-server openssh-client socat tini libseccomp2 \
+        bash bash-completion coreutils procps psmisc less nano vim-tiny file tree \
+        curl wget git rsync python3 python3-venv zip unzip xz-utils bzip2 \
+        iputils-ping iproute2 net-tools knot-dnsutils && \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /etc/ssh/ssh_host_* && \
+    ln -s vim.tiny /usr/bin/vim && ln -s /usr/bin/kdig /usr/local/bin/dig
+COPY --from=shell-build /workspace-shell /usr/local/libexec/workspace-shell
+RUN useradd --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin aissh && \
+    mkdir -m 0700 /data && chown aissh /data && \
+    useradd --uid 1000 --user-group --create-home --shell /bin/bash --password '*' shell && \
     mkdir -p /run/sshd /keys /bridge /ssl /config && \
     for i in $(seq 0 12); do \
-      adduser -D -H -h / -s /usr/local/libexec/workspace-shell -u "$((20000 + i))" "ws$i" || exit 1; \
+      useradd --uid "$((20000 + i))" --user-group --no-create-home -d "/run/aissh/home-ws$i" \
+        --shell /usr/local/libexec/workspace-shell --password '*' "ws$i" || exit 1; \
     done && \
-    sed -i -E 's/^((shell|ws[0-9]+):)[^:]*/\1*/' /etc/shadow && \
+    printf '%s\n' 'if [[ $- == *i* && -z ${BASH_COMPLETION_VERSINFO:-} ]]; then . /usr/share/bash-completion/bash_completion; fi' >> /etc/bash.bashrc && \
     printf '%s\n' 'export PS1="\[\e[1;32m\]\u@\h\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\$ "' > /home/shell/.bashrc && \
     chown shell:shell /home/shell/.bashrc
 COPY deploy/cloud-entry.sh /usr/local/bin/cloud-entry
 COPY deploy/sshd_config /etc/ssh/sshd_config
 COPY deploy/sshd_local /etc/ssh/sshd_local
-COPY --from=shell-build /workspace-shell /usr/local/libexec/workspace-shell
+COPY --chmod=0755 deploy/cloud-view /usr/local/libexec/cloud-tools/ps
+RUN cd /usr/local/libexec/cloud-tools && for tool in top df ip lscpu; do ln -s ps "$tool" || exit 1; done
 COPY --from=build /out/aissh /usr/local/bin/
 ENV AISSH_DATA=/data AISSH_LISTEN=:8080
 ENTRYPOINT ["/usr/local/bin/aissh"]

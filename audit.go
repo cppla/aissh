@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -49,7 +50,11 @@ type auditLine struct {
 }
 
 func openLog(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	return openLogFile(path, os.O_WRONLY)
+}
+
+func openLogFile(path string, access int) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|access|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, err
 	}
@@ -110,6 +115,60 @@ func (a *App) auditBatch() ([]auditLine, error) {
 	return lines, rows.Err()
 }
 
+func encodeAudit(w io.Writer, lines []auditLine) error {
+	enc := json.NewEncoder(w)
+	for i := range lines {
+		if err := enc.Encode(lines[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func appendAudit(f *os.File, lines []auditLine) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	end := info.Size()
+	var last [1]byte
+	if end > 0 {
+		if _, err := f.ReadAt(last[:], end-1); err != nil {
+			return err
+		}
+	}
+	if end == 0 || last[0] == '\n' {
+		return encodeAudit(f, lines)
+	}
+
+	// A short write may have left a partial JSON object, even mid-rune.
+	// Resume only when the file ends with an exact prefix of this batch
+	// starting on a line boundary. Never truncate existing audit data.
+	var pending bytes.Buffer
+	if err := encodeAudit(&pending, lines); err != nil {
+		return err
+	}
+	offset := max(int64(0), end-int64(pending.Len()))
+	tail := make([]byte, end-offset)
+	if _, err := f.ReadAt(tail, offset); err != nil {
+		return err
+	}
+	atLineStart := offset == 0
+	for i, b := range tail {
+		if atLineStart && bytes.HasPrefix(pending.Bytes(), tail[i:]) {
+			_, err = f.Write(pending.Bytes()[len(tail)-i:])
+			return err
+		}
+		atLineStart = b == '\n'
+	}
+	// An unrelated unterminated line must not consume the next record.
+	if _, err := f.WriteString("\n"); err != nil {
+		return err
+	}
+	_, err = pending.WriteTo(f)
+	return err
+}
+
 func (a *App) flushAudit(dir string) (int, error) {
 	lines, err := a.auditBatch()
 	if err != nil || len(lines) == 0 {
@@ -117,34 +176,35 @@ func (a *App) flushAudit(dir string) (int, error) {
 	}
 	for start := 0; start < len(lines); {
 		day := lines[start].Time[:10]
-		f, e := openLog(filepath.Join(dir, "audit-"+day+".jsonl"))
+		end := start + 1
+		for end < len(lines) && lines[end].Time[:10] == day {
+			end++
+		}
+		f, e := openLogFile(filepath.Join(dir, "audit-"+day+".jsonl"), os.O_RDWR)
 		if e != nil {
-			return 0, e
+			return start, e
 		}
-		enc := json.NewEncoder(f)
-		for start < len(lines) && lines[start].Time[:10] == day {
-			if e = enc.Encode(lines[start]); e != nil {
-				f.Close()
-				return 0, e
-			}
-			start++
+		if e = appendAudit(f, lines[start:end]); e == nil {
+			e = f.Sync()
 		}
-		e = f.Sync()
 		if closeErr := f.Close(); e == nil {
 			e = closeErr
 		}
 		if e != nil {
-			return 0, e
+			return start, e
 		}
+		// A blocked rotation must not replay the previous day on each retry.
+		// A crash between sync and delete can still duplicate a sequence.
+		if _, err = a.db.Exec("DELETE FROM audit_pending WHERE seq<=?", lines[end-1].Sequence); err != nil {
+			return start, err
+		}
+		start = end
 	}
-	// In case of a crash between sync and delete the same sequence can
-	// appear twice. Prefer a duplicate to losing the only filesystem copy.
-	_, err = a.db.Exec("DELETE FROM audit_pending WHERE seq<=?", lines[len(lines)-1].Sequence)
-	return len(lines), err
+	return len(lines), nil
 }
 
 func (a *App) auditWriter(dir string) (func(), error) {
-	f, err := openLog(filepath.Join(dir, "audit-"+time.Now().Format("2006-01-02")+".jsonl"))
+	f, err := openLogFile(filepath.Join(dir, "audit-"+time.Now().Format("2006-01-02")+".jsonl"), os.O_RDWR)
 	if err != nil {
 		return nil, fmt.Errorf("无法写入审计目录: %w", err)
 	}

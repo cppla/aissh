@@ -67,6 +67,15 @@ def command(target, script, token=None):
     raise TimeoutError("SSH task did not finish")
 
 
+def check_terminal(address, *certificate):
+    # Optional for Docker hosts without a Go toolchain. The test client
+    # requires a loopback fixture and never uses a saved login profile.
+    program = os.environ.get("AISSH_TEST_PTY")
+    if program:
+        subprocess.run([program, address, *certificate], input=PASSWORD, text=True,
+                       check=True, timeout=35)
+
+
 def remove(space):
     api("workspaces/" + space["id"], {"confirm": space["name"]}, method="DELETE")
 
@@ -75,7 +84,10 @@ def test():
     assert set(compose("config", "--images").splitlines()) == {PROJECT + "-aissh"}
     compose("up", "-d", "--wait", "--build")
     login(first=True)
+    check_terminal(compose("port", "aissh", "8080"))
     assert command("cloud", "pwd && id -u") == "/home/shell\n1000"
+    assert command("cloud", '. /etc/os-release; echo "$ID:$VERSION_ID"') == "debian:13"
+    assert command("cloud", "ping -c1 -W2 127.0.0.1 >/dev/null && echo ok") == "ok"
     image = docker("image", "inspect", "--format", "{{.Id}}", PROJECT + "-aissh")
     for service, role, user in (("aissh", "serve", "10001:10001"), ("cloud", "cloud", "0:0"),
                                 ("manager", "manager", "0:10001")):
@@ -105,6 +117,7 @@ def test():
         assert limits["NanoCpus"] == space["workspace"]["cpu"] * 1e9
         assert (limits["NetworkMode"] == "none") != space["workspace"]["network"]
         assert command(space["id"], "id -u") == "1000"
+        assert command(space["id"], "cat /proc/cpuinfo >/dev/null && top -bn1 | grep -c COMMAND") == "1"
     command(a["id"], "echo persistent > ~/proof")
     assert command(b["id"], "test ! -e ~/proof && echo separate") == "separate"
     path = "workspaces/" + a["id"]

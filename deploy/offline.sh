@@ -13,7 +13,11 @@ fi
 docker compose config --quiet
 docker image load -i images.tar
 docker compose up --no-build --pull never -d --wait
-printf 'AiSSH 已启动，服务端地址为 http://%s/\n' "$(docker compose port aissh 8080)"
+if ! address=$(docker compose port aissh 8080) || [ -z "$address" ]; then
+  echo '无法获取 AiSSH 的端口映射，请运行 docker compose ps 检查服务状态。' >&2
+  exit 1
+fi
+printf 'AiSSH 已启动，服务端地址为 http://%s/\n' "$address"
 if docker compose exec -T aissh test -e /data/setup-code; then
   echo '首次使用请执行 docker compose exec aissh aissh setup-code 获取一次性初始化码。'
 fi
