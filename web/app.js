@@ -930,7 +930,8 @@ function palette() {
   }
   function draw(keepSelection = false) {
     const previous = keepSelection ? results.children[index]?.dataset.id : ''
-    const query = input.value.trim().toLowerCase()
+    const value = input.value.trim()
+    const query = value.toLowerCase()
     const connected = new Set(tabs.filter((t) => t.state === 'open').map((t) => t.host.id))
     const highlight = (text) => {
       const start = query ? text.toLowerCase().indexOf(query) : -1
@@ -938,23 +939,37 @@ function palette() {
       const end = start + query.length
       return h(text.slice(0, start)) + '<mark>' + h(text.slice(start, end)) + '</mark>' + h(text.slice(end))
     }
-    const found = hosts.filter((x) => !query || hostSearchText(x).includes(query))
+    // Enter opens the first result. A workspace's address is also its
+    // opaque ID, so only search SSH connection details by substring.
+    const exact = [], partial = []
+    for (const x of hosts) {
+      const name = x.name.toLowerCase()
+      const ssh = !x.workspace && x.id !== 'cloud'
+      if (name === query || x.id === value) exact.push(x)
+      else if (name.includes(query) ||
+        (ssh && groupName(x.group).toLowerCase().includes(query)) ||
+        (ssh && sshLabel(x).toLowerCase().includes(query))) partial.push(x)
+    }
+    const found = exact.concat(partial)
     results.innerHTML = found.map((x, j) => {
       const cloud = x.id === 'cloud' || x.workspace
       const detail = x.workspace ? spaceLabel(x.workspace) : cloud ? '默认空间' : sshLabel(x)
       const group = cloud ? '' : groupName(x.group)
-      const label = [x.name, group, detail].filter(Boolean).join(' · ')
+      const details = [x.id === value && x.id, group, detail].filter(Boolean)
+      const label = [x.name, ...details].join(' · ')
       return `<button role="option" id="jump-${j}" aria-selected="false" tabindex="-1" data-act="newtab" data-id="${h(x.id)}" title="${h(label)}">
         <span class="record-icon">${i(cloud ? 'Cloud' : 'Server')}</span>
         <span class="match-text"><strong>${highlight(x.name)}</strong>
-          <small>${group ? highlight(group) + ' · ' : ''}${highlight(detail)}</small></span>
+          <small>${details.map(highlight).join(' · ')}</small></span>
         ${connected.has(x.id) ? '<span class="live-session">已连接</span>' : ''}
         ${i(ready(x) ? 'ArrowRight' : 'Settings', 15)}</button>`
     }).join('')
     $('.host-hint', matches).hidden = !!found.length
     if (!keepSelection) matches.scrollTop = 0
-    // Only typing or an explicit selection may choose another host.
-    select(keepSelection ? found.findIndex((x) => x.id === previous) : 0)
+    // A name can also be another host's ID. Don't guess between exact hits.
+    const initial = exact.length > 1 ? -1 : 0
+    const next = keepSelection ? found.findIndex((x) => x.id === previous) : initial
+    select(next, keepSelection && next >= 0 && next !== index)
   }
   results.onclick = (event) => {
     const item = event.target.closest('button')

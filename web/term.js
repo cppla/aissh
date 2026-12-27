@@ -3,6 +3,7 @@ import { $, i, ib, h, hosts, page, api, currentHost, toast, standalone, sshLabel
 export const tabs = []
 let sequence = 0,
   chosen = '',
+  inputNotice = '',
   focusRequest,
   observer,
   player
@@ -55,6 +56,12 @@ function terminal(readOnly = false) {
   })
 }
 const current = () => tabs.find((t) => t.uid === chosen)
+
+// Tab must not silently enter a fallback terminal, even if its socket
+// finishes opening after the selected terminal has disappeared.
+function syncTabStop(t) {
+  t.term.textarea.tabIndex = t.uid === chosen && !inputNotice && t.state === 'open' ? 0 : -1
+}
 
 const remoteOpen = (t) => t?.state === 'open' && t.host.id !== 'cloud' && !t.host.workspace
 const probeInterval = 5000
@@ -201,6 +208,8 @@ export function layout() {
       <select aria-label="切换终端"></select>`
     const select = $('select', picker)
     tabs.forEach((t, j) => select.add(new Option(tabLabel(t, j), t.uid, false, t === tab)))
+    // Let touch users explicitly reselect the visible fallback, too.
+    if (inputNotice) select.selectedIndex = -1
     select.onchange = () => activate(select.value)
     $('.tab.active', bar).insertBefore(picker, $('.tab.active .ib', bar))
   }
@@ -221,7 +230,10 @@ export function layout() {
       <h3>${first ? '连接第一台主机' : '打开终端'}</h3><p>${hint}</p>
       <button class="btn primary" data-act="${first ? 'addhost' : 'palette'}">${i('Plus')}${first ? '添加主机' : '新建终端'}</button></div>`
   }
-  for (const t of tabs) t.node.hidden = t.uid !== chosen
+  for (const t of tabs) {
+    t.node.hidden = t.uid !== chosen
+    syncTabStop(t)
+  }
   currentHost(current()?.host.id || '')
   status()
   refreshLatency()
@@ -253,7 +265,8 @@ function fitTerminal(t) {
 export function fit(focus = false) {
   const t = current()
   if (!t) return
-  if (focus) focusRequest = { tab: t, from: document.activeElement }
+  if (focus && inputNotice) toast(inputNotice)
+  else if (focus) focusRequest = { tab: t, from: document.activeElement }
   requestAnimationFrame(() => {
     if (t !== current() || page !== 'terminal' || t.node.hidden || !t.node.clientWidth) return
     fitTerminal(t)
@@ -270,11 +283,18 @@ export function pauseInput() {
   focusRequest = null
   current()?.term.blur()
 }
+function clearInputNotice() {
+  if (!inputNotice) return
+  const notice = $('#toast')
+  if (notice.textContent === inputNotice) notice.classList.remove('visible')
+  inputNotice = ''
+}
 export function activate(uid) {
   // Closing Quick Connect restores focus to the old textarea. Hiding it
   // only blurs it on the next frame, so release input before switching.
   if (chosen !== uid) pauseInput()
   chosen = uid
+  clearInputNotice()
   layout()
   fit(true)
 }
@@ -295,7 +315,7 @@ export function clearTerminal() {
   const t = current()
   if (t) {
     t.term.clear()
-    if (t.state === 'open') t.term.focus()
+    if (t.state === 'open') fit(true)
   }
 }
 function banner(t) {
@@ -322,7 +342,7 @@ function banner(t) {
 function attach(t) {
   const term = t.term
   term.options.disableStdin = true
-  term.textarea.tabIndex = -1
+  syncTabStop(t)
   fitTerminal(t)
   const { cols, rows } = term
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws'
@@ -338,7 +358,7 @@ function attach(t) {
     t.state = 'closed'
     t.reason = message
     term.options.disableStdin = true
-    term.textarea.tabIndex = -1
+    syncTabStop(t)
     term.blur()
     term.writeln('\r\n\x1b[33m' + message + '\x1b[0m')
     connectionChanged(t)
@@ -366,7 +386,7 @@ function attach(t) {
       if (term.cols !== cols || term.rows !== rows)
         sock.send(JSON.stringify({ cols: term.cols, rows: term.rows }))
       term.options.disableStdin = false
-      term.textarea.tabIndex = 0
+      syncTabStop(t)
       t.record = msg.message
       banner(t)
       connectionChanged(t)
@@ -400,6 +420,14 @@ export function openTerminal(host) {
   const t = { uid: String(++sequence), host, node, term, fit: addon, state: 'connecting' }
   term.loadAddon(addon)
   term.open(node)
+  // Clicking the terminal itself also chooses it for input.
+  term.textarea.addEventListener('focus', () => {
+    if (!inputNotice || t !== current() || page !== 'terminal') return
+    clearInputNotice()
+    syncTabStop(t)
+    const picker = $('.tab-picker select')
+    if (picker) picker.value = t.uid
+  })
   // Some IMEs report the real candidate key instead of the usual keyCode 229.
   // Let the IME commit the composition before xterm sends any input to SSH.
   term.attachCustomKeyEventHandler((e) => {
@@ -445,8 +473,13 @@ export function closeTab(uid, byUser = false) {
   if (chosen === uid) {
     focusRequest = null
     chosen = tabs[Math.min(idx, tabs.length - 1)]?.uid || ''
-    if (!byUser && chosen && page === 'terminal')
-      toast(t.host.name + ' 已关闭，请选中终端后继续输入')
+    // A passive removal can expose another terminal even while viewing
+    // history. Showing that terminal must not authorize it to take input.
+    if (!chosen) clearInputNotice()
+    else if (!byUser) {
+      inputNotice ||= t.host.name + ' 已关闭，请选中终端后继续输入'
+      if (page === 'terminal') toast(inputNotice)
+    }
   }
   layout()
   fit(byUser)
@@ -459,6 +492,7 @@ export function disposeAll() {
   observer = null
   disposeReplay()
   chosen = ''
+  clearInputNotice()
   for (const t of tabs) dispose(t)
   tabs.length = 0
 }

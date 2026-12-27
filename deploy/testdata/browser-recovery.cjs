@@ -369,6 +369,141 @@ test('grant search keeps hidden choices and never submits on Enter', async (t) =
   assert.deepEqual(submissions, [['cloud', 'node11']])
 })
 
+// Exercise the actual socket target and input bytes without connecting to any host.
+async function targetFixture(t, hosts) {
+  const cloud = { id: 'cloud', name: 'CloudShell', user: 'shell', address: 'cloud.example', port: 2222 }
+  const connections = []
+  let received
+  const firstKey = new Promise((resolve) => { received = resolve })
+  const p = await login(t, {
+    direct: false,
+    prepare: async (page) => {
+      await page.route('**/api/hosts', (r) => r.fulfill({ json: [cloud, ...hosts] }))
+      await page.route('**/api/workspaces', (r) => r.fulfill({
+        json: { enabled: true, limit: 8, now: Date.now(), items: hosts.filter((x) => x.workspace) },
+      }))
+      await page.routeWebSocket('**/api/terminal/**', (ws) => {
+        const target = new URL(ws.url()).pathname.split('/').pop()
+        connections.push(target)
+        ws.onMessage((data) => {
+          if (Buffer.isBuffer(data)) received([target, data.toString()])
+        })
+        ws.send(JSON.stringify({ state: 'open', message: String(connections.length) }))
+      })
+    },
+  })
+  return { p, connections, firstKey }
+}
+
+test('quick connect prefers the full name and never matches a hidden ID fragment', async (t) => {
+  const ssh = { group: '演示', user: 'ops', port: 22 }
+  const api = { ...ssh, id: 'a1Db8xV2UeJ9KeLo', name: 'api', address: 'api.example' }
+  const space = 'cs-abcdef12db456789abcdef12'
+  const db = { ...ssh, id: 'Y8praPcN42VkTmk1', name: 'db', address: 'db.example' }
+  const shared = 'wKkQTr7esBkm2W1a'
+  const { p, connections } = await targetFixture(t, [
+    { ...ssh, id: shared, name: 'a-db-backup', address: 'backup.example' },
+    { id: space, name: 'a-space', address: space, user: 'shell', port: 2222, workspace: { state: 'running' } },
+    api, db,
+    { ...ssh, id: 'other', name: shared, address: 'other.example' },
+  ])
+  await p.keyboard.press('Control+k')
+  const search = p.locator('#jump-search')
+  const options = p.locator('#jump-results [role=option]')
+  const selected = p.locator('#jump-results [aria-selected=true]')
+  for (const value of ['Db8xV2', '12db45', api.id.toLowerCase()]) {
+    await search.fill(value)
+    assert.equal(await options.count(), 0)
+    await search.press('Enter')
+  }
+  await search.fill(api.id)
+  assert.equal(await selected.getAttribute('data-id'), api.id)
+  assert.equal(await selected.locator('mark').textContent(), api.id)
+  await search.fill(shared)
+  assert.equal(await options.count(), 2)
+  assert.equal(await selected.count(), 0)
+  await search.press('Enter')
+  await search.press('ArrowDown')
+  assert.equal(await selected.count(), 1)
+  await search.fill(' Db ')
+  assert.deepEqual(await options.locator('strong').allTextContents(), ['db', 'a-db-backup'])
+  assert.equal(await selected.getAttribute('data-id'), db.id)
+  await search.press('Enter')
+  await p.locator('#tabs .tab:nth-child(2) .dot.open').waitFor()
+  assert.deepEqual(connections, ['cloud', db.id])
+})
+
+test('quick connect keeps a moved selection visible and never replaces a removed one', async (t) => {
+  const host = { address: 'demo.example', user: 'ops', port: 22 }
+  const backup = { ...host, name: 'db-backup', id: 'backup' }
+  const hosts = [{ ...host, name: 'db', id: 'primary' }, backup]
+  const { p, connections } = await targetFixture(t, hosts)
+  const refresh = () => p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await p.keyboard.press('Control+k')
+  const search = p.locator('#jump-search')
+  await search.fill('db')
+  await search.press('ArrowDown')
+  const selected = p.locator('#jump-results [aria-selected=true]')
+  assert.equal(await selected.getAttribute('data-id'), backup.id)
+  for (let i = 0; i < 10; i++) hosts.unshift({ ...host, name: 'a-db-' + i, id: 'extra' + i })
+  await refresh()
+  await p.locator('#jump-results [data-id=extra0]').waitFor({ state: 'attached' })
+  assert.equal(await selected.getAttribute('data-id'), backup.id)
+  assert.ok(await selected.evaluate((item) => {
+    const rect = item.getBoundingClientRect()
+    const view = item.closest('.matches').getBoundingClientRect()
+    return rect.top >= view.top - 1 && rect.bottom <= view.bottom + 1
+  }))
+  hosts.splice(hosts.indexOf(backup), 1)
+  await refresh()
+  await p.locator('#jump-results [data-id=backup]').waitFor({ state: 'detached' })
+  assert.equal(await selected.count(), 0)
+  await search.press('Enter')
+  assert.ok(await search.isVisible())
+  assert.deepEqual(connections, ['cloud'])
+})
+
+test('returning from history after a workspace stops requires choosing a terminal', { timeout: 20000 }, async (t) => {
+  const b = { id: 'cs-dev', name: '工作空间 B', workspace: { state: 'running' } }
+  const { p, connections, firstKey } = await targetFixture(t, [b])
+  const host = p.locator('#sidebar [data-host=cs-dev]')
+  const focused = p.locator('.screen:not([hidden]) textarea:focus')
+  const stillPaused = async () => {
+    await p.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await focused.count(), 0)
+    assert.equal(await p.locator('.screen textarea').evaluate((el) => el.tabIndex), -1)
+  }
+  await host.locator('.host-main').click()
+  await focused.waitFor({ state: 'attached' })
+  await host.locator('[data-act=history]').click()
+  const back = p.locator('[data-act=historyBack]')
+  await back.waitFor()
+  await p.goBack()
+  await focused.waitFor({ state: 'attached' })
+  await p.goForward()
+  await back.waitFor()
+  b.workspace.state = 'stopped'
+  await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await p.locator('#tabs .tab').nth(1).waitFor({ state: 'detached' })
+  await back.click()
+  await p.locator('#statusbar .connection.open').waitFor()
+  await stillPaused()
+  assert.match(await p.locator('#toast.visible').textContent(), /工作空间 B/)
+  await p.keyboard.press('x')
+  await p.keyboard.press('Tab')
+  assert.equal(await focused.count(), 0)
+  await p.locator('.side-toggle').click()
+  await p.locator('[data-act=clear]').click()
+  await stillPaused()
+  await p.locator('#tabs [data-act=activate]').click()
+  await focused.waitFor({ state: 'attached' })
+  assert.equal(await focused.evaluate((el) => el.tabIndex), 0)
+  assert.equal(await p.locator('#toast.visible').count(), 0)
+  await p.keyboard.press('y')
+  assert.deepEqual(connections, ['cloud', b.id])
+  assert.deepEqual(await firstKey, ['cloud', 'y'])
+})
+
 test('quick connect releases the old terminal before the next frame', async (t) => {
   const p = await login(t, { direct: false })
   await p.locator('.screen textarea:focus').waitFor({ state: 'attached' })
