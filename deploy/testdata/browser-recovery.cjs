@@ -206,6 +206,72 @@ test('a failed refresh must not offer to create a confirmed workspace again', as
   assert.equal(await p.locator('#cloud .managed').count(), 1)
 })
 
+for (const scenario of ['running', 'stop received', 'stop missed', 'removed']) {
+  test('workspace restart confirmation: ' + scenario, async (t) => {
+    const connections = []
+    const p = await login(t, {
+      direct: false,
+      prepare: (page) => page.routeWebSocket('**/api/terminal/**', (ws) => {
+        connections.push(new URL(ws.url()).pathname.split('/').pop())
+        ws.send(JSON.stringify({ state: 'open', message: String(connections.length) }))
+      }),
+    })
+    const base = url + '/api/workspaces'
+    const name = 'Restart ' + scenario
+    const headers = { Origin: url }
+    const created = await p.request.post(base, { headers, data: { name, mode: 'persistent' } })
+    assert.equal(created.status(), 200)
+    const { id } = await created.json()
+    const path = base + '/' + id
+    const row = '#cloud [data-host="' + id + '"]'
+    const manage = row + ' [data-act=managespace]'
+    const refresh = () => p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await refresh()
+    await p.locator(manage).click()
+    await p.locator('dialog [data-op=restart]').click()
+    const confirm = p.locator('dialog [type=submit]:enabled')
+    await confirm.waitFor()
+    if (scenario === 'removed') {
+      // The restart succeeded, but its reply arrives after a newer deletion.
+      await p.route(path + '/restart', async (r) => {
+        const response = await r.fetch()
+        const removed = await p.request.delete(path, { headers, data: { confirm: name } })
+        assert.equal(removed.status(), 200)
+        await refresh()
+        await p.locator(row).waitFor({ state: 'detached' })
+        await r.fulfill({ response })
+      })
+    } else if (scenario !== 'running') {
+      // Drop only the old window's list refreshes, never the actual actions.
+      if (scenario === 'stop missed') await p.route(base, (r) => r.abort())
+      const other = await login(t, { direct: false })
+      await other.locator(manage).click()
+      await other.locator('dialog [data-op=stop]').click()
+      await other.locator('dialog [type=submit]').click()
+      await other.locator(row + ' small').filter({ hasText: '已停止' }).waitFor()
+      await p.bringToFront()
+    }
+    if (scenario === 'stop received') {
+      await refresh()
+      await p.locator(row + ' small').filter({ hasText: '已停止' }).waitFor()
+      assert.equal(await confirm.count(), 0)
+    } else {
+      const [reply] = await Promise.all([p.waitForResponse(path + '/restart'), confirm.click()])
+      assert.equal(reply.status(), scenario === 'stop missed' ? 409 : 200)
+      await reply.finished()
+      await p.locator('dialog').waitFor({ state: 'hidden' })
+      if (scenario === 'running') await p.locator('#tabs .tab').filter({ hasText: name }).locator('.dot.open').waitFor()
+    }
+    const { items } = await (await p.request.get(base)).json()
+    const saved = items.find((x) => x.id === id)
+    if (scenario === 'removed') {
+      assert.equal(saved, undefined)
+      assert.equal(await p.locator(row).count(), 0)
+    } else assert.equal(saved.workspace.state, scenario === 'running' ? 'running' : 'stopped')
+    assert.deepEqual(connections, scenario === 'running' ? ['cloud', id] : ['cloud'])
+  })
+}
+
 test('one theme switch follows the active view and keeps the terminal connected', async (t) => {
   let sockets = 0
   const p = await login(t, {

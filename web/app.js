@@ -1086,6 +1086,8 @@ function applySpaces(items) {
       $('.cloud-glyph', sub.closest('button')).classList.toggle('online', ready(x))
     }
   }
+  const restart = $('form[data-restart-space]', dialog)
+  if (restart) checkRestart(restart, restart.hasAttribute('aria-busy'))
   const summary = $('.space-summary', dialog)
   const modalID = summary?.dataset.space
   if (modalID && removed.includes(modalID)) dismiss()
@@ -1187,14 +1189,43 @@ function manageSpace(id) {
     'CloudCog',
   )
 }
+function checkRestart(form, pending = false) {
+  if (!form.isConnected) return false
+  const x = findHost(form.dataset.restartSpace)
+  const s = x?.workspace
+  const expired = s?.expires && remaining(s) <= 0
+  // A poll can observe our own restart while the manager is working.
+  if (s && !expired && (s.state === 'running' || (pending && s.state === 'updating'))) return true
+  const state = !s ? '已移除' : expired ? '已到期' : s.state === 'stopped' ? '已停止' : '状态已变化'
+  if (expired) renderSpaces()
+  dismiss()
+  toast((x ? '「' + x.name + '」' : '此空间') + state + '，重启确认已失效。')
+  return false
+}
 async function spaceAction(id, op) {
   const x = findHost(id)
   if (!x?.workspace) return toast('工作空间不存在或已到期')
   const remove = op === 'delete'
-  const run = async (confirm) => {
+  const restart = op === 'restart'
+  const run = async (confirm, form) => {
+    if (restart && !checkRestart(form)) return
     const version = dialogVersion
     const path = 'workspaces/' + id
-    const saved = remove ? await api(path, { confirm }, 'DELETE') : await api(path + '/' + op, {})
+    let saved
+    try {
+      saved = remove ? await api(path, { confirm }, 'DELETE') : await api(path + '/' + op, {})
+    } catch (err) {
+      if (!restart || !form.isConnected || ![404, 409, 410].includes(err.status)) throw err
+      const refreshed = await syncSpaces().then(() => true, () => false)
+      if (!form.isConnected) return
+      dismiss()
+      // 409 can also mean a busy workspace. Only 404/410 confirm it is unavailable.
+      if (!refreshed && err.status !== 409) savedTarget(id, null)
+      toast(refreshed ? err.message : err.message + '（空间列表刷新失败）')
+      return
+    }
+    // A newer stop or deletion wins even if the earlier restart succeeded.
+    if (restart && !checkRestart(form, true)) return
     for (const t of [...tabs]) if (t.host.id === id) closeTab(t.uid)
     savedTarget(id, remove ? null : saved)
     if (!loggedIn || version !== dialogVersion) return
@@ -1230,12 +1261,14 @@ async function spaceAction(id, op) {
      <p class="explain">确定${label}「${h(x.name)}」吗？这会断开该空间的终端连接。${note}</p>
      ${remove ? field('输入完整的空间名称确认删除', '<input name="confirm" required autocomplete="off" placeholder="' + h(x.name) + '">') : ''}`,
     remove ? '永久删除' : '确认' + label,
-    async (data) => run(data.confirm),
+    (data, form) => run(data.confirm, form),
     'compact' + (remove ? ' danger-confirm' : ''),
     '',
     'CloudCog',
   )
-  $('#form').dataset.wait = '正在' + label + '…'
+  const form = $('#form')
+  form.dataset.wait = '正在' + label + '…'
+  if (restart) form.dataset.restartSpace = id
 }
 
 async function changeHost(path, body, method) {

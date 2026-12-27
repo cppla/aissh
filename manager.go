@@ -38,6 +38,7 @@ const (
 var workspaceID = regexp.MustCompile(`^cs-[0-9a-f]{24}$`)
 var composeProject = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,95}$`)
 var dockerID = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var errRestartNotRunning = fail(409, "工作空间未运行，无法重启")
 
 type resources struct {
 	CPU     float64 `json:"cpu"`
@@ -145,6 +146,7 @@ type networkInfo struct {
 }
 
 var dockerMissing = errors.New("docker resource not found")
+var dockerUnchanged = errors.New("docker container already started or stopped")
 
 // Fixed Engine API version. VolumeOptions.Subpath requires API 1.45 or newer.
 func (m *dockerManager) engine(ctx context.Context, method, path string, body, result any) error {
@@ -166,9 +168,9 @@ func (m *dockerManager) engine(ctx context.Context, method, path string, body, r
 	if resp.StatusCode == 404 {
 		return dockerMissing
 	}
-	if resp.StatusCode == 304 {
-		return nil
-	} // already started/stopped
+	if resp.StatusCode == http.StatusNotModified {
+		return dockerUnchanged
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var detail struct{ Message string }
 		_ = json.NewDecoder(io.LimitReader(r, 2048)).Decode(&detail)
@@ -482,9 +484,16 @@ func (m *dockerManager) operate(ctx context.Context, r managerRequest) (runtimeS
 		}
 	} else if c.ID == "" {
 		return nil, fail(409, "容器已移除，请重建工作空间")
+	} else if r.Action == "restart" && c.State != "running" {
+		return nil, errRestartNotRunning
 	}
 	if r.Action == "stop" || r.Action == "restart" {
-		if err = m.engine(ctx, "POST", "/containers/"+c.ID+"/stop?t=3", nil, nil); err != nil {
+		err = m.engine(ctx, "POST", "/containers/"+c.ID+"/stop?t=3", nil, nil)
+		// The container may have exited since the list request.
+		if err == dockerUnchanged && r.Action == "restart" {
+			return nil, errRestartNotRunning
+		}
+		if err != nil && err != dockerUnchanged {
 			return nil, err
 		}
 		states[id] = "stopped"
@@ -504,7 +513,7 @@ func (m *dockerManager) operate(ctx context.Context, r managerRequest) (runtimeS
 	if spec.expired() {
 		return nil, fail(410, "临时空间已到期")
 	}
-	if err = m.engine(ctx, "POST", "/containers/"+c.ID+"/start", nil, nil); err != nil {
+	if err = m.engine(ctx, "POST", "/containers/"+c.ID+"/start", nil, nil); err != nil && err != dockerUnchanged {
 		return nil, err
 	}
 	states[id] = "running"
@@ -574,7 +583,7 @@ func (m *dockerManager) suspend(ctx context.Context, resume bool) error {
 			} else if e := os.WriteFile(marker, []byte(c.ID), 0600); e != nil {
 				log.Printf("cannot save resume state for %s: %v", id, e)
 			}
-			if e := m.engine(ctx, "POST", "/containers/"+c.ID+"/"+op, nil, nil); e != nil {
+			if e := m.engine(ctx, "POST", "/containers/"+c.ID+"/"+op, nil, nil); e != nil && e != dockerUnchanged {
 				log.Printf("%s %s: %v", op, id, e)
 			}
 			if resume {

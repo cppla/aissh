@@ -243,6 +243,9 @@ func (a *App) workspaceAction(w http.ResponseWriter, r *http.Request, u Actor) e
 	if action != "delete" && (h.Workspace.expired() || h.Workspace.State == "deleting") {
 		return fail(410, "工作空间已到期或正在删除")
 	}
+	if action == "restart" && h.Workspace.State != "running" {
+		return errRestartNotRunning
+	}
 	event, err := a.event(u, "workspace", h, label+" CloudShell", "running", 0)
 	if err != nil {
 		return err
@@ -315,7 +318,11 @@ func (a *App) changeWorkspace(h *Host, action string) error {
 				return fail(410, "临时 CloudShell 已到期")
 			}
 		} else if action != "delete" {
-			if e := a.state(*h, "error"); e != nil {
+			state := "error"
+			if action == "restart" && errors.Is(err, errRestartNotRunning) {
+				state = "stopped"
+			}
+			if e := a.state(*h, state); e != nil {
 				return e
 			}
 		}

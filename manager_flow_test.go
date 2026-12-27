@@ -45,6 +45,8 @@ func TestManagerWorkspaceFlow(t *testing.T) {
 		{"already running", "start", "running", "", nil},
 		{"start existing image", "start", "exited", "", []string{"start old"}},
 		{"restart existing image", "restart", "running", "", []string{"stop", "start old"}},
+		{"restart stopped container", "restart", "exited", "stopped", nil},
+		{"exit between list and stop", "restart", "running", "stopped", []string{"stop"}},
 		{"missing image", "rebuild", "running", "image", []string{"image"}},
 		{"network unavailable", "rebuild", "running", "network", []string{"image", "network"}},
 		{"channel unavailable", "rebuild", "running", "channel", []string{"image", "network"}},
@@ -106,6 +108,9 @@ func TestManagerWorkspaceFlow(t *testing.T) {
 					calls = append(calls, "remove")
 				case "POST /v1.45/containers/" + oldID + "/stop":
 					calls = append(calls, "stop")
+					if tc.failure == "stopped" {
+						w.WriteHeader(http.StatusNotModified)
+					}
 				case "POST /v1.45/containers/create":
 					calls = append(calls, "create")
 					body, err := io.ReadAll(r.Body)
@@ -132,7 +137,11 @@ func TestManagerWorkspaceFlow(t *testing.T) {
 			if !slices.Equal(calls, tc.want) {
 				t.Fatalf("Docker operations = %v, want %v", calls, tc.want)
 			}
-			if tc.failure != "" {
+			if tc.failure == "stopped" {
+				if err != errRestartNotRunning {
+					t.Fatalf("expected stopped workspace conflict, got %v", err)
+				}
+			} else if tc.failure != "" {
 				if err == nil {
 					t.Fatal("expected rebuild to fail")
 				}

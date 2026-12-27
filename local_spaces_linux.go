@@ -443,6 +443,9 @@ func (m *standaloneManager) operate(ctx context.Context, r managerRequest) (runt
 		if s.Spec.expired() || s.Deleting {
 			return nil, fail(410, "工作空间已到期或正在删除")
 		}
+		if r.Action == "restart" && s.runtime == nil {
+			return nil, errRestartNotRunning
+		}
 		if r.Action != "create" {
 			if err := s.saveState(s.private(), r.Action != "stop", false); err != nil {
 				return nil, err

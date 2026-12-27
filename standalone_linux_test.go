@@ -149,6 +149,15 @@ func TestStandaloneSupervisorContract(t *testing.T) {
 	if m.nextSlot() != 0 {
 		t.Fatal("allocated more accounts than allowed")
 	}
+	// A saved start intent alone does not mean there is a runtime to restart.
+	for _, active := range []bool{false, true} {
+		s := m.spaces[id]
+		s.Active = active
+		_, err := m.operate(t.Context(), managerRequest{Action: "restart", ID: id})
+		if err != errRestartNotRunning || s.Active != active || s.runtime != nil {
+			t.Fatalf("restart without runtime: active=%t, err=%v", s.Active, err)
+		}
+	}
 	delete(m.spaces, id)
 	if m.nextSlot() != 1 {
 		t.Fatal("missing free account")
