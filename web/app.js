@@ -904,12 +904,23 @@ function palette() {
   )
   const input = $('#jump-search')
   const results = $('#jump-results')
+  const hint = document.createElement('span')
+  hint.id = 'jump-hint'
+  hint.setAttribute('role', 'status')
+  $('#dialog-title').after(hint)
+  input.setAttribute('aria-describedby', hint.id)
   input.setAttribute('role', 'combobox')
   input.setAttribute('aria-controls', results.id)
   input.setAttribute('aria-autocomplete', 'list')
   input.setAttribute('aria-expanded', 'true')
   const matches = $('.matches', dialog)
   let index = 0
+  function inView(item) {
+    const row = item.getBoundingClientRect()
+    const view = matches.getBoundingClientRect()
+    // Scrolling can round a fractional viewport edge to the nearest pixel.
+    return row.top >= view.top - 1 && row.bottom <= view.bottom + 1
+  }
   // Rotation can clip the highlighted row without changing the selection.
   let listSize
   const resize = new ResizeObserver(([{ contentRect }]) => {
@@ -918,9 +929,7 @@ function palette() {
     listSize = contentRect
     if (!shrank || index < 0) return
     const item = results.children[index]
-    const row = item.getBoundingClientRect()
-    const view = matches.getBoundingClientRect()
-    if (row.top < view.top || row.bottom > view.bottom) item.scrollIntoView({ block: 'nearest' })
+    if (!inView(item)) item.scrollIntoView({ block: 'nearest' })
   })
   resize.observe(matches)
   function select(next, scroll = false) {
@@ -929,9 +938,10 @@ function palette() {
       index = -1
       input.removeAttribute('aria-activedescendant')
       $('#jump-enter').hidden = true
-      $('#jump-action').textContent = items.length ? '请重新选择' : ''
+      $('#jump-action').textContent = ''
       return
     }
+    hint.textContent = ''
     $('#jump-enter').hidden = false
     items[index]?.setAttribute('aria-selected', 'false')
     index = (next + items.length) % items.length
@@ -942,7 +952,10 @@ function palette() {
     if (scroll) item.scrollIntoView({ block: 'nearest' })
   }
   function draw(keepSelection = false) {
-    const previous = keepSelection ? results.children[index]?.dataset.id : ''
+    const selected = keepSelection ? results.children[index] : null
+    const previous = selected?.dataset.id
+    // Rows above can rewrap without changing the index. Respect manual scrolling away.
+    const keepVisible = selected && inView(selected)
     const value = input.value.trim()
     const query = value.toLowerCase()
     const connected = new Set(tabs.filter((t) => t.state === 'open').map((t) => t.host.id))
@@ -982,7 +995,11 @@ function palette() {
     // A name can also be another host's ID. Don't guess between exact hits.
     const initial = exact.length > 1 ? -1 : 0
     const next = keepSelection ? found.findIndex((x) => x.id === previous) : initial
-    select(next, keepSelection && next >= 0 && next !== index)
+    let message = ''
+    if (next < 0 && found.length) message = exact.length > 1 ? '匹配多项，请选择' : '目标已变，请重选'
+    else if (previous && !found.length) message = '目标已变，请重搜'
+    if (hint.textContent !== message) hint.textContent = message
+    select(next, next >= 0 && keepVisible)
   }
   results.onclick = (event) => {
     const item = event.target.closest('button')
