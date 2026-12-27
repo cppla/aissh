@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -56,8 +57,49 @@ CREATE TABLE IF NOT EXISTS frames (
 CREATE INDEX IF NOT EXISTS recordings ON frames(session,id);
 `
 
+// Serialize writes, but read history from independent WAL snapshots.
+// Downloads keep their cursor while the network drains, so give them
+// their own bounded pool to keep interactive searches responsive.
+type appDB struct {
+	*sql.DB
+	history *sql.DB
+	exports *sql.DB
+}
+
+func openAppDB(file string) (*appDB, error) {
+	path, err := filepath.Abs(file)
+	if err != nil {
+		return nil, err
+	}
+	dsn := url.URL{Scheme: "file", Path: path}
+	writer, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, err
+	}
+	writer.SetMaxOpenConns(1)
+	dsn.RawQuery = "mode=ro&_busy_timeout=5000"
+	history, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		writer.Close()
+		return nil, err
+	}
+	exports, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		history.Close()
+		writer.Close()
+		return nil, err
+	}
+	history.SetMaxOpenConns(2)
+	exports.SetMaxOpenConns(2)
+	return &appDB{DB: writer, history: history, exports: exports}, nil
+}
+
+func (db *appDB) Close() error {
+	return errors.Join(db.exports.Close(), db.history.Close(), db.DB.Close())
+}
+
 type App struct {
-	db          *sql.DB
+	db          *appDB
 	vault       cipher.AEAD
 	dir, origin string
 	cloud       *Host
@@ -169,7 +211,7 @@ func newAppWithAdmin(dir, origin string, preset *initialAdmin) (app *App, err er
 	if err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", file)
+	db, err := openAppDB(file)
 	if err != nil {
 		return nil, err
 	}
@@ -178,7 +220,6 @@ func newAppWithAdmin(dir, origin string, preset *initialAdmin) (app *App, err er
 			db.Close()
 		}
 	}()
-	db.SetMaxOpenConns(1)
 	if _, err = db.Exec(schema + auditSchema); err != nil {
 		return nil, err
 	}
@@ -272,12 +313,29 @@ var uriPassword = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^/@\s:]+:)[^@/
 var cliPassword = regexp.MustCompile(`(\b(?:sshpass|docker\s+login)\s+-p\s*)(?:"[^"]*"|'[^']*'|[^\s]+)`)
 
 func redact(s string) string {
-	s = privateKeyBlock.ReplaceAllString(s, "••••••")
-	s = uriPassword.ReplaceAllString(s, "${1}••••••@")
-	s = cliPassword.ReplaceAllString(s, "${1}••••••")
-	s = authHeader.ReplaceAllString(s, "$1••••••")
-	s = structuredSecrets.ReplaceAllString(s, `$1"••••••"`)
-	return apiKey.ReplaceAllString(secrets.ReplaceAllString(s, "$1••••••"), "ais_••••••")
+	// Audit exports revisit every summary. Avoid scanning and copying
+	// ordinary text once per regexp when a required delimiter is absent.
+	if strings.Contains(s, "-----BEGIN ") {
+		s = privateKeyBlock.ReplaceAllString(s, "••••••")
+	}
+	if strings.Contains(s, "://") {
+		s = uriPassword.ReplaceAllString(s, "${1}••••••@")
+	}
+	if strings.Contains(s, "-p") {
+		s = cliPassword.ReplaceAllString(s, "${1}••••••")
+	}
+	field := strings.ContainsAny(s, ":=")
+	if field {
+		s = authHeader.ReplaceAllString(s, "$1••••••")
+		s = structuredSecrets.ReplaceAllString(s, `$1"••••••"`)
+	}
+	if field || strings.Contains(s, "--") || strings.Contains(strings.ToLower(s), "bearer") {
+		s = secrets.ReplaceAllString(s, "$1••••••")
+	}
+	if strings.Contains(s, "ais_") {
+		s = apiKey.ReplaceAllString(s, "ais_••••••")
+	}
+	return s
 }
 
 type eventWriter interface {
@@ -423,7 +481,8 @@ func (a *App) getEvent(ctx context.Context, u Actor, id int64, output bool) (Eve
 	}
 	return v, nil
 }
-func (a *App) events(ctx context.Context, u Actor, kind, q, state, target string, before int64) ([]Event, error) {
+
+func eventQuery(u Actor, kind, q, state, target string, before int64) (string, []any) {
 	query := "SELECT " + fields + " FROM events WHERE 1=1"
 	args := []any{}
 	add := func(s string, x any) { query += " AND " + s; args = append(args, x) }
@@ -458,7 +517,12 @@ func (a *App) events(ctx context.Context, u Actor, kind, q, state, target string
 			add("instr(lower("+text+"),lower(?))>0", q)
 		}
 	}
-	rows, err := a.db.QueryContext(ctx, query+" ORDER BY id DESC LIMIT 50", args...)
+	return query + " ORDER BY id DESC", args
+}
+
+func (a *App) events(ctx context.Context, u Actor, kind, q, state, target string, before int64) ([]Event, error) {
+	query, args := eventQuery(u, kind, q, state, target, before)
+	rows, err := a.db.history.QueryContext(ctx, query+" LIMIT 50", args...)
 	if err != nil {
 		return nil, err
 	}

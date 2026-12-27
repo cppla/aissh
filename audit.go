@@ -89,7 +89,9 @@ func serviceLog(dir, name string) (func(), error) {
 // Keep the host mirror deliberately narrow. The encrypted result, recording
 // frames, original unredacted task and sign-in credentials never enter it.
 func (a *App) auditBatch() ([]auditLine, error) {
-	rows, err := a.db.Query(`SELECT p.seq,p.ts,e.id,e.kind,e.actor,e.owner,e.source,e.ip,
+	// Masking a batch of large commands can take longer than the query.
+	// Leave the writer available for new events while we read this batch.
+	rows, err := a.db.history.Query(`SELECT p.seq,p.ts,e.id,e.kind,e.actor,e.owner,e.source,e.ip,
  e.target,e.label,e.detail,p.state,e.parent,p.code
  FROM audit_pending p JOIN events e ON e.id=p.event_id ORDER BY p.seq LIMIT 128`)
 	if err != nil {

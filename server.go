@@ -495,8 +495,8 @@ func main() {
 	}
 }
 
-// Export matching events in bounded pages so slow downloads do not lock SQLite.
-// Credentials, pending command bodies and binary recordings are excluded.
+// Stream one read-only SELECT. An ID cutoff alone would let tasks that
+// finish mid-download enter or leave later pages of a filtered export.
 func (a *App) exportLogs(w http.ResponseWriter, r *http.Request, u Actor) error {
 	ctx := r.Context()
 	q := r.URL.Query()
@@ -514,38 +514,51 @@ func (a *App) exportLogs(w http.ResponseWriter, r *http.Request, u Actor) error 
 		}
 		a.finish(id, state, "", nil, nil)
 	}()
-	before := id
+	query, args := eventQuery(u, q.Get("kind"), q.Get("q"), q.Get("state"), q.Get("target"), id)
+	rows, err := a.db.exports.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	w.Header().Set("Content-Disposition", "attachment; filename=aissh-"+time.Now().UTC().Format("20060102-150405")+".jsonl")
 	enc := json.NewEncoder(w)
-	for {
-		rows, e := a.events(ctx, u, q.Get("kind"), q.Get("q"), q.Get("state"), q.Get("target"), before)
-		if e != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if before == id {
-				return e
-			}
-			// A JSON error would be mistaken for another row in the download.
-			log.Printf("导出审计记录失败: %v", e)
-			panic(http.ErrAbortHandler)
+	sent := false
+	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if before == id {
-			w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
-			w.Header().Set("Content-Disposition", "attachment; filename=aissh-"+time.Now().UTC().Format("20060102-150405")+".jsonl")
-		}
-		for _, v := range rows {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if e = enc.Encode(v); e != nil {
-				state = "interrupted"
-				panic(http.ErrAbortHandler)
-			}
-		}
-		if len(rows) < 50 {
+		var v Event
+		v, err = readEvent(rows)
+		if err != nil {
 			break
 		}
-		before = rows[len(rows)-1].ID
+		// Older summaries may predate current masking rules. Display
+		// names and messages also come from outside the command field.
+		v.Detail = redact(v.Detail)
+		v.Actor = redact(v.Actor)
+		v.Label = redact(v.Label)
+		v.Msg = redact(v.Msg)
+		if err = enc.Encode(v); err != nil {
+			state = "interrupted"
+			panic(http.ErrAbortHandler)
+		}
+		sent = true
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err == nil {
+		err = rows.Err()
+	}
+	if err != nil {
+		if !sent {
+			w.Header().Del("Content-Disposition")
+			return err
+		}
+		// A JSON error would be mistaken for another row in the download.
+		log.Printf("导出审计记录失败: %v", err)
+		panic(http.ErrAbortHandler)
 	}
 	// The final lines may still be in net/http's buffer.
 	if err := http.NewResponseController(w).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {

@@ -186,18 +186,23 @@ func TestAbandonedBrowserReadsReleaseDatabaseQueue(t *testing.T) {
 	s.setup()
 	s.cloud = &Host{ID: "cloud", Name: "CloudShell"}
 	g := s.grant("cloud", false)
-	// Hold SQLite's only connection. Canceled requests must finish without
-	// waiting for that connection or executing another stale search later.
+	// Occupy the main and history pools. Canceled reads must finish without waiting
+	// for a connection or executing another stale search later.
 	conn, err := s.db.Conn(t.Context())
+	must(t, err)
+	s.db.history.SetMaxOpenConns(1)
+	reader, err := s.db.history.Conn(t.Context())
 	must(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	paths := []string{"session", "tasks/1", "events?q=old", "tasks?q=old", "counts", "recordings/1", "events/1", "hosts", "tokens", "workspaces"}
-	waiting := s.db.Stats().WaitCount
+	waitCount := func() int64 { return s.db.Stats().WaitCount + s.db.history.Stats().WaitCount }
+	waiting := waitCount()
 	done := make(chan struct{}, len(paths))
 	var wg sync.WaitGroup
 	defer func() {
 		cancel()
 		conn.Close()
+		reader.Close()
 		wg.Wait()
 	}()
 	for _, path := range paths {
@@ -217,7 +222,7 @@ func TestAbandonedBrowserReadsReleaseDatabaseQueue(t *testing.T) {
 		})
 	}
 	deadline := time.Now().Add(3 * time.Second)
-	for s.db.Stats().WaitCount-waiting < int64(len(paths)) {
+	for waitCount()-waiting < int64(len(paths)) {
 		if time.Now().After(deadline) {
 			t.Fatal("browser requests did not enter the database queue")
 		}

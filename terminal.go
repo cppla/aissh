@@ -275,7 +275,7 @@ func (s *streamAudit) flush() error {
 	return e
 }
 func (a *App) recording(ctx context.Context, w http.ResponseWriter, id int64) error {
-	rows, e := a.db.QueryContext(ctx, "SELECT ms,data FROM frames WHERE session=? ORDER BY id", id)
+	rows, e := a.db.history.QueryContext(ctx, "SELECT ms,data FROM frames WHERE session=? ORDER BY id", id)
 	if e != nil {
 		return e
 	}
