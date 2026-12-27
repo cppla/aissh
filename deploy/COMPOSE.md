@@ -76,20 +76,22 @@ docker compose stop
 docker compose start
 ```
 
-**原地升级**　先结束任务、停服并备份，保留原目录、项目名、`.env` 和数据卷。源码部署更新代码后执行 `docker compose up -d --build --wait`。原有管理员、令牌与历史记录继续有效，重新登录时沿用原密码。管理服务正常退出时会停止运行中的受管容器，再次启动时恢复这些容器。手动停止的空间仍保持停止。
+**原地升级**　先处理待审批请求、结束任务、停服并备份，保留原目录、项目名、`.env` 和数据卷。源码部署更新代码后执行 `docker compose up -d --build --wait`。原有管理员、令牌与历史记录继续有效，重新登录时沿用原密码。管理服务正常退出时会停止运行中的受管容器，再次启动时恢复这些容器。手动停止的空间仍保持停止。
 
 **从 Alpine 升级到 Debian 13**　请同步更新 `compose.yaml`，新版配置为默认空间的 `sshd` 增加了交互登录所需的 `AUDIT_WRITE`。默认空间随服务升级。已有独立空间需在网页逐个点「重建」才会切换镜像。重建会断开会话，保留 `/home/shell`（UID 1000）、SSH 身份和原到期时间。切换后可在终端用 `cat /etc/os-release` 核对版本。依赖 musl 的程序可能需要重新安装，旧 Python 虚拟环境也可能需要重建。
 
-**备份**　停服后备份 `data`（SQLite 和主密钥）、`home`、`bridge`、`keys`（默认空间）、`channels`（各空间的 SSH 身份）、`control`（恢复标记），以及每个独立空间的工作卷。请保存原项目名、部署文件和 `.env`。以下命令分别列出 Compose 定义的卷和独立工作卷，请将项目名 `aissh` 替换为实际值。
+**备份**　停服后备份 `data`（SQLite 和主密钥）、`home`、`bridge`、`keys`（默认空间）、`channels`（各空间的 SSH 身份）、`control`（恢复标记），以及每个独立空间的工作卷。请保存原项目名、部署文件和 `.env`。`docker compose config --volumes` 只显示逻辑名，例如 `data`。以下命令分别列出实际的 Compose 卷和独立工作卷，请将项目名 `aissh` 替换为实际值。
 
 ```sh
-docker compose config --volumes
+docker volume ls --filter label=com.docker.compose.project=aissh
 docker volume ls --filter label=io.aissh.project=aissh
 ```
 
 **恢复**　保留原项目名、卷名、标签、所有者和权限。`data` 卷中的 `aissh.db`、SQLite 辅助文件、`master.key` 和 `logs/` 应来自同一次停服备份。丢失 `master.key` 将无法解密原凭据和历史输出。工作卷标签包含创建参数与绝对到期时间，恢复数据不会延长时限。
 
 恢复后用原管理员登录，按已知任务编号核对输出和退出码，并检查持久空间中的文件。若出现首次初始化页面，请先停服核对项目名和数据卷。若启动时提示无法识别数据库或校验失败，请保留现有卷，核对备份来源和完整性。
+
+迁移到新主机时，单独恢复卷不会带回独立空间的容器。若显示「空间缺失」，先核对工作卷、标签和 `channels` 中的身份文件，再从空间旁的 `…` 选择「重建」。重建会沿用工作卷并启动空间，原先停用的空间可再手动停止。
 
 不要执行 [`docker compose down -v`](https://docs.docker.com/reference/cli/docker/compose/down/)，它会删除 Compose 命名卷。彻底卸载前请先从页面删除独立空间，避免遗留受管工作卷和容器。
 

@@ -15,8 +15,26 @@ if [ "${AISSH_MANAGED:-}" = 1 ]; then
   mkdir -p "$keys"
 fi
 chmod 0700 "$keys"
-if ! test -s "$keys/host"; then ssh-keygen -q -t ed25519 -N '' -f "$keys/host"; fi
-if ! test -s /bridge/id; then ssh-keygen -q -t ed25519 -N '' -f /bridge/id; fi
+ensure_key() {
+  if [ ! -s "$1" ]; then
+    if [ -s "$1.pub" ]; then
+      echo "Missing private key $1. Restore the original volume from backup." >&2
+      exit 1
+    fi
+    # Publish the private key first, only after ssh-keygen has finished.
+    tmp=$(mktemp -d "$1.XXXXXXXX")
+    ssh-keygen -q -t ed25519 -N '' -f "$tmp/key"
+    mv "$tmp/key" "$1"
+    mv "$tmp/key.pub" "$1.pub"
+    rmdir "$tmp"
+  elif [ ! -s "$1.pub" ]; then
+    # A restart between the two writes must keep the same SSH identity.
+    ssh-keygen -y -P '' -f "$1" > "$1.pub.tmp"
+    mv "$1.pub.tmp" "$1.pub"
+  fi
+}
+ensure_key "$keys/host"
+ensure_key /bridge/id
 cp "$keys/host.pub" /bridge/host.pub
 chown 10001 /bridge/id
 chmod 0400 /bridge/id

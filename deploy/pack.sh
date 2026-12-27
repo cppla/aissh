@@ -1,6 +1,7 @@
 #!/bin/sh
 # Create a single-image bundle from this checkout (no volumes or .env).
 set -eu
+unset CDPATH
 cd "$(dirname "$0")/.."
 if [ "$#" -gt 1 ]; then
   echo 'Usage: sh deploy/pack.sh [amd64|arm64|armv7]' >&2
@@ -24,7 +25,14 @@ sh deploy/image-compose.sh "$image" > "$dir/compose.yaml"
 docker compose -p aisshcheck -f "$dir/compose.yaml" config --quiet
 docker buildx build --platform "$platform" --tag "$image" \
   --output "type=docker,dest=$dir/images.tar" .
-cp deploy/offline.sh "$dir/start.sh"
+if [ ! -s "$dir/images.tar" ]; then
+  echo '未导出镜像，请检查 Buildx 构建结果。' >&2
+  exit 1
+fi
+# Bind the startup checks to this export without adding another file to copy.
+checksum=$(LC_ALL=C cksum < "$dir/images.tar")
+sed -e "s|@BUNDLE_IMAGE@|$image|" -e "s|@BUNDLE_CKSUM@|$checksum|" deploy/offline.sh > "$dir/start.sh"
+chmod 0755 "$dir/start.sh"
 cp deploy/OFFLINE.md "$dir/README.md"
 cp LICENSE web/vendor/*.LICENSE "$dir/"
 export COPYFILE_DISABLE=1 LC_ALL=C
