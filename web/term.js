@@ -100,16 +100,62 @@ function status() {
   }
   const online = t.state === 'open',
     lost = t.state === 'closed'
+  const destination = t.host.workspace
+    ? t.host.name + ' · ' + (t.host.workspace.network ? '允许联网' : '网络关闭')
+    : standalone && t.host.id === 'cloud' ? 'CloudShell · ' + t.host.user : sshLabel(t.host)
   bar.innerHTML = `<span class="connection ${t.state}"><b></b>${online ? '已连接' : lost ? '已断开' : '连接中'}</span>
- <span class="path">${t.host.workspace ? h(t.host.name) + ' · ' + (t.host.workspace.network ? '允许联网' : '网络关闭') : standalone && t.host.id === 'cloud' ? 'CloudShell · ' + h(t.host.user) : h(sshLabel(t.host))}</span>
+ <span class="path" title="${h(destination)}">${h(destination)}</span>
  ${remoteOpen(t) ? '<span class="latency"></span>' : ''}
  ${lost ? `<button data-act="reconnect" data-id="${t.uid}">${i('RefreshCw', 13)}重新连接</button>` : ''}
  <span class="spacer"></span>${t.record ? `<span class="audit-type" title="${t.tracked ? 'Bash 命令与终端输出' : '当前仅记录终端输出，后台任务始终逐条记录'}">${t.tracked ? 'Bash 命令' : '仅输出'} · ${t.limited ? '回放已满' : '回放'}</span>` : ''}${t.record ? `<button data-act="detail" title="查看终端记录" data-id="${h(t.record)}">${i('FileClock', 14)} 记录 #${h(t.record)}</button>` : ''}
  <span class="size">${t.term.cols} × ${t.term.rows}</span><span class="encoding">UTF-8</span>`
   if (remoteOpen(t)) showLatency(t)
 }
+const compactTabs = matchMedia('(max-width: 665px)')
 function revealTab() {
-  $('.tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  const bar = $('#tabs')
+  const active = $('.tab.active')
+  if (!active) return
+  // Reuse the native session picker when desktop tabs overflow. Measure
+  // the strip without it so that growing the window hides it again.
+  const picker = $('.tab-picker')
+  bar.classList.remove('paged')
+  if (picker) {
+    if (compactTabs.matches) {
+      picker.hidden = false
+      if (!active.contains(picker)) active.insertBefore(picker, $('.ib', active))
+    } else {
+      if (bar.contains(picker)) bar.after(picker)
+      picker.hidden = true
+      if (bar.scrollWidth > bar.clientWidth) {
+        picker.hidden = false
+        // Keep whole tabs in view, including their own close buttons.
+        bar.style.setProperty('--slots', Math.max(1, Math.min(tabs.length, Math.floor(bar.clientWidth / 160))))
+        bar.classList.add('paged')
+      }
+    }
+  }
+  active.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+}
+const tabLabel = (t, j) => {
+  const state = t.state === 'open' ? '已连接' : t.state === 'closed' ? '已断开' : '连接中'
+  return `${j + 1}. ${t.host.name} · ${state}`
+}
+// A background socket opening or closing shouldn't replace a focused tab
+// or dismiss the native picker while the user is choosing a session.
+function connectionChanged(t) {
+  $('.connecting-overlay', t.node)?.remove()
+  const dot = $('#tabs [data-act=activate][data-id="' + t.uid + '"] .dot')
+  if (dot) dot.className = 'dot ' + t.state
+  const select = $('.tab-picker select')
+  const index = tabs.indexOf(t)
+  if (select && index >= 0) select.options[index].text = tabLabel(t, index)
+  currentHost(current()?.host.id || '')
+  if (current() !== t) return
+  const marker = $('.tab-picker .dot')
+  if (marker) marker.className = 'dot ' + t.state
+  status()
+  refreshLatency()
 }
 export function layout() {
   const bar = $('#tabs'),
@@ -121,6 +167,7 @@ export function layout() {
   toggle.title = focus ? '退出专注模式 (Esc)' : '专注模式'
   toggle.setAttribute('aria-label', focus ? '退出专注模式' : '专注模式')
   $('[data-act=clear]').hidden = !tabs.length
+  $('.tabbar > .tab-picker')?.remove()
   bar.innerHTML = tabs
     .map(
       (t) => `<div class="tab ${chosen === t.uid ? 'active' : ''}">
@@ -134,14 +181,12 @@ export function layout() {
     const tab = current()
     const picker = document.createElement('label')
     picker.className = 'tab-picker'
+    picker.title = '切换终端'
     picker.innerHTML = `<b class="dot ${tab.state}"></b><span>${h(tab.host.name)}</span>
       <small>${tabs.indexOf(tab) + 1}/${tabs.length}</small>${i('ChevronDown', 13)}
       <select aria-label="切换终端"></select>`
     const select = $('select', picker)
-    tabs.forEach((t, j) => {
-      const state = t.state === 'open' ? '已连接' : t.state === 'closed' ? '已断开' : '连接中'
-      select.add(new Option(`${j + 1}. ${t.host.name} · ${state}`, t.uid, false, t === tab))
-    })
+    tabs.forEach((t, j) => select.add(new Option(tabLabel(t, j), t.uid, false, t === tab)))
     select.onchange = () => activate(select.value)
     $('.tab.active', bar).insertBefore(picker, $('.tab.active .ib', bar))
   }
@@ -225,6 +270,8 @@ function attach(t) {
   fitAddon.fit()
   const { cols, rows } = term
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws'
+  t.node.insertAdjacentHTML('beforeend', `<div class="connecting-overlay" role="status">
+    ${i('LoaderCircle', 18)}<span>正在连接 ${h(t.host.name)}…</span></div>`)
   const sock = new WebSocket(
     `${scheme}://${location.host}/api/terminal/${encodeURIComponent(t.host.id)}?cols=${cols}&rows=${rows}`,
   )
@@ -237,7 +284,7 @@ function attach(t) {
     term.textarea.tabIndex = -1
     term.blur()
     term.writeln('\r\n\x1b[33m' + message + '\x1b[0m')
-    layout()
+    connectionChanged(t)
   }
   sock.onmessage = (e) => {
     if (t.socket !== sock) return
@@ -265,7 +312,7 @@ function attach(t) {
       term.textarea.tabIndex = 0
       t.record = msg.message
       banner(t)
-      layout()
+      connectionChanged(t)
       if (t === current()) fit()
     } else disconnected(msg.message)
   }
@@ -363,15 +410,24 @@ export async function playRecording(id) {
     data = await api('recordings/' + id)
   } catch (err) {
     if (!root.isConnected) return
-    root.replaceChildren()
-    throw err
+    root.innerHTML = `<div class="record-error" role="alert">${i('Unplug')}<span>${h(err.message)}</span>
+      <button class="btn" id="retry-recording">重试</button></div>`
+    $('#retry-recording', root).onclick = () => playRecording(id)
+    return
   }
   if (!root.isConnected) return
   if (!data.length) {
     root.innerHTML = '<p class="explain">暂时没有终端输出</p>'
     return
   }
-  root.innerHTML = `<div class="replay-actions"><span>终端输出 · 只读</span><button class="btn" id="replay">${i('Play', 15)}回放</button></div><div class="replay"></div>`
+  root.innerHTML = `<div class="replay-bar">
+    <div class="replay-actions">
+      <button type="button" class="btn" id="replay"></button>
+      <input type="range" min="0" aria-label="回放进度">
+      <span class="replay-time"></span>
+      <button class="ib" type="button" id="restart" aria-label="从头回放" title="从头回放">${i('RotateCcw', 16)}</button>
+    </div><span class="read-only">${i('LockKeyhole', 13)}只读</span>
+  </div><div class="replay"></div>`
   const term = terminal(true),
     fit = new FitAddon.FitAddon()
   const surface = $('.replay', root)
@@ -384,22 +440,91 @@ export async function playRecording(id) {
   term.textarea.tabIndex = -1
   fit.fit()
   resize.observe(surface)
-  const write = (b) => term.write(Uint8Array.from(atob(b.data), (x) => x.charCodeAt(0)))
-  for (const frame of data) write(frame)
-  const b = $('#replay')
-  b.onclick = () => {
-    clearTimeout(p.timer)
-    term.write(resetSequence)
-    let index = 0
-    b.innerHTML = i('RotateCcw', 15) + '重新回放'
-    function step() {
-      if (player !== p) return
-      write(data[index])
-      index++
-      if (index < data.length)
-        p.timer = setTimeout(step, Math.max(10, Math.min(1200, data[index].ms - data[index - 1].ms)))
-      else b.innerHTML = i('Play', 15) + '回放'
-    }
-    step()
+  // Compress idle time like the original replay. Seeking backwards must
+  // reapply the byte stream, including escape sequences and split UTF-8.
+  let duration = 0
+  for (const [index, frame] of data.entries()) {
+    if (index) duration += Math.max(10, Math.min(1200, frame.ms - data[index - 1].ms))
+    frame.time = duration
+    frame.data = Uint8Array.from(atob(frame.data), (x) => x.charCodeAt(0))
   }
+  const toggle = $('#replay', root)
+  const range = $('input', root)
+  const clock = $('.replay-time', root)
+  const format = (ms) => duration < 1000
+    ? (ms / 1000).toFixed(2) + 's'
+    : Math.floor(ms / 60000) + ':' + String(Math.floor(ms / 1000) % 60).padStart(2, '0')
+  let next = 0, position = 0, started = 0, playing = false, seeking = false
+  function draw(ms) {
+    if (ms < position) {
+      term.write(resetSequence)
+      next = 0
+    }
+    while (next < data.length && data[next].time <= ms) term.write(data[next++].data)
+    position = ms
+  }
+  // Open on the full transcript. A one-frame recording is a static snapshot.
+  draw(duration)
+  if (!duration) {
+    $('.replay-actions', root).textContent = '终端输出'
+    return
+  }
+  range.max = duration
+  range.title = '拖动定位，长停顿已压缩'
+  function progress(ms) {
+    range.value = ms
+    range.style.setProperty('--played', 100 * ms / duration + '%')
+    const text = format(ms) + ' / ' + format(duration)
+    if (clock.textContent !== text) {
+      clock.textContent = text
+      range.setAttribute('aria-valuetext', text)
+    }
+  }
+  function controls() {
+    toggle.innerHTML = playing ? i('Pause', 15) + '暂停' : i('Play', 15) + (position === duration ? '回放' : '继续')
+  }
+  function tick() {
+    if (player !== p) return
+    const time = Math.min(duration, Math.round(performance.now() - started))
+    draw(time)
+    progress(time)
+    if (time === duration) {
+      playing = false
+      controls()
+    } else {
+      p.timer = setTimeout(tick, Math.min(100, data[next].time - time))
+    }
+  }
+  function seek(ms, play) {
+    if (player !== p) return
+    clearTimeout(p.timer)
+    seeking = false
+    playing = play && ms < duration
+    draw(ms)
+    progress(ms)
+    controls()
+    if (playing) {
+      started = performance.now() - ms
+      tick()
+    }
+  }
+  toggle.onclick = () => seek(position === duration ? 0 : position, !playing)
+  $('#restart', root).onclick = () => seek(0, true)
+  // Avoid rebuilding a long terminal for every pixel while dragging.
+  range.oninput = () => {
+    clearTimeout(p.timer)
+    seeking = true
+    progress(range.valueAsNumber)
+  }
+  range.onchange = range.onblur = () => {
+    if (seeking) seek(range.valueAsNumber, playing)
+  }
+  range.onkeydown = (e) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+    e.preventDefault()
+    const index = e.key === 'ArrowLeft' ? Math.max(0, next - 2) : Math.min(next, data.length - 1)
+    seek(data[index].time, false)
+  }
+  progress(duration)
+  controls()
 }
