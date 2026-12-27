@@ -217,7 +217,7 @@ claude mcp add --transport stdio aissh -- aissh mcp
 
 **读取长输出**　提交时若输出放不下一页，先返回最后最多 50 行。网页和 `aissh task 123` 可查看全部已保存的输出。MCP 每页输出按 JSON 编码后最多 12 KiB，长命令仅显示摘要。
 
-- 看末尾用 `get_task({"id":123,"tail":50})`。有 `offset` 时，把它作为 `before` 并保留 `tail` 往前翻。CLI 用 `aissh task -tail 50 -before 4096 123`，将 4096 换成上一次的 `offset`。
+- 看末尾用 `get_task({"id":123,"tail":50})`。有 `offset` 时，把它作为 `before` 并保留 `tail` 往前翻。没有 `offset` 就已到开头。`tail` 和 `before` 都须为正整数。CLI 用 `aissh task -tail 50 -before 4096 123`，将 4096 换成上一次的 `offset`。
 - 从头读用 `get_task({"id":123})`，把每页的 `next_offset` 作为下一次的 `offset`，直到没有 `next_offset`。
 - `output_bytes` 表示已保存的 UTF-8 字节数，`middle_omitted` 表示中间部分已省略。运行中输出会变化，连续翻页请等任务结束。翻页不会重复执行。
 

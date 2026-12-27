@@ -40,6 +40,7 @@ func TestCLIRejectsInvalidArgumentsBeforeRequest(t *testing.T) {
 		{"hosts", "extra"}, {"tasks", "extra"},
 		{"task", "-tail", "0", "1"}, {"task", "-tail", "-1", "1"},
 		{"task", "-before", "3", "1"}, {"task", "-tail", "3", "-before", "-1", "1"},
+		{"task", "-tail", "3", "-before", "0", "1"},
 		{"run", "-timeout", "0", "cloud", "pwd"}, {"run", "-timeout", "86401", "cloud", "pwd"},
 		{"run", "-key", strings.Repeat("k", 101), "cloud", "pwd"},
 	} {

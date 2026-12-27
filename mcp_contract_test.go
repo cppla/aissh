@@ -185,6 +185,12 @@ func TestMCPContract(t *testing.T) {
 	if earlier.Output != strings.Repeat("数据🙂&\n", 2) || earlier.Offset+len(earlier.Output) != inline.Offset {
 		t.Fatal("incorrect previous output page")
 	}
+	for _, opts := range []object{
+		{"tail": 0}, {"before": 0}, {"tail": 1, "before": 0}, {"tail": 1, "offset": 0},
+	} {
+		opts["id"] = job.ID
+		call("get_task", opts, nil)
+	}
 	call("get_task", object{"id": job.ID, "tail": -1}, nil)
 	call("get_task", object{"id": job.ID, "before": 1}, nil)
 	call("get_task", object{"id": job.ID, "tail": 2, "offset": 3}, nil)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strconv"
 
@@ -28,8 +29,38 @@ type taskRef struct {
 type outputQuery struct {
 	ID     int64 `json:"id" jsonschema:"Positive task number returned by run_command."`
 	Offset int   `json:"offset,omitempty" jsonschema:"Forward read. Start at zero and pass next_offset for the same completed task."`
-	Tail   int   `json:"tail,omitempty" jsonschema:"Read up to this many last lines, e.g. 50. Omit offset."`
-	Before int   `json:"before,omitempty" jsonschema:"With tail, pass the previous result's offset to read earlier output."`
+	Tail   int   `json:"tail,omitempty" jsonschema:"A positive number of last lines, e.g. 50. Omit offset."`
+	Before int   `json:"before,omitempty" jsonschema:"With tail, pass the previous positive offset. Stop when offset is absent."`
+}
+
+// Optional integer arguments keep their integer schema. At the wire boundary
+// distinguish an omitted direction from an explicit zero (which could repeat
+// the last page or switch a tail request to the beginning).
+func (q *outputQuery) UnmarshalJSON(data []byte) error {
+	var args struct {
+		ID                   int64
+		Offset, Tail, Before *int
+	}
+	if err := json.Unmarshal(data, &args); err != nil {
+		return err
+	}
+	*q = outputQuery{ID: args.ID}
+	if args.Offset != nil {
+		q.Offset = *args.Offset
+	}
+	if args.Tail != nil {
+		if *args.Tail <= 0 || args.Offset != nil {
+			return errors.New("tail 须为正整数，不能与 offset 同用")
+		}
+		q.Tail = *args.Tail
+	}
+	if args.Before != nil {
+		if *args.Before <= 0 {
+			return errors.New("before 须为上一页的正数 offset，没有 offset 表示已到开头")
+		}
+		q.Before = *args.Before
+	}
+	return nil
 }
 
 // Large tool results can be truncated or replaced with a file reference by

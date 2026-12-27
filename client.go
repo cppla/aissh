@@ -361,7 +361,14 @@ func command(args []string) error {
 		if args[0] == "task" {
 			flags := flag.NewFlagSet("task", flag.ContinueOnError)
 			flags.IntVar(&output.Tail, "tail", 0, "只读最后几行")
-			flags.IntVar(&output.Before, "before", 0, "从上次返回的 offset 往前读")
+			flags.Func("before", "从上次返回的正数 offset 往前读", func(value string) error {
+				n, err := strconv.Atoi(value)
+				if err != nil || n <= 0 {
+					return errors.New("请使用上一页的正数 offset，没有 offset 表示已到开头")
+				}
+				output.Before = n
+				return nil
+			})
 			if err := flags.Parse(argv); err != nil {
 				if errors.Is(err, flag.ErrHelp) {
 					return nil
