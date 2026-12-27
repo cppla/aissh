@@ -48,6 +48,8 @@ func TestManagerWorkspaceFlow(t *testing.T) {
 		{"missing image", "rebuild", "running", "image", []string{"image"}},
 		{"network unavailable", "rebuild", "running", "network", []string{"image", "network"}},
 		{"channel unavailable", "rebuild", "running", "channel", []string{"image", "network"}},
+		{"incomplete workspace marker", "rebuild", "running", "marker", []string{"image", "network"}},
+		{"wrong workspace marker", "rebuild", "running", "wrong-id", []string{"image", "network"}},
 		{"switch image", "rebuild", "running", "", []string{"image", "network", "remove", "create", "start new"}},
 		{"recover missing container", "rebuild", "", "", []string{"image", "network", "create", "start new"}},
 	} {
@@ -60,7 +62,14 @@ func TestManagerWorkspaceFlow(t *testing.T) {
 				must(t, os.WriteFile(dir, nil, 0600))
 			} else {
 				must(t, os.Mkdir(dir, 0711))
-				must(t, os.WriteFile(filepath.Join(dir, ".workspace"), []byte(id), 0600))
+				marker := id
+				switch tc.failure {
+				case "marker":
+					marker = ""
+				case "wrong-id":
+					marker = "cs-000000000000000000000000"
+				}
+				must(t, os.WriteFile(filepath.Join(dir, ".workspace"), []byte(marker), 0600))
 				must(t, os.WriteFile(filepath.Join(dir, "id"), []byte("existing identity"), 0600))
 				must(t, os.WriteFile(sock, nil, 0600))
 			}
@@ -141,5 +150,29 @@ func TestManagerWorkspaceFlow(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Another cleanup may have removed the network after the lookup. That
+// should not postpone deletion of the workspace's other resources.
+func TestManagerNetworkGoneDuringRemoval(t *testing.T) {
+	const id = "cs-123456789012345678901234"
+	m := dockerManager{project: "project"}
+	n := networkInfo{ID: strings.Repeat("d", 64), Name: m.name(id) + "-net", Driver: "bridge", Labels: labels{labelProject: m.project, labelWorkspace: id}}
+	status := http.StatusNotFound
+	m.docker = &http.Client{Transport: managerFlowTransport(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v1.45/networks/" + n.Name:
+			must(t, reply(w, n))
+		case "DELETE /v1.45/networks/" + n.ID:
+			w.WriteHeader(status)
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	})}
+	must(t, m.network(t.Context(), id, false))
+	status = http.StatusServiceUnavailable
+	if err := m.network(t.Context(), id, false); err == nil {
+		t.Fatal("network deletion failure was ignored")
 	}
 }

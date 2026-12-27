@@ -184,24 +184,38 @@ func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
 }
 
 func (a *App) waitForTask(w http.ResponseWriter, r *http.Request, v Event, worker *taskWorker) error {
+	// Leave a small part of the three-second budget for rechecking access
+	// and fetching the result. Neither read should wait indefinitely for SQLite.
+	const budget = 3 * time.Second
+	ctx, cancel := context.WithTimeout(r.Context(), budget)
+	defer cancel()
 	if worker != nil {
 		select {
 		case <-worker.done:
-		case <-time.After(3 * time.Second):
+		case <-time.After(budget - 100*time.Millisecond):
 		case <-r.Context().Done():
 			return r.Context().Err()
 		}
 	}
 	// An accepted task outlives both the request and a revoked grant.
 	// Recheck access before returning any newly available output.
-	u, err := a.authenticate(r)
+	receipt := func() error {
+		if err := r.Context().Err(); err != nil {
+			return err
+		}
+		return reply(w, Event{ID: v.ID, Kind: v.Kind, Target: v.Target, State: v.State,
+			Msg: "已提交，暂时无法读取最新状态。请按编号查询，无需重新提交。"})
+	}
+	u, err := a.authenticate(r.WithContext(ctx))
+	if errors.Is(err, context.DeadlineExceeded) {
+		return receipt()
+	}
 	if err != nil || !u.allows(v.Target) {
 		return fail(403, fmt.Sprintf("任务 #%d 已提交，当前无法读取结果，请在工作台核对", v.ID))
 	}
-	latest, err := a.getEvent(r.Context(), u, v.ID, true)
+	latest, err := a.getEvent(ctx, u, v.ID, true)
 	if err != nil {
-		v.Msg = "已提交，暂时无法读取最新状态。请按编号查询，无需重新提交。"
-		return reply(w, v)
+		return receipt()
 	}
 	if latest.State == "queued" || latest.State == "running" || latest.State == "canceling" {
 		latest.Output = ""
@@ -306,9 +320,11 @@ func (a *App) taskAction(w http.ResponseWriter, r *http.Request, u Actor) error 
 		if v.State != "pending" {
 			return fail(409, "此任务已处理")
 		}
-		agent, err := a.tokenActor(r.Context(), "id", v.Owner)
-		if err != nil || !agent.allows(v.Target) {
-			return fail(409, "原令牌已失效，请拒绝该任务")
+		if err := a.checkTaskGrant(r.Context(), Actor{ID: v.Owner}, v.Target); err != nil {
+			if errors.Is(err, errTaskGrant) {
+				return fail(409, "原令牌已失效，请拒绝该任务")
+			}
+			return err
 		}
 		if _, e = a.host(v.Target); e != nil {
 			return e
@@ -384,11 +400,13 @@ func (a *App) startLocked(v Event) {
 		defer a.jobs.Done()
 		defer close(worker.done)
 		defer cancel()
-		defer func() { a.tasksMu.Lock(); delete(a.running, v.ID); a.tasksMu.Unlock() }()
 		select {
 		case a.workers <- struct{}{}:
 			defer func() { <-a.workers }()
 		case <-ctx.Done():
+			a.tasksMu.Lock()
+			defer a.tasksMu.Unlock()
+			delete(a.running, v.ID)
 			a.finish(v.ID, "canceled", "已取消排队", nil, nil)
 			return
 		}
@@ -398,15 +416,15 @@ func (a *App) startLocked(v Event) {
 
 var errTaskGrant = errors.New("原令牌已失效")
 
-// Check both before dialing and just before sending the command. Only a
-// confirmed withdrawal is a rejection; a database failure is not a decision.
+// Approval and dispatch must distinguish confirmed withdrawal from a
+// temporary failure to read the grant.
 func (a *App) checkTaskGrant(ctx context.Context, u Actor, target string) error {
 	if u.Admin {
 		return nil
 	}
 	grant, err := a.tokenActor(ctx, "id", u.ID)
 	var ae apiError
-	if errors.As(err, &ae) && ae.status == 401 || err == nil && !grant.allows(target) {
+	if (errors.As(err, &ae) && ae.status == http.StatusUnauthorized) || (err == nil && !grant.allows(target)) {
 		return errTaskGrant
 	}
 	return err
@@ -429,13 +447,14 @@ func (a *App) run(parent context.Context, v Event) {
 		state := "success"
 		msg := ""
 		var code *int
+		var ae apiError
 		if cause != nil {
 			state = "canceled"
 			if errors.Is(cause, context.DeadlineExceeded) {
 				state = "timeout"
 			}
 			msg = "已停止等待并请求中断。已派生的远端进程可能继续运行，请核实。"
-		} else if errors.Is(e, errTaskGrant) {
+		} else if errors.Is(e, errTaskGrant) || (errors.As(e, &ae) && ae.status == http.StatusGone) {
 			state, msg = "rejected", e.Error()
 		} else if started {
 			state, msg, code = sshExit(e)
@@ -448,6 +467,9 @@ func (a *App) run(parent context.Context, v Event) {
 				msg = "SSH 任务启动失败"
 			}
 		}
+		// A failed write queues the final result for retry. Do not accept
+		// a late cancellation while the database still says "running".
+		delete(a.running, v.ID)
 		a.finishAt(v.ID, at, state, msg, code, data)
 	}
 	result := func(err error) { finish(err, ctx.Err(), now()) }

@@ -303,8 +303,14 @@ func (a *App) changeWorkspace(h *Host, action string) error {
 				}
 			}
 		} else if h.Workspace.expired() {
-			// A failed explicit deletion still owes local expiry cleanup.
-			a.cleanupIfDue(ctx, *h, err)
+			// A 410 during restart or rebuild means the manager is reachable.
+			// Try deletion now, but never repeat a failed delete here.
+			managerErr := err
+			var ae apiError
+			if action != "delete" && errors.As(err, &ae) && ae.status == http.StatusGone {
+				managerErr = nil
+			}
+			a.cleanupIfDue(ctx, *h, managerErr)
 			if action != "delete" {
 				return fail(410, "临时 CloudShell 已到期")
 			}
@@ -389,7 +395,7 @@ func (a *App) expireJobs(id string) error {
 	a.tasksMu.Lock()
 	defer a.tasksMu.Unlock()
 	// Expiration is independent of the manager's ability to remove files.
-	// Withdraw access and reject pending requests in one local transaction.
+	// Withdraw access and reject undispatched requests in one local transaction.
 	tx, err := a.db.Begin()
 	if err != nil {
 		return err
@@ -398,11 +404,11 @@ func (a *App) expireJobs(id string) error {
 	if err = removeTargetGrants(tx, id); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("UPDATE events SET state='rejected',secret=NULL,updated=?,msg='临时 CloudShell 已到期' WHERE target=? AND state='pending' AND kind='task'", now(), id); err != nil {
-		return err
-	}
 	stop, err := a.collectTaskStops(tx.Query("SELECT id FROM events WHERE target=? AND state IN ('queued','running','canceling') AND kind='task'", id))
 	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec("UPDATE events SET state='rejected',secret=NULL,updated=?,msg='临时 CloudShell 已到期' WHERE target=? AND state IN ('pending','queued') AND kind='task'", now(), id); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {

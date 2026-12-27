@@ -27,12 +27,13 @@ import (
 // Docker dependency. The full image and actual SSH sessions have a separate
 // opt-in Compose integration test.
 type fixtureManager struct {
-	t           *testing.T
-	root        string
-	states      runtimeStates
-	calls       []managerRequest
-	offline     bool
-	delayAction string
+	t                *testing.T
+	root             string
+	states           runtimeStates
+	calls            []managerRequest
+	offline          bool
+	delayAction      string
+	expiredOnRestart bool
 }
 
 func (f *fixtureManager) call(_ context.Context, r managerRequest) (runtimeStates, error) {
@@ -41,6 +42,9 @@ func (f *fixtureManager) call(_ context.Context, r managerRequest) (runtimeState
 	f.calls = append(f.calls, r)
 	if r.Action == f.delayAction {
 		time.Sleep(time.Second)
+	}
+	if f.expiredOnRestart && r.Action == "restart" {
+		return nil, fail(http.StatusGone, "临时空间已到期")
 	}
 	if f.offline {
 		return nil, fail(503, "unavailable")
@@ -277,17 +281,24 @@ func TestWorkspaceCreationWaitDoesNotConsumeTTL(t *testing.T) {
 }
 
 func TestWorkspaceExpiresWhileManagerBusy(t *testing.T) {
-	for _, action := range []string{"restart", "list"} {
+	for _, action := range []string{"restart", "list", "restart expired"} {
 		t.Run(action, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s, f := workspaceServer(t)
 				h := s.space("短期", 1)
 				time.Sleep(59 * time.Second)
-				f.delayAction = action
-				if action == "restart" {
-					s.call("POST", "workspaces/"+h.ID+"/restart", object{}, "", 410)
-				} else {
+				if action == "list" {
+					f.delayAction = action
 					must(t, s.reconcile(t.Context()))
+				} else {
+					f.delayAction = "restart"
+					f.expiredOnRestart = action == "restart expired"
+					s.call("POST", "workspaces/"+h.ID+"/restart", object{}, "", 410)
+				}
+				var failed int
+				must(t, s.db.QueryRow("SELECT count(*) FROM events WHERE kind='workspace' AND target=? AND owner='system' AND state='failed'", h.ID).Scan(&failed))
+				if failed != 0 {
+					t.Error("healthy manager was marked unavailable during cleanup")
 				}
 				list, err := s.workspaceHosts(t.Context())
 				must(t, err)

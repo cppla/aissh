@@ -266,7 +266,10 @@ func (m *dockerManager) network(ctx context.Context, id string, create bool) err
 		return fail(409, "同名网络不属于当前工作空间")
 	}
 	if !create {
-		return m.engine(ctx, "DELETE", "/networks/"+n.ID, nil, nil)
+		err = m.engine(ctx, "DELETE", "/networks/"+n.ID, nil, nil)
+		if !errors.Is(err, dockerMissing) {
+			return err
+		}
 	}
 	return nil
 }
@@ -336,8 +339,20 @@ func (m *dockerManager) provision(ctx context.Context, id, image string, s resou
 	}
 	// The entrypoint refuses to initialize secrets unless Docker mounted
 	// exactly this subdirectory. Never expose all channels on an old engine.
-	if err := secureFile(filepath.Join(dir, ".workspace"), []byte(id)); err != nil && !os.IsExist(err) {
-		return "", err
+	marker := filepath.Join(dir, ".workspace")
+	if err := secureFile(marker, []byte(id)); err != nil {
+		if !os.IsExist(err) {
+			return "", err
+		}
+		// A partial restore may leave a marker that the entrypoint rejects.
+		// Check it before removing an otherwise usable container.
+		info, err := os.Lstat(marker)
+		if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(id)) {
+			return "", fail(409, "工作空间通道标记异常，请检查备份")
+		}
+		if data, err := os.ReadFile(marker); err != nil || string(data) != id {
+			return "", fail(409, "工作空间通道标记不匹配，请检查备份")
+		}
 	}
 	// Keep the previous container until the image, network and channel are
 	// ready. Only container creation needs the old name to be released.

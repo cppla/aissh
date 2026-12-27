@@ -77,7 +77,14 @@ func TestTaskDecisionRollback(t *testing.T) {
 		}
 		checkPending()
 		if action == "approve" {
-			_, err := s.db.Exec("CREATE TEMP TRIGGER fail_approval BEFORE UPDATE OF state ON events WHEN NEW.kind='task' BEGIN SELECT RAISE(ABORT, 'storage offline'); END")
+			// An unreadable grant is not proof that the reviewer should reject it.
+			_, err := s.db.Exec("CREATE TEMP VIEW tokens AS SELECT id,name,'unreadable' AS hosts,auto,expires,revoked FROM main.tokens")
+			must(t, err)
+			s.call("POST", path, object{}, "", 500)
+			_, err = s.db.Exec("DROP VIEW temp.tokens")
+			must(t, err)
+			checkPending()
+			_, err = s.db.Exec("CREATE TEMP TRIGGER fail_approval BEFORE UPDATE OF state ON events WHEN NEW.kind='task' BEGIN SELECT RAISE(ABORT, 'storage offline'); END")
 			must(t, err)
 			s.call("POST", path, object{}, "", 500)
 			_, err = s.db.Exec("DROP TRIGGER fail_approval")
