@@ -33,6 +33,13 @@ type Host struct {
 	secret      credential
 	socket      string
 }
+
+// Keep web edit metadata out of the Host schema used by CLI and MCP.
+type hostRecord struct {
+	Host
+	Revision string `json:"revision,omitempty"`
+}
+
 type credential struct {
 	Secret     string `json:"secret"`
 	Passphrase string `json:"passphrase"`
@@ -138,16 +145,16 @@ func (h *Host) readIdentity(dir string) error {
 }
 func (a *App) host(id string) (Host, error) {
 	h, _, err := a.hostSnapshot(id)
-	return h, err
+	return h.Host, err
 }
 
 // Each SSH host save seals the credential with a fresh nonce, even on a
 // rename. The stored blob also identifies the exact revision we just read.
-func (a *App) hostSnapshot(id string) (Host, []byte, error) {
+func (a *App) hostSnapshot(id string) (hostRecord, []byte, error) {
 	if id == "cloud" && a.cloud != nil {
-		return *a.cloud, nil, nil
+		return hostRecord{Host: *a.cloud}, nil, nil
 	}
-	var h Host
+	var h hostRecord
 	var data, sec []byte
 	e := a.db.QueryRow("SELECT public,secret FROM hosts WHERE id=?", id).Scan(&data, &sec)
 	if e == sql.ErrNoRows {
@@ -179,10 +186,10 @@ func (a *App) hostSnapshot(id string) (Host, []byte, error) {
 	e = json.Unmarshal(plain, &h.secret)
 	return h, sec, e
 }
-func (a *App) hosts(ctx context.Context, u Actor) ([]Host, error) {
-	list := []Host{}
+func (a *App) hosts(ctx context.Context, u Actor) ([]hostRecord, error) {
+	list := []hostRecord{}
 	if a.cloud != nil && u.allows("cloud") {
-		list = append(list, *a.cloud)
+		list = append(list, hostRecord{Host: *a.cloud})
 	}
 	rows, e := a.db.QueryContext(ctx, "SELECT public FROM hosts ORDER BY name")
 	if e != nil {
@@ -191,12 +198,15 @@ func (a *App) hosts(ctx context.Context, u Actor) ([]Host, error) {
 	defer rows.Close()
 	for rows.Next() {
 		var b []byte
-		var h Host
+		var h hostRecord
 		if e = rows.Scan(&b); e != nil {
 			return nil, e
 		}
 		if e = json.Unmarshal(b, &h); e != nil {
 			return nil, e
+		}
+		if !u.Admin {
+			h.Revision = ""
 		}
 		if u.allows(h.ID) && (u.Admin || h.Workspace == nil || !h.Workspace.expired() && h.Workspace.State != "deleting") {
 			list = append(list, h)
@@ -321,8 +331,10 @@ func (a *App) loginSSH(ctx context.Context, u Actor, h Host, parent int64) (*ssh
 }
 func (a *App) saveHost(w http.ResponseWriter, r *http.Request, u Actor) error {
 	var in struct {
-		Host
+		hostRecord
 		credential
+		// Older clients omit this. An empty string identifies a pre-revision row.
+		BaseRevision *string `json:"baseRevision"`
 	}
 	if e := decode(w, r, &in); e != nil {
 		return e
@@ -362,6 +374,9 @@ func (a *App) saveHost(w http.ResponseWriter, r *http.Request, u Actor) error {
 		if e != nil {
 			return e
 		}
+		if in.BaseRevision != nil && *in.BaseRevision != old.Revision {
+			return fail(409, "这台主机已被修改，本次编辑未保存。请重新打开主机，核对后再编辑。")
+		}
 		if h.ID == "cloud" || h.Address != old.Address || h.Port != old.Port || h.Fingerprint != old.Fingerprint || h.User != old.User {
 			return fail(400, "不能替换授权目标，请新增主机")
 		}
@@ -381,6 +396,8 @@ func (a *App) saveHost(w http.ResponseWriter, r *http.Request, u Actor) error {
 		return e
 	}
 	c.Close()
+	// An independent public revision also changes on a credential-only save.
+	record := hostRecord{Host: h, Revision: randomID(12)}
 	data := a.seal("host:"+h.ID, jsonBytes(h.secret))
 	// Authentication may take seconds. Do not hold a SQLite transaction
 	// across the network request or overwrite a concurrent change.
@@ -391,9 +408,9 @@ func (a *App) saveHost(w http.ResponseWriter, r *http.Request, u Actor) error {
 	defer tx.Rollback()
 	var result sql.Result
 	if action == "添加主机" {
-		result, e = tx.Exec("INSERT INTO hosts(id,name,public,secret) VALUES(?,?,?,?)", h.ID, h.Name, jsonBytes(h), data)
+		result, e = tx.Exec("INSERT INTO hosts(id,name,public,secret) VALUES(?,?,?,?)", h.ID, h.Name, jsonBytes(record), data)
 	} else {
-		result, e = tx.Exec("UPDATE hosts SET name=?,public=?,secret=? WHERE id=? AND secret=?", h.Name, jsonBytes(h), data, h.ID, previous)
+		result, e = tx.Exec("UPDATE hosts SET name=?,public=?,secret=? WHERE id=? AND secret=?", h.Name, jsonBytes(record), data, h.ID, previous)
 	}
 	if e != nil {
 		if strings.Contains(e.Error(), "UNIQUE") {
@@ -412,7 +429,7 @@ func (a *App) saveHost(w http.ResponseWriter, r *http.Request, u Actor) error {
 	if e = tx.Commit(); e != nil {
 		return e
 	}
-	return reply(w, h)
+	return reply(w, record)
 }
 func (a *App) removeHost(w http.ResponseWriter, r *http.Request, u Actor) error {
 	if workspaceID.MatchString(r.PathValue("id")) {
@@ -421,7 +438,8 @@ func (a *App) removeHost(w http.ResponseWriter, r *http.Request, u Actor) error 
 	// The new Web confirmation explicitly includes withdrawing AI access.
 	// Older clients delete only the credentials and retain task history access.
 	var in struct {
-		RevokeGrants bool `json:"revokeGrants"`
+		RevokeGrants bool    `json:"revokeGrants"`
+		BaseRevision *string `json:"baseRevision"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := decode(w, r, &in); err != nil {
@@ -430,12 +448,16 @@ func (a *App) removeHost(w http.ResponseWriter, r *http.Request, u Actor) error 
 	}
 	unlock := lockUntilReply(&a.tasksMu)
 	defer unlock()
-	h, e := a.host(r.PathValue("id"))
+	snapshot, previous, e := a.hostSnapshot(r.PathValue("id"))
 	if e != nil {
 		return e
 	}
+	h := snapshot.Host
 	if h.ID == "cloud" {
 		return fail(400, "内置 CloudShell 不能删除")
+	}
+	if in.BaseRevision != nil && *in.BaseRevision != snapshot.Revision {
+		return fail(409, "这台主机已被修改，未执行删除。请重新打开主机并核对。")
 	}
 	tx, e := a.db.Begin()
 	if e != nil {
@@ -449,8 +471,15 @@ func (a *App) removeHost(w http.ResponseWriter, r *http.Request, u Actor) error 
 	if active > 0 {
 		return fail(409, "请先关闭终端并结束此主机的待处理任务")
 	}
-	if _, e = tx.Exec("DELETE FROM hosts WHERE id=?", h.ID); e != nil {
+	// A save may have committed between reading the host and opening the transaction.
+	result, e := tx.Exec("DELETE FROM hosts WHERE id=? AND secret=?", h.ID, previous)
+	if e != nil {
 		return e
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return fail(409, "主机已被修改或移除，请刷新后重试")
 	}
 	detail := "删除主机"
 	if in.RevokeGrants {
