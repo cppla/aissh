@@ -71,6 +71,71 @@ func TestCLIRunRequest(t *testing.T) {
 	}
 }
 
+func TestLostTaskResponseCanBeRetriedOnce(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	host, logins := sshFixture(t)
+	host.ID = "cloud"
+	s.cloud = &host
+	g := s.grant(host.ID, true)
+	var requests atomic.Int32
+	p := cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+		// Drop the response only after the real handler committed the task.
+		if requests.Add(1) == 1 {
+			rec := httptest.NewRecorder()
+			s.handler.ServeHTTP(rec, r)
+			if rec.Code != http.StatusOK {
+				t.Errorf("first submission returned %d", rec.Code)
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		s.handler.ServeHTTP(w, r)
+	})
+	p.Token = g.Token
+	spec := TaskSpec{Target: host.ID, Command: "fixture"}
+	_, err := p.run(t.Context(), spec)
+	s.jobs.Wait()
+	var id int64
+	var key string
+	must(t, s.db.QueryRow("SELECT id,nonce FROM events WHERE kind='task'").Scan(&id, &key))
+	if err == nil || key == "" || !strings.Contains(err.Error(), "-key "+key) ||
+		!strings.Contains(err.Error(), "aissh tasks") || strings.Contains(err.Error(), g.Token) ||
+		strings.Contains(err.Error(), spec.Command) || requests.Load() != 1 {
+		t.Fatalf("lost request needs an actionable retry hint without an automatic resubmission: %v", err)
+	}
+	spec.RequestID = key
+	v, err := p.run(t.Context(), spec)
+	must(t, err)
+	s.jobs.Wait()
+	if v.ID != id || v.State != "failed" || v.Code == nil || *v.Code != 7 || logins.Load() != 1 || requests.Load() != 2 {
+		t.Fatalf("retry did not recover the one original execution: %+v, logins=%d", v, logins.Load())
+	}
+}
+
+func TestTaskSubmissionResponseValidation(t *testing.T) {
+	for _, body := range []string{"", "null", "{}", `{"id":0}`, `{"id":1,"kind":"task","state":"pending","target":"other"}`} {
+		p := cliServer(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, body) })
+		p.via = "MCP"
+		spec := TaskSpec{Target: "cloud", Command: "pwd"}
+		if v, err := p.run(t.Context(), spec); err == nil || !strings.Contains(err.Error(), "list_tasks") ||
+			!strings.Contains(err.Error(), "request_id=") || v.ID != 0 {
+			t.Errorf("unexpected result for %q: %+v, %v", body, v, err)
+		}
+		spec.RequestID = "user-provided-value"
+		if _, err := p.run(t.Context(), spec); err == nil || strings.Contains(err.Error(), spec.RequestID) {
+			t.Errorf("caller-supplied key should not be echoed: %v", err)
+		}
+	}
+	p := cliServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, `{"error":"未授权"}`)
+	})
+	if _, err := p.run(t.Context(), TaskSpec{Target: "cloud", Command: "pwd"}); err == nil || err.Error() != "未授权" {
+		t.Errorf("definitive denial should not suggest a retry: %v", err)
+	}
+}
+
 func TestCLIProfileSources(t *testing.T) {
 	t.Setenv("AISSH_URL", "")
 	t.Setenv("AISSH_TOKEN", "")
@@ -137,6 +202,15 @@ func TestCLITaskListPreservesID(t *testing.T) {
 	}
 	if b, err := json.Marshal(out); err != nil || string(b) != body {
 		t.Errorf("task list = %s, error = %v", b, err)
+	}
+}
+
+func TestCLITaskRejectsWrongID(t *testing.T) {
+	p := cliServer(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `{"id":2}`) })
+	for _, cancel := range []bool{false, true} {
+		if v, err := p.task(t.Context(), 1, cancel); err == nil || v.ID != 0 {
+			t.Errorf("accepted unrelated task (cancel=%v): %+v", cancel, v)
+		}
 	}
 }
 

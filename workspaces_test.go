@@ -284,6 +284,43 @@ func TestWorkspaceReconcileAfterServiceRestart(t *testing.T) {
 	}
 }
 
+func TestStandaloneResumeUncommittedCreation(t *testing.T) {
+	s, f := workspaceServer(t)
+	s.standalone = true
+	known := s.space("existing", 0)
+	delete(f.states, known.ID)
+	// Web committed the request but the supervisor stopped before committing
+	// the identity. Preserve the exact original deadline, ID and resources.
+	in := workspaceInput{Name: "resume", Mode: "temporary", TTL: 50, Memory: 1024, CPU: 2, Network: true}
+	h, err := in.host()
+	must(t, err)
+	_, err = s.db.Exec("INSERT INTO hosts(id,name,public,secret) VALUES(?,?,?,X'')", h.ID, h.Name, jsonBytes(h))
+	must(t, err)
+	f.calls = nil
+	for range 2 {
+		must(t, s.reconcile(t.Context()))
+	}
+	recovered, err := s.workspaceHost(h.ID)
+	must(t, err)
+	if recovered.Workspace.State != "running" || recovered.Fingerprint == "" ||
+		recovered.Workspace.resources != h.Workspace.resources || recovered.Workspace.Created != h.Workspace.Created {
+		t.Fatal("creation was not resumed with its original parameters")
+	}
+	if len(f.calls) != 3 || f.calls[1].Action != "create" || f.calls[1].ID != h.ID || *f.calls[1].Spec != h.Workspace.resources {
+		t.Fatalf("unexpected recovery requests: %+v", f.calls)
+	}
+	missing, err := s.workspaceHost(known.ID)
+	must(t, err)
+	if missing.Workspace.State != "missing" || missing.Fingerprint != known.Fingerprint {
+		t.Fatal("an existing workspace was silently recreated")
+	}
+	var logged int
+	must(t, s.db.QueryRow("SELECT count(*) FROM events WHERE target=? AND owner='system' AND kind='workspace' AND state='success'", h.ID).Scan(&logged))
+	if logged != 1 {
+		t.Fatalf("expected one audited recovery, got %d", logged)
+	}
+}
+
 func TestWorkspaceValidationAndRollback(t *testing.T) {
 	s, f := workspaceServer(t)
 	s.call("POST", "workspaces/cloud/restart", object{}, "", 404)

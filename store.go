@@ -89,6 +89,15 @@ func (a *App) open(scope string, b []byte) ([]byte, error) {
 	return a.vault.Open(nil, nil, b, []byte(scope))
 }
 
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
+
 func secureFile(path string, data []byte) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {

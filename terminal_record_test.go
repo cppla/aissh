@@ -52,6 +52,43 @@ func TestTerminalCommandAuditSequence(t *testing.T) {
 	}
 }
 
+func TestLongBashHistoryAcrossPackets(t *testing.T) {
+	const prefix = "\x1b]777;long;"
+	marker := func(cmd string) string {
+		return prefix + "start;" + base64.StdEncoding.EncodeToString([]byte("  27  "+cmd)) + "\a"
+	}
+	for _, size := range []int{100 << 10, 256 << 10, 300 << 10} {
+		for _, split := range []int{32768, 1 << 20} {
+			s := testServer(t)
+			u := Actor{ID: "admin", Admin: true}
+			a := streamAudit{a: s.App, u: u, id: 42, prefix: []byte(prefix)}
+			cmd := strings.Repeat("x", size)
+			raw := []byte("ok" + marker(cmd) + "one" + prefix + "end;7\a" +
+				marker("pwd") + "two" + prefix + "end;0\a")
+			var live bytes.Buffer
+			for len(raw) > 0 {
+				n := min(len(raw), split)
+				out, err := a.feed(raw[:n])
+				must(t, err)
+				live.Write(out)
+				raw = raw[n:]
+			}
+			if live.String() != "okonetwo" || string(a.frame) != live.String() {
+				t.Fatalf("marker appeared in terminal or replay, command %d, chunk %d, output %d", size, split, live.Len())
+			}
+			events, err := s.events(u, "command", "", "", "", 0)
+			must(t, err)
+			if len(events) != 2 || events[0].Detail != "pwd" || events[0].State != "success" ||
+				events[1].Code == nil || *events[1].Code != 7 || events[1].Parent != 42 {
+				t.Fatalf("lost command or status for %d bytes in chunks of %d", size, split)
+			}
+			if size <= 256<<10 && events[1].Detail != cmd || size > 256<<10 && !strings.Contains(events[1].Detail, "已省略") {
+				t.Fatalf("wrong command detail for %d bytes in chunks of %d", size, split)
+			}
+		}
+	}
+}
+
 func TestTerminalRecordingLimit(t *testing.T) {
 	const limit = 8 << 20
 	for _, tc := range []struct {

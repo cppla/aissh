@@ -87,9 +87,9 @@ func (p profile) request(ctx context.Context, path string, in, out any) error {
 	if resp.StatusCode != 200 {
 		var j struct{ Error string }
 		if d.Decode(&j) == nil && j.Error != "" {
-			return errors.New(j.Error)
+			return fail(resp.StatusCode, j.Error)
 		}
-		return fmt.Errorf("AiSSH HTTP %d", resp.StatusCode)
+		return fail(resp.StatusCode, fmt.Sprintf("AiSSH HTTP %d", resp.StatusCode))
 	}
 	// Decode into the supplied pointer, retaining a top-level null as nil.
 	if e = d.Decode(&out); e != nil {
@@ -111,11 +111,35 @@ func (p profile) hosts(ctx context.Context) ([]Host, error) {
 }
 func (p profile) run(ctx context.Context, input TaskSpec) (Event, error) {
 	var v Event
-	if input.RequestID == "" {
+	generated := input.RequestID == ""
+	if generated {
 		input.RequestID = randomID(16)
 	}
-	e := p.request(ctx, "tasks", input, &v)
-	return v, e
+	err := p.request(ctx, "tasks", input, &v)
+	if err == nil {
+		if v.ID > 0 && v.Kind == "task" && v.Target == input.Target && v.State != "" {
+			return v, nil
+		}
+		err = errors.New("AiSSH 返回的任务信息不完整或目标不符")
+	}
+	var api apiError
+	if errors.As(err, &api) && api.status >= 400 && api.status < 500 && api.status != http.StatusRequestTimeout {
+		return Event{}, err
+	}
+	// The server may already have executed the command. Never replay it
+	// automatically or echo an arbitrary caller-provided key.
+	list, key := "aissh tasks", "-key"
+	if p.via == "MCP" {
+		list, key = "list_tasks", "request_id"
+	}
+	if generated {
+		if p.via == "MCP" {
+			key += "=" + strconv.Quote(input.RequestID)
+		} else {
+			key += " " + input.RequestID
+		}
+	}
+	return Event{}, fmt.Errorf("无法确认任务是否已提交（%w）。请先用 %s 核对，重试同一任务时沿用 %s", err, list, key)
 }
 func (p profile) task(ctx context.Context, id int64, cancel bool) (Event, error) {
 	var v Event
@@ -129,6 +153,9 @@ func (p profile) task(ctx context.Context, id int64, cancel bool) (Event, error)
 		in = struct{}{}
 	}
 	e := p.request(ctx, path, in, &v)
+	if e == nil && v.ID != id {
+		return Event{}, errors.New("AiSSH 返回的任务编号不符")
+	}
 	return v, e
 }
 func profilePath() (string, error) {

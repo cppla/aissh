@@ -80,6 +80,11 @@ func checkMountInfo(mounts string) error {
 			if strings.HasPrefix(fs, "tmpfs ") || strings.HasPrefix(fs, "ramfs ") {
 				return errors.New("/config 不能使用临时文件系统，请挂载持久目录")
 			}
+			if strings.HasPrefix(fs, "fakeowner ") {
+				// Web and SSH can still be used. Do not discard an existing
+				// installation or weaken CloudShell's filesystem restrictions.
+				log.Print("检测到 Docker Desktop 共享目录 fakeowner，CloudShell 可能无法读写工作文件。Mac 本地试用可用 -v aissh-config:/config，已有数据请先完整迁移")
+			}
 		case "/ssl":
 			ssl = strings.Contains(","+fields[5]+",", ",ro,")
 		}

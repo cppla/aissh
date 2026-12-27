@@ -446,6 +446,29 @@ func (a *App) reconcile(ctx context.Context) error {
 	}
 	for _, h := range pending {
 		state := states[h.ID]
+		// Only the single-container supervisor checks for orphaned homes
+		// before serving requests. Resume a saved intent that never obtained
+		// an identity, without recreating a previously usable space.
+		if a.standalone && state == "" && h.Workspace.State == "creating" && h.Fingerprint == "" {
+			if a.cleanupIfDue(ctx, h) {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			system := Actor{ID: "system", Name: "系统", Source: "CloudShell"}
+			event, err := a.event(system, "workspace", h, "恢复未完成的 CloudShell 创建", "running", 0)
+			if err != nil {
+				return err
+			}
+			if err = a.changeWorkspace(&h, "create"); err != nil {
+				return errors.Join(err, a.finish(event, "failed", message(err), nil, nil))
+			}
+			if err = a.finish(event, "success", "", nil, nil); err != nil {
+				return err
+			}
+			continue
+		}
 		if state == "" {
 			state = "missing"
 		}

@@ -113,6 +113,14 @@ def check_admin(base, tmp):
     origin = "https://127.0.0.1:8444"
     initial, changed = secrets.token_urlsafe(22), secrets.token_urlsafe(22)
     for first in (True, False):
+        # Reproduce both first-boot crash points in the disposable mount.
+        # Before commit, only staging data exists. After commit, the home
+        # still needs its final rename and the original identity must survive.
+        docker("run", "--rm", "--network", "none", "-v", FIXTURE + ":/site",
+               "--entrypoint", "sh", IMAGE, "-ec", "cd /site/admin; " + (
+                   "mkdir -p private/.creating-cloud workspaces/.creating-cloud; "
+                   "echo partial > private/.creating-cloud/host" if first else
+                   "mv workspaces/cloud workspaces/.creating-cloud"))
         # Docker receives the value via its environment, not the command line.
         subprocess.run(["docker", "run", "-d", "--name", NAME, "--hostname", "aissh",
                         "--read-only", "--tmpfs", "/run:rw,noexec,nosuid,nodev,size=128m,mode=755",
@@ -131,6 +139,13 @@ def check_admin(base, tmp):
             api("login", {"username": "root", "password": initial}, expected=401)
         api("login", {"username": "root", "password": password})
         assert api("session")["username"] == "root"
+        fingerprint = next(h["fingerprint"] for h in api("hosts") if h["id"] == "cloud")
+        if first:
+            original = fingerprint
+        else:
+            assert fingerprint == original
+        docker("exec", NAME, "sh", "-ec", "test ! -e /config/private/.creating-cloud; "
+               "test ! -e /config/workspaces/.creating-cloud; test -s /config/workspaces/cloud/.bashrc")
         assert command("cloud", 'test -z "${PASSWORD+x}" && echo "$USER-$(id -u)"') == "ws0-20000"
         if first:
             api("password", {"current": initial, "password": changed})
@@ -345,8 +360,7 @@ done; echo isolated""") == "isolated"
     assert any(v.get("command") == "printf cli-ok" and v["source"] == "CLI" for v in lines)
     assert any(v.get("command") == "printf mcp-ok" and v["source"] == "MCP" and v["state"] == "success" for v in lines)
     assert any(v["id"] == once["id"] and v["state"] == "interrupted" for v in lines)
-    sequences = {v["seq"] for v in lines}
-    assert sequences == set(range(1, max(sequences) + 1))
+    assert [v["seq"] for v in lines] == list(range(1, len(lines) + 1))
     assert any(v.get("target") == b and v["owner"] == "system" for v in lines)
     print("Expiry, cleanup, audit sequencing, target hostname, command and redaction passed.", flush=True)
 

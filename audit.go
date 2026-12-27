@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -96,6 +97,7 @@ func (a *App) auditBatch() ([]auditLine, error) {
 	}
 	defer rows.Close()
 	var lines []auditLine
+	var textBytes int
 	for rows.Next() {
 		var l auditLine
 		var ts int64
@@ -104,6 +106,11 @@ func (a *App) auditBatch() ([]auditLine, error) {
 			return nil, err
 		}
 		l.Time = time.UnixMilli(ts).Format(time.RFC3339Nano)
+		// The shell reports its capabilities after the terminal opens.
+		// Keep the opening record stable even if the writer is retrying.
+		if l.Kind == "terminal" && l.State == "running" {
+			l.Detail = strings.TrimSuffix(l.Detail, bashReadySuffix)
+		}
 		l.Detail = redact(l.Detail)
 		l.Actor = redact(l.Actor)
 		l.Host = redact(l.Host)
@@ -111,6 +118,12 @@ func (a *App) auditBatch() ([]auditLine, error) {
 			l.Command, l.Detail = l.Detail, ""
 		}
 		lines = append(lines, l)
+		// A backlog of large pasted commands must not cause the writer to
+		// buffer hundreds of MiB of escaped JSON and matching file data.
+		textBytes += len(l.Command) + len(l.Detail)
+		if textBytes >= 512<<10 {
+			break
+		}
 	}
 	return lines, rows.Err()
 }
@@ -131,24 +144,18 @@ func appendAudit(f *os.File, lines []auditLine) error {
 		return err
 	}
 	end := info.Size()
-	var last [1]byte
-	if end > 0 {
-		if _, err := f.ReadAt(last[:], end-1); err != nil {
-			return err
-		}
-	}
-	if end == 0 || last[0] == '\n' {
+	if end == 0 || len(lines) == 0 {
 		return encodeAudit(f, lines)
 	}
 
-	// A short write may have left a partial JSON object, even mid-rune.
-	// Resume only when the file ends with an exact prefix of this batch
-	// starting on a line boundary. Never truncate existing audit data.
+	// A crash can leave a partial line, complete lines or even the entire
+	// batch on disk before SQLite acknowledges it. Compare only a bounded
+	// tail, including the preceding LF to verify the first line boundary.
 	var pending bytes.Buffer
 	if err := encodeAudit(&pending, lines); err != nil {
 		return err
 	}
-	offset := max(int64(0), end-int64(pending.Len()))
+	offset := max(int64(0), end-int64(pending.Len())-1)
 	tail := make([]byte, end-offset)
 	if _, err := f.ReadAt(tail, offset); err != nil {
 		return err
@@ -156,14 +163,17 @@ func appendAudit(f *os.File, lines []auditLine) error {
 	atLineStart := offset == 0
 	for i, b := range tail {
 		if atLineStart && bytes.HasPrefix(pending.Bytes(), tail[i:]) {
-			_, err = f.Write(pending.Bytes()[len(tail)-i:])
+			pending.Next(len(tail) - i)
+			_, err = pending.WriteTo(f)
 			return err
 		}
 		atLineStart = b == '\n'
 	}
 	// An unrelated unterminated line must not consume the next record.
-	if _, err := f.WriteString("\n"); err != nil {
-		return err
+	if !atLineStart {
+		if _, err := f.WriteString("\n"); err != nil {
+			return err
+		}
 	}
 	_, err = pending.WriteTo(f)
 	return err
@@ -193,8 +203,10 @@ func (a *App) flushAudit(dir string) (int, error) {
 		if e != nil {
 			return start, e
 		}
-		// A blocked rotation must not replay the previous day on each retry.
-		// A crash between sync and delete can still duplicate a sequence.
+		// The directory entry for a new day must be durable as well.
+		if err = syncDir(dir); err != nil {
+			return start, err
+		}
 		if _, err = a.db.Exec("DELETE FROM audit_pending WHERE seq<=?", lines[end-1].Sequence); err != nil {
 			return start, err
 		}
@@ -222,14 +234,14 @@ func (a *App) auditWriter(dir string) (func(), error) {
 				warn = time.Now()
 				log.Printf("审计日志写入失败，记录保留在数据库中等待重试: %v", e)
 			}
-			if n == 128 && e == nil {
+			if n > 0 && e == nil {
 				continue
 			}
 			select {
 			case <-ctx.Done():
 				for {
 					n, e := a.flushAudit(dir)
-					if e != nil || n < 128 {
+					if e != nil || n == 0 {
 						return
 					}
 				}

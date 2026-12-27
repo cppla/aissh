@@ -55,11 +55,20 @@ type streamAudit struct {
 	prefix, carry, frame   []byte
 	total                  int
 	truncated, tracked     bool
+	skippingMarker         bool
 	partialLine, savedLine bool
 	escape                 []byte
 }
 
 var historyLine = regexp.MustCompile(`^[ \t]*[0-9]+[ *][ \t]*`)
+
+const (
+	bashReadySuffix = " · Bash 命令"
+	maxCommandBytes = 256 << 10
+	// Leave room for the Bash history index before base64 encoding.
+	maxMarkerBytes = len("start;") + (maxCommandBytes+64+2)/3*4
+	omittedCommand = "# 交互命令超过 256 KiB，原文已省略 ••••••"
+)
 
 func (s *streamAudit) mark(data []byte) error {
 	kind, value, ok := strings.Cut(string(data), ";")
@@ -71,18 +80,24 @@ func (s *streamAudit) mark(data []byte) error {
 		if s.tracked || value != "bash" {
 			return nil
 		}
-		if _, err := s.a.db.Exec("UPDATE events SET detail=detail||' · Bash 命令' WHERE id=?", s.id); err != nil {
+		if _, err := s.a.db.Exec("UPDATE events SET detail=detail||? WHERE id=?", bashReadySuffix, s.id); err != nil {
 			return err
 		}
 		s.tracked = true
 	case "start":
-		b, e := base64.StdEncoding.DecodeString(value)
-		if e != nil {
-			return nil
-		}
-		cmd := strings.TrimSpace(historyLine.ReplaceAllString(string(b), ""))
-		if cmd == "" {
-			return nil
+		cmd := omittedCommand
+		if len(data) <= maxMarkerBytes {
+			b, e := base64.StdEncoding.DecodeString(value)
+			if e != nil {
+				return nil
+			}
+			line := strings.TrimSpace(historyLine.ReplaceAllString(string(b), ""))
+			if line == "" {
+				return nil
+			}
+			if len(line) <= maxCommandBytes {
+				cmd = line
+			}
 		}
 		if s.current != 0 {
 			if e := s.a.finish(s.current, "interrupted", "未收到退出码", nil, nil); e != nil {
@@ -159,6 +174,17 @@ func (s *streamAudit) trackLine(chunk []byte) {
 // Extract markers across arbitrary SSH packet boundaries. The rest is binary
 // terminal output (including ANSI sequences), never HTML. A nil packet marks EOF.
 func (s *streamAudit) feed(data []byte) ([]byte, error) {
+	if s.skippingMarker {
+		end := bytes.IndexByte(data, 7)
+		if end < 0 {
+			if data == nil {
+				s.skippingMarker = false
+			}
+			return nil, nil
+		}
+		s.skippingMarker = false
+		data = data[end+1:]
+	}
 	b := append(s.carry, data...)
 	s.carry = nil
 	var out []byte
@@ -197,10 +223,15 @@ func (s *streamAudit) feed(data []byte) ([]byte, error) {
 		b = b[i:]
 		j := bytes.IndexByte(b, 7)
 		if j < 0 {
-			if len(b) > 128*1024 {
-				emit(b)
-			} else {
+			if len(b)-len(s.prefix) <= maxMarkerBytes {
 				s.carry = b
+			} else {
+				// Keep a status record, but never emit an oversized control
+				// sequence into the terminal or buffer its remaining packets.
+				if err := s.mark(b[len(s.prefix):]); err != nil {
+					return nil, err
+				}
+				s.skippingMarker = true
 			}
 			break
 		}

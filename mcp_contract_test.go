@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,7 +37,16 @@ func TestMCPContract(t *testing.T) {
 	must(t, json.Unmarshal(s.call("POST", "tokens", object{
 		"name": "MCP test", "days": 1, "hosts": []string{cloud.ID, space.ID},
 	}, "", 200), &g))
-	api := httptest.NewServer(s.handler)
+	var loseNext atomic.Bool
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" && r.URL.Path == "/api/tasks" && loseNext.Swap(false) {
+			s.handler.ServeHTTP(httptest.NewRecorder(), r)
+			// A successful HTTP status with an interrupted JSON response.
+			fmt.Fprint(w, `{"id":`)
+			return
+		}
+		s.handler.ServeHTTP(w, r)
+	}))
 	defer api.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -111,7 +122,16 @@ func TestMCPContract(t *testing.T) {
 		t.Fatalf("unexpected cancellation: %+v", canceled)
 	}
 	var job, result Event
-	call("run_command", object{"target": cloud.ID, "command": "fixture"}, &job)
+	loseNext.Store(true)
+	args = object{"target": cloud.ID, "command": "fixture"}
+	hint := call("run_command", args, nil)
+	var key string
+	must(t, s.db.QueryRow("SELECT nonce FROM events WHERE target=? AND kind='task'", cloud.ID).Scan(&key))
+	if key == "" || !strings.Contains(hint, "request_id="+strconv.Quote(key)) || !strings.Contains(hint, "list_tasks") {
+		t.Fatalf("missing MCP recovery instructions: %q", hint)
+	}
+	args["request_id"] = key
+	call("run_command", args, &job)
 	if job.State != "pending" || job.Timeout != 900 || logins.Load() != 0 {
 		t.Fatalf("expected approval before execution: %+v", job)
 	}

@@ -105,6 +105,28 @@ func TestAuditShutdownFlushAndRecovery(t *testing.T) {
 	}
 }
 
+func TestAuditLargeCommandBacklog(t *testing.T) {
+	s := testServer(t)
+	dir := t.TempDir()
+	cmd := strings.Repeat("<", 256<<10)
+	for range 3 {
+		must(t, s.record(Actor{ID: "admin"}, "command", Host{}, cmd, "success", 0))
+	}
+	batch, err := s.auditBatch()
+	must(t, err)
+	if len(batch) != 2 {
+		t.Fatalf("large commands were not split into smaller batches: %d", len(batch))
+	}
+	drain, err := s.auditWriter(dir)
+	must(t, err)
+	drain()
+	var pending int
+	must(t, s.db.QueryRow("SELECT count(*) FROM audit_pending").Scan(&pending))
+	if pending != 0 {
+		t.Fatalf("shutdown left %d records in the queue", pending)
+	}
+}
+
 func TestAuditRotationRetry(t *testing.T) {
 	s := testServer(t)
 	dir := t.TempDir()
@@ -193,6 +215,66 @@ func TestAuditRestartAfterPartialWrite(t *testing.T) {
 	}
 }
 
+func TestAuditRetryAfterLostAcknowledgement(t *testing.T) {
+	s := testServer(t)
+	dir := t.TempDir()
+	u := Actor{ID: "admin", Name: "test", Source: "Web"}
+	h := Host{ID: "cloud"}
+	must(t, s.record(u, "login", Host{}, "登录工作台", "success", 0))
+	_, err := s.flushAudit(dir)
+	must(t, err)
+	id, err := s.event(u, "terminal", h, "终端回放", "running", 0)
+	must(t, err)
+	// The file is durable, but the SQLite acknowledgement fails. Another
+	// event and the terminal's Bash readiness can arrive before the retry.
+	_, err = s.db.Exec(`CREATE TEMP TRIGGER hold_audit BEFORE DELETE ON audit_pending
+ BEGIN SELECT RAISE(ABORT, 'hold queue'); END`)
+	must(t, err)
+	retry := func() {
+		t.Helper()
+		if n, err := s.flushAudit(dir); err == nil || n != 0 || !strings.Contains(err.Error(), "hold queue") {
+			t.Fatalf("expected blocked acknowledgement, got %d, %v", n, err)
+		}
+	}
+	retry()
+	retry()
+	stream := streamAudit{a: s.App, id: id}
+	must(t, stream.mark([]byte("ready;bash")))
+	must(t, s.record(u, "command", h, "echo "+strings.Repeat("好", 4096), "success", id))
+	retry()
+	must(t, s.finish(id, "success", "", nil, nil))
+	_, err = s.db.Exec("DROP TRIGGER hold_audit")
+	must(t, err)
+	n, err := s.flushAudit(dir)
+	must(t, err)
+	if n != 3 {
+		t.Fatalf("acknowledged %d changes, want 3", n)
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "audit-*.jsonl"))
+	must(t, err)
+	var records []auditLine
+	for _, path := range files {
+		data, err := os.ReadFile(path)
+		must(t, err)
+		for _, raw := range bytes.Split(bytes.TrimSuffix(data, []byte("\n")), []byte("\n")) {
+			var line auditLine
+			must(t, json.Unmarshal(raw, &line))
+			records = append(records, line)
+		}
+	}
+	if len(records) != 4 {
+		t.Fatalf("got %d lines for 4 changes", len(records))
+	}
+	for i, line := range records {
+		if line.Sequence != int64(i+1) {
+			t.Fatalf("line %d has sequence %d", i, line.Sequence)
+		}
+	}
+	if records[1].State != "running" || !strings.HasSuffix(records[3].Detail, "Bash 命令") || records[2].Parent != id {
+		t.Fatal("lost terminal metadata or command association")
+	}
+}
+
 func TestAuditAppendPreservesEarlierRecords(t *testing.T) {
 	previous := `{"seq":1,"detail":"` + strings.Repeat("x", 1024) + `"}`
 	rows := []auditLine{{Sequence: 2, Kind: "login"}, {Sequence: 3, Kind: "host"}}
@@ -200,9 +282,12 @@ func TestAuditAppendPreservesEarlierRecords(t *testing.T) {
 	must(t, encodeAudit(&pending, rows))
 	want := previous + "\n" + pending.String()
 	for _, prefix := range []string{
-		previous,            // Existing unrelated record without its final LF.
+		previous,        // Existing unrelated record without its final LF.
+		previous + "\n", // No replay.
+		want[:len(previous)+2+bytes.IndexByte(pending.Bytes(), '\n')], // First record already durable.
 		want[:len(want)-10], // One pending record and part of the next.
 		want[:len(want)-1],  // Only the final LF is missing.
+		want,                // Whole batch durable, acknowledgement missing.
 	} {
 		path := filepath.Join(t.TempDir(), "audit.jsonl")
 		must(t, os.WriteFile(path, []byte(prefix), 0600))

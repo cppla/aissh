@@ -16,6 +16,7 @@ import (
 	"sync"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/unix"
 )
 
 // The supervisor has a fixed account pool. Only validated IDs select paths.
@@ -51,15 +52,6 @@ func (s *localSpace) valid(id string) bool {
 	return workspaceID.MatchString(id) && s.Slot >= 1 && s.Slot <= maxWorkspaces
 }
 
-func syncSpaceDir(dir string) error {
-	f, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return f.Sync()
-}
-
 func (s *localSpace) saveState(dir string, active, deleting bool) error {
 	next := *s
 	next.Active, next.Deleting = active, deleting
@@ -77,7 +69,7 @@ func (s *localSpace) saveState(dir string, active, deleting bool) error {
 	}
 	// A failed write or rename leaves the previous state in effect.
 	s.Active, s.Deleting = active, deleting
-	return syncSpaceDir(dir)
+	return syncDir(dir)
 }
 
 func generateIdentity(path string) error {
@@ -92,28 +84,75 @@ func generateIdentity(path string) error {
 	return secureFile(path, pem.EncodeToMemory(block))
 }
 
-// An existing home without matching metadata must never be adopted, erased
-// or handed to another UID. Persist the identity, not the runtime socket.
-func (m *standaloneManager) create(s *localSpace) error {
-	if err := os.Mkdir(s.private(), 0700); err != nil {
-		if os.IsExist(err) {
-			return fail(409, "CloudShell 身份目录已存在，请核对备份")
+const (
+	creatingSpacePrefix = ".creating-"
+	retiredSpacePrefix  = ".retired-"
+)
+
+func creatingSpaceID(name string) (string, bool) {
+	id, ok := strings.CutPrefix(name, creatingSpacePrefix)
+	return id, ok && (id == "cloud" || workspaceID.MatchString(id))
+}
+
+// A home awaiting its first rename has never had a user session. Preserve
+// unexpected files from a partial restore rather than adopting or erasing them.
+func checkCreationDir(path string, home bool) error {
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		expected := name == ".bashrc"
+		if !home {
+			expected = name == "host" || name == "id" || name == "state.json" || strings.HasPrefix(name, "state.json.")
 		}
+		if !expected || !entry.Type().IsRegular() {
+			return fmt.Errorf("CloudShell 创建目录含有未知文件，请核对备份: %s", path)
+		}
+	}
+	return nil
+}
+
+func publishSpaceDir(from, to string) error {
+	err := unix.Renameat2(unix.AT_FDCWD, from, unix.AT_FDCWD, to, unix.RENAME_NOREPLACE)
+	if os.IsExist(err) {
+		return fail(409, "CloudShell 目录已存在，请核对备份")
+	}
+	return err
+}
+
+// Each rename stays inside its own parent directory. Publishing the identity
+// commits the creation. Its home must already be durable at that point.
+func (m *standaloneManager) create(s *localSpace) error {
+	stage := creatingSpacePrefix + s.ID
+	private, home := filepath.Join(privateDir, stage), filepath.Join(homesDir, stage)
+	for _, path := range []string{s.private(), s.home(), private, home} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			if err == nil {
+				return fail(409, "CloudShell 目录已存在，请核对备份")
+			}
+			return err
+		}
+	}
+	if err := os.Mkdir(private, 0700); err != nil {
 		return err
 	}
 	homeCreated := false
 	defer func() {
-		if m.spaces[s.ID] != s {
-			if homeCreated {
-				_ = os.RemoveAll(s.home())
-			}
-			_ = os.RemoveAll(s.private())
+		if m.spaces[s.ID] == s {
+			return
 		}
+		// Leave the staging identity for startup if cleanup is interrupted.
+		if homeCreated && (os.RemoveAll(home) != nil || syncDir(homesDir) != nil) {
+			return
+		}
+		_ = os.RemoveAll(private)
 	}()
-	if err := os.Mkdir(s.home(), 0700); err != nil {
-		if os.IsExist(err) {
-			return fail(409, "CloudShell 工作目录已存在，请核对备份")
-		}
+	if err := syncDir(privateDir); err != nil {
+		return err
+	}
+	if err := os.Mkdir(home, 0700); err != nil {
 		return err
 	}
 	homeCreated = true
@@ -121,28 +160,41 @@ func (m *standaloneManager) create(s *localSpace) error {
 	if err != nil {
 		return err
 	}
-	if err = secureFile(s.home()+"/.bashrc", rc); err != nil {
+	if err = secureFile(home+"/.bashrc", rc); err != nil {
 		return err
 	}
-	if err = os.Chown(s.home()+"/.bashrc", s.uid(), s.uid()); err != nil {
+	if err = os.Chown(home+"/.bashrc", s.uid(), s.uid()); err != nil {
 		return err
 	}
-	if err = os.Chown(s.home(), s.uid(), s.uid()); err != nil {
+	if err = os.Chown(home, s.uid(), s.uid()); err != nil {
+		return err
+	}
+	if err = syncDir(home); err != nil {
+		return err
+	}
+	if err = syncDir(homesDir); err != nil {
 		return err
 	}
 	for _, name := range []string{"host", "id"} {
-		if err = generateIdentity(s.private() + "/" + name); err != nil {
+		if err = generateIdentity(private + "/" + name); err != nil {
 			return err
 		}
 	}
-	if err = s.saveState(s.private(), s.Active, false); err != nil {
+	if err = s.saveState(private, s.Active, false); err != nil {
+		return err
+	}
+	if err = publishSpaceDir(private, s.private()); err != nil {
 		return err
 	}
 	m.spaces[s.ID] = s
-	return nil
+	if err = syncDir(privateDir); err != nil {
+		return err
+	}
+	if err = publishSpaceDir(home, s.home()); err != nil {
+		return err
+	}
+	return syncDir(homesDir)
 }
-
-const retiredSpacePrefix = ".retired-"
 
 // Move the complete identity out of the live namespace before unlinking any
 // files. A crash during RemoveAll must not leave a live ID without state.json.
@@ -152,7 +204,7 @@ func removeSpaceIdentity(dir string) error {
 	if err := os.Rename(dir, retired); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if err := syncSpaceDir(parent); err != nil {
+	if err := syncDir(parent); err != nil {
 		return err
 	}
 	return os.RemoveAll(retired)
@@ -165,8 +217,16 @@ func (m *standaloneManager) loadSpaces(dir, homes string) error {
 	}
 	used := map[int]bool{}
 	var retired []string
+	staging := map[string]bool{}
 	for _, entry := range entries {
 		id := entry.Name()
+		if pending, ok := creatingSpaceID(id); ok && entry.IsDir() {
+			if err := checkCreationDir(filepath.Join(dir, id), false); err != nil {
+				return err
+			}
+			staging[pending] = true
+			continue
+		}
 		if retiredID, ok := strings.CutPrefix(id, retiredSpacePrefix); ok && workspaceID.MatchString(retiredID) && entry.IsDir() {
 			retired = append(retired, filepath.Join(dir, id))
 			continue
@@ -194,10 +254,48 @@ func (m *standaloneManager) loadSpaces(dir, homes string) error {
 	if err != nil {
 		return err
 	}
+	var ready []string
 	for _, entry := range entries {
 		id := entry.Name()
 		if (id == "cloud" || workspaceID.MatchString(id)) && m.spaces[id] == nil {
 			return fmt.Errorf("工作目录缺少对应身份，请恢复 /config/private/%s", id)
+		}
+		if pending, ok := creatingSpaceID(id); ok {
+			if !entry.IsDir() || !staging[pending] && m.spaces[pending] == nil {
+				return fmt.Errorf("CloudShell 临时工作目录缺少创建记录: %s", pending)
+			}
+			if _, err := os.Lstat(filepath.Join(homes, pending)); !os.IsNotExist(err) {
+				return fmt.Errorf("CloudShell 工作目录冲突，请核对备份: %s", pending)
+			}
+			if err := checkCreationDir(filepath.Join(homes, id), true); err != nil {
+				return err
+			}
+			if !staging[pending] {
+				ready = append(ready, pending)
+			}
+		}
+	}
+	for id := range staging {
+		if m.spaces[id] != nil {
+			return fmt.Errorf("CloudShell 身份目录冲突，请核对备份: %s", id)
+		}
+	}
+	// Never interpret an unmarked, incomplete backup as a new space.
+	// Resolve only our outstanding renames, after validating all live IDs.
+	for _, id := range ready {
+		if err := publishSpaceDir(filepath.Join(homes, creatingSpacePrefix+id), filepath.Join(homes, id)); err != nil {
+			return err
+		}
+	}
+	for id := range staging {
+		if err := os.RemoveAll(filepath.Join(homes, creatingSpacePrefix+id)); err != nil {
+			return err
+		}
+		retired = append(retired, filepath.Join(dir, creatingSpacePrefix+id))
+	}
+	if len(ready)+len(staging) > 0 {
+		if err := syncDir(homes); err != nil {
+			return err
 		}
 	}
 	for _, path := range retired {
@@ -261,7 +359,10 @@ func (m *standaloneManager) destroy(s *localSpace) error {
 	if err := os.RemoveAll(s.home()); err != nil {
 		return err
 	}
-	if err := syncSpaceDir(homesDir); err != nil {
+	if err := os.RemoveAll(filepath.Join(homesDir, creatingSpacePrefix+s.ID)); err != nil {
+		return err
+	}
+	if err := syncDir(homesDir); err != nil {
 		return err
 	}
 	if err := removeSpaceIdentity(s.private()); err != nil {
