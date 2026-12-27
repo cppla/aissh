@@ -439,6 +439,11 @@ test('quick connect keeps a moved selection visible and never replaces a removed
   const hosts = [{ ...host, name: 'db', id: 'primary' }, backup]
   const { p, connections } = await targetFixture(t, hosts)
   const refresh = () => p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  const resize = async (width, height) => {
+    await p.setViewportSize({ width, height })
+    await p.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  }
+  await resize(390, 844)
   await p.keyboard.press('Control+k')
   const search = p.locator('#jump-search')
   await search.fill('db')
@@ -448,15 +453,22 @@ test('quick connect keeps a moved selection visible and never replaces a removed
   for (let i = 0; i < 10; i++) hosts.unshift({ ...host, name: 'a-db-' + i, id: 'extra' + i })
   await refresh()
   await p.locator('#jump-results [data-id=extra0]').waitFor({ state: 'attached' })
-  assert.equal(await selected.getAttribute('data-id'), backup.id)
-  assert.ok(await selected.evaluate((item) => {
-    const rect = item.getBoundingClientRect()
-    const view = item.closest('.matches').getBoundingClientRect()
-    return rect.top >= view.top - 1 && rect.bottom <= view.bottom + 1
-  }))
+  const assertSelectionVisible = async () => {
+    assert.equal(await selected.getAttribute('data-id'), backup.id)
+    assert.ok(await selected.evaluate((item) => {
+      const rect = item.getBoundingClientRect()
+      const view = item.closest('.matches').getBoundingClientRect()
+      return rect.top >= view.top - 1 && rect.bottom <= view.bottom + 1
+    }))
+  }
+  await assertSelectionVisible()
+  await resize(844, 390)
+  await assertSelectionVisible()
   hosts.splice(hosts.indexOf(backup), 1)
   await refresh()
   await p.locator('#jump-results [data-id=backup]').waitFor({ state: 'detached' })
+  assert.equal(await selected.count(), 0)
+  await resize(390, 844)
   assert.equal(await selected.count(), 0)
   await search.press('Enter')
   assert.ok(await search.isVisible())

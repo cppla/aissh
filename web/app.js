@@ -910,6 +910,19 @@ function palette() {
   input.setAttribute('aria-expanded', 'true')
   const matches = $('.matches', dialog)
   let index = 0
+  // Rotation can clip the highlighted row without changing the selection.
+  let listSize
+  const resize = new ResizeObserver(([{ contentRect }]) => {
+    if (!matches.isConnected) return resize.disconnect()
+    const shrank = listSize && (contentRect.height < listSize.height || contentRect.width < listSize.width)
+    listSize = contentRect
+    if (!shrank || index < 0) return
+    const item = results.children[index]
+    const row = item.getBoundingClientRect()
+    const view = matches.getBoundingClientRect()
+    if (row.top < view.top || row.bottom > view.bottom) item.scrollIntoView({ block: 'nearest' })
+  })
+  resize.observe(matches)
   function select(next, scroll = false) {
     const items = results.children
     if (!items.length || (next < 0 && !scroll)) {
