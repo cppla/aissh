@@ -2036,11 +2036,68 @@ async function refreshTokens(changed = false) {
  </section></section>`
   chooseTool(selected)
 }
+async function submitToken(form, request, targets) {
+  let v
+  try {
+    v = await api('tokens', request)
+    if (!v?.id || !Number.isFinite(v.expires) || (!v.replayed && !v.token)) throw Error()
+  } catch (e) {
+    if (!form.isConnected || e.name === 'AbortError') return
+    if (e.status && e.status < 500 && e.status !== 408) throw e
+    // The server may have committed. Only retry the original snapshot, even
+    // if a target changes or disappears while the response is in flight.
+    refreshTokens()
+    const summary = [['令牌名称', request.name], ['执行权限', request.auto ? '自动执行' : '逐条审批'],
+      ['有效期', request.days + ' 天']]
+    if (targets.length <= 3) summary.push(['授权目标', targets.join('、')])
+    formModal(
+      '尚未确认创建结果',
+      `<p class="explain" role="status">请核对下方设置后重试。若令牌已创建，重试只会确认结果，不会重复创建。</p>
+       ${dl(summary)}${targets.length > 3 ? `<details class="grants"><summary>${i('ChevronRight', 14)}核对 ${targets.length} 个授权目标</summary>
+         <ul>${targets.map((name) => `<li>${h(name)}</li>`).join('')}</ul></details>` : ''}`,
+      '重试原请求',
+      (_, retry) => submitToken(retry, request, targets),
+      'compact',
+      '',
+      'KeyRound',
+    )
+    $('footer [data-act=close]', dialog).textContent = '关闭'
+    $('#form').dataset.wait = '正在确认…'
+    return
+  }
+  updates?.postMessage('tokens')
+  refreshTokens(true)
+  if (!form.isConnected) return
+  const identity = dl([['名称', request.name], ['令牌 ID', v.id]])
+  if (v.replayed) {
+    const state = v.revoked ? '已撤销' : v.expires <= Date.now() + serverOffset ? '已过期' : ''
+    const message = state
+      ? '这枚令牌已失效。如需继续授权，请在「AI 接入」创建新令牌。'
+      : '本次重试未创建新令牌。密钥仅在首次创建时显示。若未保存，请先撤销此令牌，再到「AI 接入」重新创建。'
+    modal(
+      state ? '令牌' + state : '令牌已创建',
+      `<div class="body">${identity}<p class="explain">${message}</p></div>
+       <footer>${state ? '' : btn('', '撤销此令牌', 'revoke', v.id, 'danger push')}${btn('', '知道了', 'close', '', 'primary')}</footer>`,
+      'compact',
+      'KeyRound',
+    )
+    if (!state) $('[data-act=revoke]', dialog).dataset.name = request.name
+    return
+  }
+  modal(
+    '保存访问令牌',
+    `<div class="body">${identity}<p class="explain">此令牌仅显示一次。请在可信设备上运行 <code>aissh login ${h(location.origin)}</code> 后粘贴。</p>
+  <div class="snippet"><pre>${h(v.token)}</pre>${ib('Copy', '复制令牌', 'copycode')}</div></div><footer>${btn('Check', '已保存', 'close', '', 'primary')}</footer>`,
+    '',
+    'KeyRound',
+  )
+}
 function newToken(selected = '') {
   if (!hosts.length) {
     toast('请先添加主机或配置 CloudShell')
     return
   }
+  const requestId = crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-')
   formModal(
     '创建访问令牌',
     `
@@ -2058,22 +2115,14 @@ function newToken(selected = '') {
     async (data, form) => {
       const ids = new FormData(form).getAll('targets')
       if (!ids.length) throw Error('请选择至少一个授权目标')
-      const v = await api('tokens', {
-        name: data.name,
+      const targets = ids.map((id) => findHost(id)?.name || id)
+      return submitToken(form, {
+        request_id: requestId,
+        name: data.name.trim(),
         hosts: ids,
         days: Number(data.days),
         auto: data.mode === 'auto',
-      })
-      updates?.postMessage('tokens')
-      if (page === 'tokens') refreshTokens(true)
-      if (!form.isConnected) return
-      modal(
-        '保存访问令牌',
-        `<div class="body">${dl([['名称', data.name], ['令牌 ID', v.id]])}<p class="explain">此令牌仅显示一次。请在可信设备上运行 <code>aissh login ${h(location.origin)}</code> 后粘贴。</p>
-  <div class="snippet"><pre>${h(v.token)}</pre>${ib('Copy', '复制令牌', 'copycode')}</div></div><footer>${btn('Check', '已保存', 'close', '', 'primary')}</footer>`,
-        '',
-        'KeyRound',
-      )
+      }, targets)
     },
     'token-form',
     '',
@@ -2323,7 +2372,7 @@ const actions = {
   revoke: (id, el) =>
     confirmAction(
       '撤销访问令牌',
-      '确定撤销「' + $('strong', el.closest('.tokenrow')).textContent + '」的令牌 ' + id +
+      '确定撤销「' + (el.dataset.name ?? $('strong', el.closest('.tokenrow')).textContent) + '」的令牌 ' + id +
         ' 吗？该令牌会立即失效，待审批的任务将被拒绝。',
       '撤销',
       async () => {

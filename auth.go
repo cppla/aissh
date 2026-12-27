@@ -319,13 +319,17 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 	switch r.Method {
 	case "POST":
 		var in struct {
-			Name  string   `json:"name"`
-			Hosts []string `json:"hosts"`
-			Auto  bool     `json:"auto"`
-			Days  int      `json:"days"`
+			RequestID string   `json:"request_id"`
+			Name      string   `json:"name"`
+			Hosts     []string `json:"hosts"`
+			Auto      bool     `json:"auto"`
+			Days      int      `json:"days"`
 		}
 		if e := decode(w, r, &in); e != nil {
 			return e
+		}
+		if len(in.RequestID) > 100 || strings.TrimSpace(in.RequestID) != in.RequestID {
+			return fail(400, "请求标识最长 100 字节，首尾不能有空白")
 		}
 		in.Name = strings.TrimSpace(in.Name)
 		if len(in.Hosts) > 200 {
@@ -338,6 +342,28 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 		in.Hosts = slices.Compact(in.Hosts)
 		unlock := lockUntilReply(&a.tasksMu)
 		defer unlock()
+		var requestHash, contentHash string
+		if in.RequestID != "" {
+			// Target removal can shrink a grant. Match the original request
+			// before checking whether its targets are still available.
+			requestHash = digest(in.RequestID)
+			contentHash = digest(string(jsonBytes([]any{in.Name, in.Hosts, in.Auto, in.Days})))
+			var original, id string
+			var expires, revoked int64
+			err := a.db.QueryRowContext(r.Context(), `SELECT r.content_hash,t.id,t.expires,t.revoked
+				FROM token_requests r JOIN tokens t ON t.id=r.token_id WHERE r.request_hash=?`,
+				requestHash).Scan(&original, &id, &expires, &revoked)
+			if err == nil {
+				if original != contentHash {
+					return fail(409, "该请求标识已用于不同的令牌申请")
+				}
+				unlock()
+				return reply(w, map[string]any{"id": id, "expires": expires, "replayed": true, "revoked": revoked})
+			}
+			if err != sql.ErrNoRows {
+				return err
+			}
+		}
 		for _, id := range in.Hosts {
 			if _, err := a.host(id); err != nil {
 				return err
@@ -353,6 +379,11 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 		defer tx.Rollback()
 		if _, e = tx.Exec("INSERT INTO tokens(id,name,hash,hosts,auto,created,expires) VALUES(?,?,?,?,?,?,?)", id, in.Name, digest(raw), string(jsonBytes(in.Hosts)), in.Auto, now(), expires); e != nil {
 			return e
+		}
+		if requestHash != "" {
+			if _, e = tx.Exec("INSERT INTO token_requests(request_hash,content_hash,token_id) VALUES(?,?,?)", requestHash, contentHash, id); e != nil {
+				return e
+			}
 		}
 		mode := "逐条审批"
 		if in.Auto {

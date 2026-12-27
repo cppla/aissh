@@ -334,6 +334,59 @@ test('touch users can review the target and submit a multiline command', async (
   assert.equal(await p.locator('dialog #cmdview').textContent(), 'first line\nsecond line')
 })
 
+test('retrying a lost grant acknowledgment keeps exactly the original grant', async (t) => {
+  const p = await login(t, { direct: false })
+  const endpoint = url + '/api/tokens'
+  const name = 'Lost acknowledgment'
+  const ids = async () => {
+    const list = await (await p.request.get(endpoint)).json()
+    return list.filter((g) => g.name === name && !g.revoked).map((g) => g.id)
+  }
+  const requests = []
+  await p.route(endpoint, async (r) => {
+    if (r.request().method() !== 'POST') return r.continue()
+    requests.push(r.request().postDataJSON().request_id)
+    if (requests.length > 1) return r.continue()
+    // Commit the first creation and drop the reply without inspecting its body.
+    const response = await r.fetch()
+    assert.equal(response.status(), 200)
+    await response.dispose()
+    await r.abort()
+  })
+  await p.locator('nav [data-id=tokens]').click()
+  await p.locator('[data-act=newtoken]').click()
+  await p.locator('#form [name=name]').fill(name)
+  await p.locator('.checks input[value=cloud]').check()
+  const submit = p.locator('#form [type=submit]:enabled')
+  await Promise.all([
+    p.waitForEvent('requestfailed', (r) => r.url() === endpoint && r.method() === 'POST'),
+    submit.click(),
+  ])
+  const first = await ids()
+  assert.equal(first.length, 1)
+  assert.equal(requests.length, 1)
+  const retryLabel = await submit.innerText()
+  const [retry] = await Promise.all([
+    p.waitForResponse((r) => r.url() === endpoint && r.request().method() === 'POST'),
+    submit.click(),
+  ])
+  assert.equal(retry.status(), 200)
+  const current = await ids()
+  assert.equal(current.length, 1)
+  assert.equal(current[0], first[0])
+  assert.match(retryLabel, /重试/)
+  assert.equal(requests.length, 2)
+  assert.ok(requests[0] && requests[0] === requests[1])
+  await p.locator('dialog').getByText(first[0], { exact: true }).waitFor()
+  assert.equal(await p.locator('dialog .snippet').count(), 0)
+  await p.locator('dialog [data-act=revoke]').click()
+  await p.locator('dialog .explain').filter({ hasText: first[0] }).waitFor()
+  assert.deepEqual(await ids(), first)
+  await submit.click()
+  await p.locator('dialog').waitFor({ state: 'hidden' })
+  assert.deepEqual(await ids(), [])
+})
+
 test('grant search keeps hidden choices and never submits on Enter', async (t) => {
   const p = await login(t, {
     direct: false,
