@@ -63,6 +63,37 @@ func TestAgentHostSearchBeforePaging(t *testing.T) {
 	}
 }
 
+func TestSearchDisplayedSSHAddress(t *testing.T) {
+	hosts := []Host{
+		{ID: "api", Name: "应用", Address: "app.example", User: "deploy", Port: 2222},
+		{ID: "ops", Name: "运维", Address: "app.example", User: "root", Port: 22},
+		{ID: "dns", Name: "解析", Address: "2001:db8::10", User: "deploy", Port: 2022},
+	}
+	p := cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = reply(w, hosts)
+	})
+	for q, id := range map[string]string{
+		"Deploy@APP.Example:2222": "api",
+		"root@app.example":        "ops",
+		"[2001:db8::10]:2022":     "dns",
+		"deploy@[2001:db8::10]":   "dns",
+	} {
+		hits, err := p.findHosts(t.Context(), hostQuery{Query: q})
+		must(t, err)
+		if len(hits) != 1 || hits[0].ID != id {
+			t.Errorf("search %q should match only %s", q, id)
+		}
+	}
+	hits, err := p.findHosts(t.Context(), hostQuery{Query: "22"})
+	must(t, err)
+	if len(hits) != 0 {
+		t.Error("a plain numeric search should not include ports")
+	}
+	if _, err := p.resolveTarget(t.Context(), "root@app.example:22"); err == nil {
+		t.Error("an address is not a target ID or name")
+	}
+}
+
 func TestAgentTaskSearchBeforePaging(t *testing.T) {
 	s, _ := workspaceServer(t)
 	a, b := s.space("新加坡", 0), s.space("测试", 0)

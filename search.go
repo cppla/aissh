@@ -33,6 +33,8 @@ func (p profile) findHosts(ctx context.Context, in hostQuery) ([]Host, error) {
 	}
 	query := strings.ToLower(strings.TrimSpace(in.Query))
 	group := strings.TrimSpace(in.Group)
+	// Allow a copied user@host:port without making a bare "22" match every default SSH port.
+	searchAddress := strings.ContainsAny(query, "@:")
 	matches := hosts[:0]
 	for _, h := range hosts {
 		if group != "" && !strings.EqualFold(h.Group, group) {
@@ -45,6 +47,9 @@ func (p profile) findHosts(ctx context.Context, in hostQuery) ([]Host, error) {
 					found = true
 					break
 				}
+			}
+			if !found && searchAddress && h.Address != "" && h.Port > 0 {
+				found = strings.Contains(strings.ToLower(h.label()), query)
 			}
 			if !found {
 				continue

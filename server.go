@@ -11,7 +11,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -351,9 +350,9 @@ func serve(dir string) error {
 	addr := env("AISSH_LISTEN", "127.0.0.1:8022")
 	origin := strings.TrimRight(os.Getenv("AISSH_ORIGIN"), "/")
 	if origin != "" {
-		u, e := url.Parse(origin)
-		if e != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-			return errors.New("AISSH_ORIGIN 应为 https://ssh.example.com")
+		u, err := parseHTTPSOrigin(origin)
+		if err != nil {
+			return err
 		}
 		origin = "https://" + u.Host
 	}
@@ -477,9 +476,23 @@ func main() {
 		e = serveManager()
 	case "manager-health":
 		e = managerHealth()
-	case "serve":
-		e = serve(dir)
-	case "setup-code":
+	case "serve", "setup-code":
+		if len(args) != 1 {
+			hint := "用法: aissh setup-code\n请在另一终端使用与服务相同的工作目录和 AISSH_DATA。"
+			if args[0] == "serve" {
+				hint = "用法: aissh serve\n使用环境变量 AISSH_LISTEN 设置监听地址（默认 127.0.0.1:8022），AISSH_DATA 设置数据目录（默认 ./data）。"
+			}
+			if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {
+				fmt.Println(hint)
+				return
+			}
+			e = errors.New(hint)
+			break
+		}
+		if args[0] == "serve" {
+			e = serve(dir)
+			break
+		}
 		if _, err := os.Stat("/run/aissh/standalone"); err == nil {
 			dir = "/config/data"
 		}
@@ -487,7 +500,7 @@ func main() {
 		if code, e = readSetupCode(filepath.Join(dir, "setup-code")); e == nil {
 			fmt.Println(code)
 		} else if os.IsNotExist(e) {
-			e = errors.New("尚未启动服务或初始化已完成")
+			e = errors.New("尚未启动服务或初始化已完成。若正在初始化，请确认工作目录和 AISSH_DATA 与服务一致")
 		}
 	default:
 		e = command(args)

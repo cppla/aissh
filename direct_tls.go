@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -25,16 +26,28 @@ type workerInput struct {
 	Admin *initialAdmin
 }
 
-func directTLS(origin string, files tlsFiles) (*tls.Config, error) {
+// The native server, Compose proxy and HTTPS worker must agree on the public URL.
+func parseHTTPSOrigin(origin string) (*url.URL, error) {
 	u, err := url.Parse(origin)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Path != "" ||
 		u.RawQuery != "" || u.ForceQuery || strings.Contains(origin, "#") {
-		return nil, errors.New("单容器部署需要 AISSH_ORIGIN=https://域名:端口")
+		return nil, errors.New("AISSH_ORIGIN 应为 https://ssh.example.com 或 https://ssh.example.com:8443")
 	}
 	if port := u.Port(); port != "" || strings.HasSuffix(u.Host, ":") {
-		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
 			return nil, errors.New("AISSH_ORIGIN 的端口应在 1 到 65535 之间")
 		}
+		// Browsers strip leading zeroes when serializing an origin.
+		u.Host = net.JoinHostPort(u.Hostname(), strconv.FormatUint(n, 10))
+	}
+	return u, nil
+}
+
+func directTLS(origin string, files tlsFiles) (*tls.Config, error) {
+	u, err := parseHTTPSOrigin(origin)
+	if err != nil {
+		return nil, err
 	}
 	pair, err := tls.X509KeyPair(files.Certificate, files.Key)
 	if err != nil {

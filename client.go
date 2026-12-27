@@ -40,11 +40,12 @@ func usage() {
   aissh login https://ssh.example.com      通过安全提示保存用户令牌
   aissh hosts [-q 关键词] [-group 分组]     查找授权目标
   aissh run [-no-wait] [-timeout 900] [-key KEY] <目标 ID 或名称> '命令'
-                                           默认等 3 秒，-no-wait 立即返回
+                                           自动执行最多等 3 秒，-no-wait 立即返回
   aissh tasks [-target 目标] [-state 状态] [-q 关键词] [-before ID]
-                                           如 aissh tasks -state 失败
-  aissh task [-tail 行数] [-before 位置] ID 查看状态、退出码与输出
-  aissh cancel ID                          取消自己的任务
+                                           如 aissh tasks -state 失败，每次最多 50 条
+  aissh task [-tail 行数 [-before offset]] ID
+                                           查看状态、退出码与输出，offset 取自上次 -tail
+  aissh cancel ID                          取消自己的任务，用 aissh task ID 确认结果
   aissh mcp                                启动本地 MCP stdio 适配器
 
 使用 AISSH_PROFILE 指定配置文件，或同时设置 AISSH_URL 与 AISSH_TOKEN。
@@ -296,6 +297,23 @@ func loadProfile() (profile, error) {
 // final target as data while retaining normal flag and -- handling.
 var dashHostID = regexp.MustCompile(`^-[A-Za-z0-9_-]{15}$`)
 
+// flag.IntVar and Int64Var infer octal for leading zeros. Keep padded
+// counts, timeouts and history cursors decimal, just like a task ID.
+func decimalFlag[T int | int64](dst *T) func(string) error {
+	return func(value string) error {
+		n, err := strconv.ParseInt(value, 10, 64)
+		if errors.Is(err, strconv.ErrSyntax) {
+			// Retain explicit prefixes such as 0x, 0o and 0b.
+			n, err = strconv.ParseInt(value, 0, 64)
+		}
+		if err != nil || int64(T(n)) != n {
+			return errors.New("请使用有效的十进制整数")
+		}
+		*dst = T(n)
+		return nil
+	}
+}
+
 func command(args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		usage()
@@ -329,7 +347,7 @@ func command(args []string) error {
 			flags.StringVar(&hosts.Query, "q", "", "搜索名称、地址、账号、分组或 ID")
 			flags.StringVar(&hosts.Group, "group", "", "完整分组名")
 		} else {
-			flags.Int64Var(&tasks.Before, "before", 0, "只列出此任务编号之前的记录")
+			flags.Func("before", "只列出此任务编号之前的记录，最多 50 条", decimalFlag(&tasks.Before))
 			flags.StringVar(&tasks.Target, "target", "", "完整目标 ID 或名称")
 			flags.StringVar(&tasks.State, "state", "", "任务状态，例如 失败、待审批、running")
 			flags.StringVar(&tasks.Query, "q", "", "搜索命令摘要或任务信息，例如 #123")
@@ -351,7 +369,7 @@ func command(args []string) error {
 		argv := args[1:]
 		if args[0] == "task" {
 			flags := flag.NewFlagSet("task", flag.ContinueOnError)
-			flags.IntVar(&output.Tail, "tail", 0, "只读最后几行")
+			flags.Func("tail", "只读最后几行，可配合 -before 继续往前读", decimalFlag(&output.Tail))
 			flags.Func("before", "从上次返回的正数 offset 往前读", func(value string) error {
 				n, err := strconv.Atoi(value)
 				if err != nil || n <= 0 {
@@ -382,7 +400,8 @@ func command(args []string) error {
 	case "run":
 		flags := flag.NewFlagSet("run", flag.ContinueOnError)
 		flags.BoolVar(&spec.NoWait, "no-wait", false, "立即返回任务编号，不等待执行结果")
-		flags.IntVar(&spec.Timeout, "timeout", 900, "超时秒数")
+		spec.Timeout = 900
+		flags.Func("timeout", "执行超时秒数，1 至 86400，默认 900", decimalFlag(&spec.Timeout))
 		flags.StringVar(&spec.RequestID, "key", "", "幂等标识")
 		argv := args[1:]
 		if n := len(argv); n >= 2 && dashHostID.MatchString(argv[n-2]) && (n == 2 || argv[n-3] != "--") {

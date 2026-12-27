@@ -41,6 +41,7 @@ func TestCLIRejectsInvalidArgumentsBeforeRequest(t *testing.T) {
 		{"task", "-tail", "0", "1"}, {"task", "-tail", "-1", "1"},
 		{"task", "-before", "3", "1"}, {"task", "-tail", "3", "-before", "-1", "1"},
 		{"task", "-tail", "3", "-before", "0", "1"},
+		{"task", "-tail", "9223372036854775808", "1"}, {"tasks", "-before", "9223372036854775808"},
 		{"run", "-timeout", "0", "cloud", "pwd"}, {"run", "-timeout", "86401", "cloud", "pwd"},
 		{"run", "-key", strings.Repeat("k", 101), "cloud", "pwd"},
 	} {
@@ -334,5 +335,43 @@ func TestReviewLinkUsesConfiguredOrigin(t *testing.T) {
 	must(t, err)
 	if v.ReviewURL != "" {
 		t.Fatal("non-pending task contained a review link")
+	}
+}
+
+// Scripts often zero-pad numbers. The CLI must agree with decimal task
+// numbers and offsets even if these flags start with zero.
+func TestCLIDecimalTaskFlags(t *testing.T) {
+	cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/hosts":
+			_ = reply(w, []Host{{ID: "cloud", Name: "CloudShell"}})
+			return
+		case "/api/tasks/10":
+			if q := r.URL.Query(); q.Get("tail") != "10" || q.Get("before") != "18" {
+				t.Errorf("tail query = %v", q)
+			}
+		case "/api/tasks":
+			if r.Method == "POST" {
+				var spec TaskSpec
+				if err := json.NewDecoder(r.Body).Decode(&spec); err != nil || spec.Timeout != 60 || r.URL.Query().Get("wait") != "true" {
+					t.Errorf("timeout = %d, query = %s", spec.Timeout, r.URL.RawQuery)
+				}
+			} else if before := r.URL.Query().Get("before"); before != "100" {
+				t.Errorf("before = %s", before)
+			}
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+		}
+		writeError(w, fail(400, "fixture received"))
+	})
+	for _, args := range [][]string{
+		{"task", "-tail", "010", "-before", "018", "010"},
+		{"tasks", "-before", "0100"},
+		{"run", "-timeout", "060", "cloud", "pwd"},
+		{"run", "-timeout", "0x3c", "cloud", "pwd"},
+	} {
+		if err := command(args); err == nil || err.Error() != "fixture received" {
+			t.Errorf("%v: %v", args, err)
+		}
 	}
 }
