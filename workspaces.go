@@ -141,12 +141,12 @@ func (a *App) listWorkspaces(w http.ResponseWriter, r *http.Request, u Actor) er
 	if err != nil {
 		return err
 	}
-	return reply(w, object{"enabled": a.manager != nil, "limit": maxWorkspaces, "items": list, "now": now()})
+	return reply(w, object{"enabled": a.manager != nil, "standalone": a.standalone, "limit": maxWorkspaces, "items": list, "now": now()})
 }
 
 func (a *App) createWorkspace(w http.ResponseWriter, r *http.Request, u Actor) error {
 	if a.manager == nil {
-		return fail(503, "请通过 Compose 启动 CloudShell 管理服务")
+		return fail(503, "请启用 CloudShell 管理服务")
 	}
 	var in workspaceInput
 	if err := decode(w, r, &in); err != nil {
@@ -155,6 +155,9 @@ func (a *App) createWorkspace(w http.ResponseWriter, r *http.Request, u Actor) e
 	h, err := in.host()
 	if err != nil {
 		return err
+	}
+	if a.standalone && h.Workspace.CPU != float64(int(h.Workspace.CPU)) {
+		return fail(400, "单容器模式支持 1、2 或 4 个逻辑核")
 	}
 	a.workspaceMu.Lock()
 	defer a.workspaceMu.Unlock()
@@ -310,7 +313,7 @@ func (a *App) changeWorkspace(h *Host, action string) error {
 		return a.state(*h, "stopped")
 	}
 	if states[h.ID] != "running" {
-		return fail(502, "未找到新容器，请检查 CloudShell 管理服务")
+		return fail(502, "未找到工作空间，请检查 CloudShell 管理服务")
 	}
 	// sshd and its Unix listener start after the Engine's start response.
 	for deadline := time.Now().Add(8 * time.Second); ; {
@@ -398,7 +401,7 @@ func (a *App) cleanupWorkspace(ctx context.Context, h Host) error {
 	}
 	detail := "完成 CloudShell 清理"
 	if h.Workspace.expired() {
-		detail = "临时 CloudShell 到期，自动清理容器和文件"
+		detail = "临时 CloudShell 到期，自动清理空间和文件"
 	}
 	err := a.deleteWorkspace(ctx, h.ID)
 	if err != nil {

@@ -29,6 +29,7 @@ type profile struct {
 func usage() {
 	fmt.Print(`AiSSH · 自托管 SSH 工作台
 
+  aissh standalone                         启动 HTTPS 与 CloudShell（镜像默认入口）
   aissh serve                              启动 Web 服务
   aissh manager                            启动工作空间管理服务（容器专用）
   aissh cloud                              启动 CloudShell 环境（容器专用）

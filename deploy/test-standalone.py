@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Live single-container test. Only the randomly named fixtures are removed."""
+import http.cookiejar
+import importlib.util
+import io
+import json
+import os
+import secrets
+import select
+import ssl
+import subprocess
+import tarfile
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+# Share the existing API client without booting a Compose project.
+spec = importlib.util.spec_from_file_location("workspace_tests", Path(__file__).with_name("test-workspaces.py"))
+t = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(t)
+api, command, docker = t.api, t.command, t.docker
+NAME = "aisshsolo" + secrets.token_hex(6)
+SSH = NAME + "-target"
+FIXTURE = NAME + "-fixture"
+IMAGE = os.environ.get("AISSH_TEST_IMAGE") or NAME + ":test"
+ORIGIN = "https://127.0.0.1:8443"
+
+
+class DirectTLS(urllib.request.HTTPSHandler):
+    """Use Docker's random loopback mapping, preserving the public Host."""
+    def https_open(self, req):
+        req.add_unredirected_header("Host", "127.0.0.1:8443")
+        req.host = self.address
+        return super().https_open(req)
+
+
+def fixtures(tmp):
+    if not os.environ.get("AISSH_TEST_IMAGE"):
+        docker("build", "-t", IMAGE, ".")
+    docker("network", "create", NAME)
+    docker("volume", "create", FIXTURE)
+    # Use a disposable location in the daemon's Linux filesystem, including
+    # on Docker Desktop. The AiSSH container itself gets two bind mounts.
+    base = docker("volume", "inspect", "-f", "{{.Mountpoint}}", FIXTURE)
+    (tmp / "test.cnf").write_text("""[req]
+distinguished_name=dn
+x509_extensions=v3
+prompt=no
+[dn]
+CN=localhost
+[v3]
+subjectAltName=DNS:localhost,IP:127.0.0.1
+basicConstraints=CA:TRUE
+keyUsage=critical,keyCertSign,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+""")
+    subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "2",
+                    "-config", "test.cnf", "-keyout", "server.key", "-out", "server.pem"],
+                   cwd=tmp, check=True, capture_output=True)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for path in tmp.glob("server.*"):
+            tar.add(path, arcname=path.name)
+    subprocess.run(["docker", "run", "--rm", "-i", "--network", "none", "-v", FIXTURE + ":/site",
+                    "--entrypoint", "sh", IMAGE, "-ec", "mkdir /site/config /site/ssl; cd /site/ssl; "
+                    "tar xf -; chown 0:0 server.*; chmod 600 server.key"],
+                   input=buf.getvalue(), check=True)
+    docker("run", "-d", "--name", SSH, "--network", NAME, "--network-alias", "target",
+           "--security-opt=no-new-privileges:true", IMAGE, "cloud")
+    return base
+
+
+def start(base, tmp, first=False):
+    docker("run", "-d", "--name", NAME, "--hostname", "aissh", "--network", NAME,
+           "--read-only", "--tmpfs", "/run:rw,noexec,nosuid,nodev,mode=755,size=128m",
+           "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,mode=1777,size=32m",
+           "--security-opt=no-new-privileges:true", "-p", "127.0.0.1::8443", "-e",
+           "AISSH_ORIGIN=" + ORIGIN, "-e", "TZ=Asia/Shanghai", "-v", base + "/config:/config",
+           "-v", base + "/ssl:/ssl:ro", IMAGE)
+    state = json.loads(docker("inspect", NAME))[0]
+    assert not state["HostConfig"]["Privileged"] and state["HostConfig"]["ReadonlyRootfs"]
+    mounts = {m["Destination"]: m for m in state["Mounts"] if m["Type"] != "tmpfs"}
+    assert set(mounts) == {"/config", "/ssl"} and not mounts["/ssl"]["RW"]
+    assert all(m["Type"] == "bind" for m in mounts.values())
+    tls = DirectTLS(context=ssl.create_default_context(cafile=str(tmp / "server.pem")))
+    tls.address = docker("port", NAME, "8443")
+    assert tls.address.startswith("127.0.0.1:")
+    t.origin = ORIGIN
+    t.CLIENT = urllib.request.build_opener(urllib.request.ProxyHandler({}), tls,
+        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    for _ in range(60):
+        try:
+            session = api("session")
+            break
+        except (ConnectionError, urllib.error.URLError):
+            time.sleep(.2)
+    else:
+        raise RuntimeError("HTTPS did not become ready")
+    assert session["standalone"] and session["setup"] == first and not session["loggedIn"]
+    api("hosts", expected=401)
+    login = {"password": t.PASSWORD}
+    if first:
+        login["setup"] = docker("exec", NAME, "aissh", "setup-code")
+    api("login", login)
+    assert api("workspaces")["standalone"]
+
+
+def stop():
+    docker("stop", "-t", "15", NAME)
+    docker("rm", NAME)
+
+
+def rejected(options, reason):
+    p = subprocess.run(["docker", "run", "--rm", "--name", NAME + "-invalid",
+                        "--network", "none", *options, IMAGE], text=True, timeout=12,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert p.returncode != 0 and reason in p.stdout, reason
+
+
+def client_args(*args):
+    # The test credentials exist only inside this isolated fixture. Keep
+    # them off docker's command line, logs and the project filesystem.
+    return ["docker", "exec", "-i", "--user", "10001:10001",
+        "-e", "AISSH_URL=" + ORIGIN, "-e", "SSL_CERT_FILE=/ssl/server.pem", NAME,
+        "sh", "-ec", 'read -r AISSH_TOKEN; export AISSH_TOKEN; exec aissh "$@"', "client", *args]
+
+
+def client(token, *args):
+    return subprocess.check_output(client_args(*args), input=token + "\n", text=True, timeout=20)
+
+
+def check_mcp(token, target):
+    requests = [
+        {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18",
+            "capabilities": {}, "clientInfo": {"name": "smoke", "version": "1"}}},
+        {"method": "notifications/initialized"},
+        {"id": 2, "method": "tools/call", "params": {"name": "list_hosts", "arguments": {}}},
+        {"id": 3, "method": "tools/call", "params": {"name": "run_command", "arguments": {
+            "target": target, "command": "printf mcp-ok"}}},
+    ]
+    with subprocess.Popen(client_args("mcp"), text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        proc.stdin.write(token + "\n")
+        for req in requests:
+            proc.stdin.write(json.dumps(dict(req, jsonrpc="2.0")) + "\n")
+            proc.stdin.flush()
+            if "id" in req:
+                assert select.select([proc.stdout], [], [], 15)[0], "MCP timeout"
+                response = json.loads(proc.stdout.readline())
+                assert response.get("id") == req["id"] and "result" in response
+                assert not response["result"].get("isError")
+                if req["id"] == 2:
+                    assert target in json.dumps(response["result"])
+                if req["id"] == 3:
+                    job = response["result"]["structuredContent"]
+                    assert job["source"] == "MCP" and job["target"] == target
+        proc.stdin.close()
+        assert proc.wait(timeout=10) == 0
+
+
+def run(tmp):
+    base = fixtures(tmp)
+    config = ["-v", base + "/config:/config"]
+    cert = ["-v", base + "/ssl:/ssl:ro"]
+    rejected(cert, "/config")
+    rejected(config, "/ssl:ro")
+    rejected(config + cert + ["-e", "AISSH_ORIGIN=https://mismatch.invalid"], "域名不符")
+    start(base, tmp, first=True)
+    rejected(config + cert + ["-e", "AISSH_ORIGIN=" + ORIGIN], "正在使用")
+    host = dict(name="SSH fixture", address="target", port=2222, user="shell", auth="key")
+    pin = docker("exec", SSH, "ssh-keygen", "-lf", "/keys/host.pub").split()[1]
+    assert api("hosts/fingerprint", host)["fingerprint"] == pin
+    key = docker("exec", SSH, "cat", "/bridge/id") + "\n"
+    remote = api("hosts", dict(host, fingerprint=pin, secret=key))["id"]
+    assert command(remote, "echo ssh-persist") == "ssh-persist"
+    print("HTTPS, initialization, private host login and pinned SSH passed.", flush=True)
+
+    default = next(h for h in api("hosts") if h["id"] == "cloud")
+    assert command("cloud", "echo default > ~/proof; id -u") == "20000"
+    dev = api("workspaces", {"name": "Dev", "mode": "persistent"})
+    other = api("workspaces", {"name": "Temporary", "mode": "temporary", "ttlMinutes": 1, "network": True})
+    a, b = dev["id"], other["id"]
+    assert dev["fingerprint"] != other["fingerprint"]
+    assert command(a, "echo dev > ~/proof; id -u") == "20001"
+    assert command(b, "test ! -f ~/proof && id -u") == "20002"
+    assert command(b, 'python3 -c "import socket; socket.socket(); print(1)"') == "1"
+    assert command(a, """python3 - <<'PY'
+import socket
+try:
+    socket.socket()
+except PermissionError:
+    print("offline")
+PY""") == "offline"
+    # Check actual opens, not just file modes. No secret bytes are returned.
+    assert command(a, """for p in /config/data/aissh.db /config/data/master.key /config/logs/aissh.log \
+/ssl/server.key /run/aissh/channels/cloud/id /config/workspaces/cloud/proof; do
+  if head -c 1 "$p" >/dev/null 2>&1; then exit 1; fi
+done; echo isolated""") == "isolated"
+    for op in ("restart", "rebuild", "stop", "start"):
+        item = api("workspaces/" + a + "/" + op, {})
+        assert item["fingerprint"] == dev["fingerprint"]
+        if op == "stop":
+            api("tasks", {"target": a, "command": "pwd"}, expected=409)
+        else:
+            assert command(a, "cat ~/proof") == "dev"
+    print("Persistent and temporary accounts, network policy and lifecycle passed.", flush=True)
+    token = api("tokens", dict(name="CLI", hosts=[a], auto=True, days=1))["token"]
+    limited = api("tokens", dict(name="Temp", hosts=[b], days=1))["token"]
+    assert [x["id"] for x in json.loads(client(token, "hosts"))] == [a]
+    ran = json.loads(client(token, "run", a, "printf cli-ok"))
+    assert ran["source"] == "CLI"
+    check_mcp(token, a)
+    api("workspaces", token=token, expected=403)
+    api("tasks", {"target": remote, "command": "pwd"}, token=token, expected=403)
+    pending = api("tasks", {"target": b, "command": "pwd"}, token=limited)
+    marker = secrets.token_hex(16)
+    assert command(remote, "TOKEN=" + marker + " echo redacted") == "redacted"
+    print("Scoped CLI and MCP access passed. Removing and recreating the container…", flush=True)
+    stop()
+    start(base, tmp)
+    hosts = {h["id"]: h for h in api("hosts")}
+    for h in (default, dev, other):
+        assert h["fingerprint"] == hosts[h["id"]]["fingerprint"]
+    assert command("cloud", "cat ~/proof") == "default"
+    assert command(a, "cat ~/proof", token=token) == "dev"
+    assert command(remote, "echo ssh-after-recreate") == "ssh-after-recreate"
+    assert api("tasks/" + str(ran["id"]), token=token)["output"] == "cli-ok"
+    print("Passwords, scoped grants, SSH credentials, host pins, work files and history survived.", flush=True)
+    # Lose the container in the middle of a task. Nothing should resubmit it.
+    once = api("tasks", {"target": a, "command": "echo called >> ~/once; sleep 60"})
+    docker("exec", NAME, "sh", "-ec",
+           "for n in $(seq 1 50); do test ! -s /config/workspaces/" + a +
+           "/once || exit 0; sleep .1; done; exit 1")
+    docker("kill", NAME)
+    docker("rm", NAME)
+    start(base, tmp)
+    assert api("tasks/" + str(once["id"]))["state"] == "interrupted"
+    assert command(a, "cat ~/once") == "called"
+    print("Crash recovery did not repeat an accepted command.", flush=True)
+    for _ in range(85):
+        if not any(v["id"] == b for v in api("workspaces")["items"]):
+            break
+        time.sleep(1)
+    api("hosts", token=limited, expected=401)
+    assert api("tasks/" + str(pending["id"]))["state"] == "rejected"
+    assert api("events?kind=workspace&target=" + b)
+    stop()
+    # Read only the host-side mirror after the application has been removed.
+    raw = docker("run", "--rm", "--network", "none", "-v", FIXTURE + ":/site:ro",
+                 "--entrypoint", "sh", IMAGE, "-ec", "cd /site/config; test -s data/aissh.db; "
+                 "test -s data/master.key; test -s logs/aissh.log; test -s private/manager.log; "
+                 "test ! -e workspaces/" + b + "; test -f workspaces/" + a + "/proof; cat logs/audit-*.jsonl")
+    assert not any(x in raw for x in [marker, token, limited, t.PASSWORD, "BEGIN OPENSSH PRIVATE KEY"])
+    lines = [json.loads(line) for line in raw.splitlines()]
+    assert any(v["kind"] == "login" and v["state"] == "success" for v in lines)
+    assert any(v["kind"] == "ssh" and v.get("target") == remote for v in lines)
+    assert any(v.get("command") == "echo ssh-persist" and v["host"] == "SSH fixture · shell@target:2222"
+               and v.get("exit_code") == 0 for v in lines)
+    assert any(v.get("command") == "printf cli-ok" and v["source"] == "CLI" for v in lines)
+    assert any(v.get("command") == "printf mcp-ok" and v["source"] == "MCP" and v["state"] == "success" for v in lines)
+    assert any(v["id"] == once["id"] and v["state"] == "interrupted" for v in lines)
+    sequences = {v["seq"] for v in lines}
+    assert sequences == set(range(1, max(sequences) + 1))
+    assert any(v.get("target") == b and v["owner"] == "system" for v in lines)
+    print("Expiry, cleanup, audit sequencing, target hostname, command and redaction passed.", flush=True)
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Run this test with assertions enabled.")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            run(Path(tmp))
+    except Exception:
+        subprocess.run(["docker", "logs", "--tail", "15", NAME], check=False)
+        raise
+    finally:
+        for args in (["rm", "-f", NAME, SSH, NAME + "-invalid"], ["network", "rm", NAME], ["volume", "rm", FIXTURE]):
+            subprocess.run(["docker", *args], capture_output=True)
+        if not os.environ.get("AISSH_TEST_IMAGE"):
+            subprocess.run(["docker", "image", "rm", IMAGE], capture_output=True)

@@ -556,6 +556,10 @@ func (m *dockerManager) suspend(ctx context.Context, resume bool) error {
 	return nil
 }
 func (m *dockerManager) handle(w http.ResponseWriter, r *http.Request) {
+	handleControl(w, r, m.operate)
+}
+
+func handleControl(w http.ResponseWriter, r *http.Request, operate func(context.Context, managerRequest) (runtimeStates, error)) {
 	var in managerRequest
 	if err := decode(w, r, &in); err != nil {
 		writeError(w, err)
@@ -563,12 +567,12 @@ func (m *dockerManager) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
-	states, err := m.operate(ctx, in)
+	states, err := operate(ctx, in)
 	if err != nil {
 		var ae apiError
 		if !errors.As(err, &ae) {
 			log.Printf("manager %s %s: %v", in.Action, in.ID, err)
-			err = fail(502, "Docker 操作失败，请查看 manager 服务日志")
+			err = fail(502, "CloudShell 操作失败，请查看管理服务日志")
 		}
 		writeError(w, err)
 		return
@@ -625,7 +629,7 @@ func serveManager() error {
 		}
 		w.WriteHeader(200)
 	})
-	server := http.Server{Handler: mux, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 30 * time.Second, MaxHeaderBytes: 4096}
+	server := http.Server{Handler: mux, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 4096}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	log.Printf("CloudShell manager ready for %s (Unix socket only)", project)

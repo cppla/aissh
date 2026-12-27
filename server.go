@@ -87,7 +87,7 @@ func (a *App) router() http.Handler {
 			return
 		}
 		u, _ := a.authenticate(r)
-		_ = reply(w, map[string]bool{"loggedIn": u.Admin, "setup": len(p) == 0})
+		_ = reply(w, map[string]bool{"loggedIn": u.Admin, "setup": len(p) == 0, "standalone": a.standalone})
 	})
 	m.HandleFunc("POST /api/login", func(w http.ResponseWriter, r *http.Request) {
 		if e := a.signIn(w, r); e != nil {
@@ -242,7 +242,7 @@ func serve(dir string) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	lock, err := os.OpenFile(filepath.Join(dir, "service.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := os.OpenFile(filepath.Join(dir, "service.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return err
 	}
@@ -250,15 +250,38 @@ func serve(dir string) error {
 	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return fmt.Errorf("数据目录已被使用或无法锁定: %w", err)
 	}
+	logDir := env("AISSH_LOG_DIR", filepath.Join(dir, "logs"))
+	closeLog, e := serviceLog(logDir, "aissh.log")
+	if e != nil {
+		return e
+	}
+	defer closeLog()
 	a, e := newApp(dir, origin)
 	if e != nil {
 		return e
 	}
 	defer a.db.Close()
+	drain, e := a.auditWriter(logDir)
+	if e != nil {
+		return e
+	}
+	defer drain()
+	a.standalone = os.Getenv("AISSH_STANDALONE") == "1"
+	if a.standalone {
+		a.channels = standaloneChannels
+	}
 	if e = a.loadCloud(os.Getenv("AISSH_CLOUD_DIR"), env("AISSH_CLOUD_ADDR", "cloud:2222")); e != nil {
 		return e
 	}
 	s := &http.Server{Addr: addr, Handler: a.router(), ReadHeaderTimeout: 8 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16384}
+	listen := s.ListenAndServe
+	if a.standalone {
+		s.TLSConfig, e = directTLS(origin, os.Stdin)
+		if e != nil {
+			return e
+		}
+		listen = func() error { return s.ListenAndServeTLS("", "") }
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if path := os.Getenv("AISSH_MANAGER_SOCKET"); path != "" {
@@ -266,11 +289,11 @@ func serve(dir string) error {
 		a.jobs.Go(func() { a.monitorWorkspaces(ctx) })
 	}
 	done := make(chan error, 1)
-	go func() { done <- s.ListenAndServe() }()
-	log.Printf("AiSSH listening on %s", addr)
+	log.Printf("AiSSH listening on %s (TLS=%t)", addr, s.TLSConfig != nil)
+	go func() { done <- listen() }()
 	select {
 	case e = <-done:
-		return e
+		stop()
 	case <-ctx.Done():
 	}
 	deadline, end := context.WithTimeout(context.Background(), 6*time.Second)
@@ -287,7 +310,7 @@ func serve(dir string) error {
 	}
 	a.tasksMu.Unlock()
 	a.jobs.Wait()
-	return nil
+	return e
 }
 func main() {
 	var e error
@@ -298,6 +321,8 @@ func main() {
 		return
 	}
 	switch args[0] {
+	case "standalone":
+		e = standalone()
 	case "cloud":
 		// Replace the launcher so sshd receives container stop signals directly.
 		if len(args) != 1 || os.Geteuid() != 0 {
@@ -312,6 +337,9 @@ func main() {
 	case "serve":
 		e = serve(dir)
 	case "setup-code":
+		if _, err := os.Stat("/run/aissh/standalone"); err == nil {
+			dir = "/config/data"
+		}
 		var b []byte
 		if b, e = os.ReadFile(filepath.Join(dir, "setup-code")); e == nil {
 			fmt.Print(string(b))

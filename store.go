@@ -56,6 +56,7 @@ type App struct {
 	vault       cipher.AEAD
 	dir, origin string
 	cloud       *Host
+	standalone  bool
 	manager     cloudControl
 	channels    string
 	workspaceMu sync.Mutex
@@ -137,7 +138,7 @@ func newApp(dir, origin string) (app *App, err error) {
 		}
 	}()
 	db.SetMaxOpenConns(1)
-	if _, err = db.Exec(schema); err != nil {
+	if _, err = db.Exec(schema + auditSchema); err != nil {
 		return nil, err
 	}
 	if err = os.Chmod(file, 0600); err != nil {
@@ -221,11 +222,23 @@ func readEvent(r interface{ Scan(...any) error }) (v Event, err error) {
 }
 
 var authHeader = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*)(bearer|basic)\s+[^\s"']+`)
-var secrets = regexp.MustCompile(`(?i)((?:password|passwd|secret|token|api[_-]?key|authorization)\s*[:=]\s*|--(?:password|token|secret|api-key)\s+|bearer\s+)(?:"[^"]*"|'[^']*'|[^\s]+)`)
+
+const secretField = `(?:password|passwd|passphrase|secret|token|api[_-]?key|authorization)`
+const secretValue = `(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s]+)`
+
+var structuredSecrets = regexp.MustCompile(`(?i)(` + secretField + `["']\s*[:=]\s*)` + secretValue)
+var secrets = regexp.MustCompile(`(?i)(` + secretField + `\s*[:=]\s*|--(?:password|token|secret|api-key|passphrase)\s+|bearer\s+)` + secretValue)
 var apiKey = regexp.MustCompile(`ais_[A-Za-z0-9_-]{32,}`)
+var privateKeyBlock = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
+var uriPassword = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^/@\s:]+:)[^@/\s]+@`)
+var cliPassword = regexp.MustCompile(`(\b(?:sshpass|docker\s+login)\s+-p\s*)(?:"[^"]*"|'[^']*'|[^\s]+)`)
 
 func redact(s string) string {
+	s = privateKeyBlock.ReplaceAllString(s, "••••••")
+	s = uriPassword.ReplaceAllString(s, "${1}••••••@")
+	s = cliPassword.ReplaceAllString(s, "${1}••••••")
 	s = authHeader.ReplaceAllString(s, "$1••••••")
+	s = structuredSecrets.ReplaceAllString(s, `$1"••••••"`)
 	return apiKey.ReplaceAllString(secrets.ReplaceAllString(s, "$1••••••"), "ais_••••••")
 }
 

@@ -6,30 +6,58 @@
 
 ## 快速开始
 
-在运行 **Docker Engine 26+ 和 Docker Compose v2 或更新版** 的 Linux 主机或 Mac Docker Desktop 上进入项目目录。每个工作空间只挂载自己的通道子目录，需要 [Engine API 1.45](https://docs.docker.com/reference/api/engine/version-history/#v145-api-changes)。首次构建需要联网，前端资源已随源码提供。
+一个镜像，一条 `docker run`。在常开的 Linux Docker 服务器上运行，Mac 关机后，服务器已接收的后台任务仍会继续。默认入口自带 HTTPS 和多个 CloudShell。无需 Compose、反向代理、特权容器或 Docker 套接字。
 
-部署包含一个可以访问本机 Docker 引擎的管理服务。请使用自己管理的 Docker 主机，先了解[权限和隔离范围](#权限和隔离范围)。
+**首次部署**　主机需启用 [Landlock](https://docs.kernel.org/userspace-api/landlock.html) 和 [seccomp](https://docs.docker.com/engine/security/seccomp/)，推荐使用仍受支持的 Linux 6.1 或更新内核。启动时自动验证，检查失败时拒绝运行。已有 Compose 数据卷请看 [兼容部署与升级](deploy/COMPOSE.md)，单容器版不会自动导入旧卷。
 
-```sh
-docker compose up -d --build --wait
-docker compose exec aissh aissh setup-code
-```
-
-打开 [本机工作台](http://127.0.0.1:8022/)，粘贴第二条命令输出的一次性初始化码，设置至少 12 位的管理员密码。初始化成功后服务会删除该码。没有默认账号密码，无公开注册。管理员为固定单用户，网页登录有效期 12 小时。
-
-整套服务只需一个镜像。已有对应架构的[离线包](deploy/OFFLINE.md)时，在解压出的 `aissh` 目录执行 `sh start.sh` 即可。已有镜像标签时可使用[单镜像部署](#单镜像部署)。
-
-### 部署到自己的 Linux 服务器
-
-**需要 Mac 关机后任务继续跑时，把整套 Compose 服务部署在常开的服务器上。** 如果 Docker Desktop 运行在 Mac 上，Mac 关机就会停止服务。AiSSH 主机要能够访问受管主机的 SSH 端口。
-
-默认只向部署主机的 `127.0.0.1:8022` 发布 Web 服务。首次使用建议保留这个设置。部署完成后，在 Mac 建立 SSH 本地转发，替换自己的登录名和服务器地址。
+1. 将完整证书链和对应的未加密私钥放到 `/data/aissh/ssl/`，例如 `server.pem` 和 `server.key`。私钥仅供宿主机管理员读取，建议 `chmod 600 /data/aissh/ssl/server.key`。目录中只有一对同名的 `.pem` 和 `.key` 时自动识别。文件名不同或有多套证书时，在下面命令中指定 `-e AISSH_TLS_CERT=/ssl/fullchain.pem -e AISSH_TLS_KEY=/ssl/privkey.pem`。使用普通文件，更新证书后执行 `docker restart aissh`。
+2. 在仓库根目录构建当前架构的镜像。已有本版镜像可跳过。
 
 ```sh
-ssh -N -L 127.0.0.1:18022:127.0.0.1:8022 user@server
+docker build -t cppla/aissh:latest .
 ```
 
-用浏览器打开 [转发后的工作台](http://127.0.0.1:18022/)，CLI 登录时也使用该地址。关闭转发会断开交互终端，已经提交的后台任务会继续。需要域名时见 [HTTPS 部署](#https-部署)。
+3. 将 `ssh.example.com` 改为证书对应的实际域名。`AISSH_ORIGIN` 包含浏览器使用的端口，不含路径。请按需限制防火墙来源。
+
+```sh
+docker run -d \
+  --name=aissh --hostname=aissh --restart=always \
+  --read-only --security-opt=no-new-privileges:true \
+  --tmpfs /run:rw,noexec,nosuid,nodev,size=128m,mode=755 \
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777 \
+  -p 8443:8443 \
+  -e TZ=Asia/Shanghai \
+  -e AISSH_ORIGIN=https://ssh.example.com:8443 \
+  -v /data/aissh/config:/config \
+  -v /data/aissh/ssl:/ssl:ro \
+  cppla/aissh:latest
+```
+
+打开 `https://ssh.example.com:8443`。首次登录在宿主机执行 `docker exec aissh aissh setup-code`，粘贴一次性初始化码并设置至少 12 位的密码。初始化成功后自动删除该码。没有默认密码或公开注册。服务未启动时可用 `docker logs --tail=50 aissh` 查看原因。
+
+## 持久数据和备份
+
+`/data/aissh/config` 是 AiSSH 专用目录，启动时会设置子目录的所有者和权限。所有需保留的服务数据都在一个宿主机挂载中。证书目录单独只读挂载。单容器模式不会创建额外的 Docker 命名卷。
+
+| 宿主机路径 | 保留内容 |
+| --- | --- |
+| `/data/aissh/config/data/` | `aissh.db` 及 SQLite 辅助文件、`master.key`、管理员设置、主机与加密 SSH 凭据、令牌授权、登录和操作记录、任务输出、终端回放 |
+| `/data/aissh/config/logs/audit-YYYY-MM-DD.jsonl` | 按服务时区分日追加的登录、SSH、主机、命令、任务状态、退出码和管理操作 |
+| `/data/aissh/config/logs/aissh.log` | Web 服务运行日志 |
+| `/data/aissh/config/private/` | 管理服务和本地 SSH 错误日志 `manager.log`、各空间的身份密钥、用户分配、运行状态和到期时间 |
+| `/data/aissh/config/workspaces/cloud/` | 默认 CloudShell 主目录 |
+| `/data/aissh/config/workspaces/cs-*/` | 每个新空间各自的主目录，临时空间到期后自动删除 |
+| `/data/aissh/ssl/` | 已有证书链与私钥 |
+
+查看最近的命令及目标，可以直接在宿主机运行
+
+```sh
+grep -h '"command":' /data/aissh/config/logs/audit-*.jsonl | tail -20
+```
+
+`host` 保存当时的主机名、SSH 账号和地址，工作空间记录名称和唯一 ID。`target` 用于按目标关联，`id` 关联同一条命令的多次状态变化，`parent` 关联终端或父任务。审计事件和待写队列在同一个 SQLite 事务中提交。文件写入失败时自动重试，异常断电后可按 `seq` 去重。文件不包含原始输出、终端回放或凭据字段。命令文本会遮盖部分常见敏感字段，仍请避免在命令行中放入秘密。
+
+**重建和备份**　先等后台任务结束，运行 `docker stop aissh`，完整备份 `/data/aissh` 并保留数字 UID、GID 和权限。将备份存入受保护的位置。重建时删除已停止的容器，使用上面的启动命令和原目录。数据库和主密钥必须一起恢复。已完成的记录和未到期的空间保留，网页登录需要重新认证。正在运行的进程、交互连接、临时目录和内存会话不会随容器迁移，未完成的命令不会自动重放。请勿让多个实例共用同一数据目录。
 
 ## 使用
 
@@ -41,35 +69,27 @@ ssh -N -L 127.0.0.1:18022:127.0.0.1:8022 user@server
 
 ### 创建多个 CloudShell
 
-在终端左侧「工作空间」旁点 **＋ 新建**，填写名称，选择保留方式，再点「创建并打开」。每个空间拥有独立容器、工作卷、SSH 身份和 AI 授权。标签栏的 `+` 则用于在同一个空间里多开会话。默认空间 `cloud` 由 Compose 管理，升级后继续使用原来的数据。
+在终端左侧「工作空间」旁点 **＋ 新建**，填写名称，选择保留方式，再点「创建并打开」。每个空间拥有独立用户、主目录、SSH 身份和 AI 授权。标签栏的 `+` 则用于在同一个空间里多开会话。默认空间 `cloud` 始终可用，主目录随挂载保留。
 
 | 保留方式 | 适合用途 | 文件和到期行为 |
 | --- | --- | --- |
-| 持久 | 个人开发、Codex 项目 | 停止、重启和重建都保留 `/home/shell`，手动删除时清理 |
+| 持久 | 个人开发、Codex 项目 | 停止、重启和重建都保留 `$HOME`，手动删除时清理 |
 | 临时 | 短期测试、一次性任务 | 页面可选 5 分钟到 7 天，默认 1 小时。从创建起计时，停止、重启、重建均不续期 |
 
 ![新建临时 CloudShell](docs/cloudshell.png)
 
-- 单个部署最多新建 12 个空间，另有默认空间。新空间默认 1 核 CPU、512 MiB 内存、256 个进程，CPU 可选 0.5 至 4 核，内存可选 256 MiB 至 4 GiB。创建时确定资源上限和联网方式，限额依赖 Docker 主机的 [cgroup 支持](https://docs.docker.com/engine/containers/resource_constraints/)。工作卷没有磁盘配额。
-- 点空间右侧的 `…` 管理空间。重建使用当前部署指定的本地 AiSSH 镜像，保留工作卷、身份、授权和到期时间，临时文件和运行中进程会丢失。手动停止、重启、重建或删除会断开终端，请先结束后台任务和待审批请求。永久删除须输入完整名称。
-- 临时空间到期后不再接收任务，终端断开，后台任务中断，待审批命令作废。管理服务每 10 秒检查并回收容器、卷、专用网络和连接身份，即使 Web 服务停止也能清理。管理服务或 Docker 离线时会在恢复后补清理。历史审计、命令输出和回放按原策略保留，删除工作卷不会擦除审计或已有备份。
-- 在管理窗口点「授权 AI」会预选当前空间，默认逐条审批。仅网页登录的管理员可以管理空间。删除或到期清理时，服务会从令牌里去掉该空间的授权。只授权了这个空间的令牌会失效，其他授权保留。重新创建同名空间会得到新 ID，需要重新授权。
+- 默认空间外最多可新建 12 个空间。新空间默认断网，联网后可访问互联网和服务器可达的内网。默认空间可联网。
+- 点空间旁的 `…` 可停止、启动、重启、重建、删除或授权 AI。重建会结束该空间的进程，保留主目录、身份、授权和原到期时间。永久删除须输入完整名称。
+- 临时空间到期会断开终端、中断任务、拒绝待审批命令、回收工作文件和授权。服务离线期间到期的空间会在启动时补清理。历史审计、任务输出、回放和已有备份保留。
+- 只有网页登录的管理员可以管理空间。AI 默认逐条审批。删除空间会移除其令牌授权，只授权给该空间的令牌会失效。重新创建同名空间会得到新 ID。
 
 ### 权限和隔离范围
 
-Compose 用同一份镜像启动三个常驻容器。每新建一个空间，管理服务就用同一镜像再启动一个独立容器。无需手工建网络、建密钥或运行 Docker-in-Docker。
+单容器版适用于个人管理的可信环境。管理进程以 root 初始化，Web 服务使用 UID 10001，各空间使用不同的普通用户（UID 20000 至 20012）。管理接口和内部 SSH 均使用私有 Unix 套接字，只需发布 HTTPS 端口。SSH 仅允许对应空间的公钥登录，禁止端口转发。
 
-| 启动命令 | 职责 | 权限和接口 |
-| --- | --- | --- |
-| `aissh serve` | 网页、任务、凭据、授权和审计 | 非 root 用户运行，只向宿主机回环地址发布 Web 端口 |
-| `aissh manager` | 管理本项目的独立空间 | 无网络，只接受私有 Unix 套接字上的固定操作 |
-| `aissh cloud` | 默认和新建 CloudShell，带 Bash、Python 3、Git、curl | SSH 服务以 root 初始化，会话使用普通用户。默认空间可联网，新建空间默认断网 |
+空间共享内核和容器资源。每个会话在执行命令前应用文件访问和系统调用限制，工作文件放在自己的 `$HOME`，临时文件请使用 `$TMPDIR`。可选 1、2、4 个逻辑核，单进程[虚拟地址空间上限](https://man7.org/linux/man-pages/man2/getrlimit.2.html)为 256 MiB 至 4 GiB，默认 512 MiB，每个工作用户最多 128 个进程或线程。没有独立的容器内存、CPU 时间或磁盘配额。请监控磁盘占用，避免运行不受信任的多租户代码。
 
-**只有管理服务挂载 Docker 套接字。** 它在创建或重建前核对本地镜像的启动入口和版本标记，再按镜像 ID 启动容器。网页和 AI 无法指定镜像、启动命令、宿主机目录或端口映射。Web 与所有工作空间均无 Docker 套接字。管理服务本身拥有较高的 Docker 管理权限，须信任部署镜像和 Docker 主机，详见 [Docker 引擎的权限说明](https://docs.docker.com/engine/security/#docker-daemon-attack-surface)。非标准套接字路径可在 `.env` 中设置 `AISSH_DOCKER_SOCKET`，应指向同一个部署引擎。
-
-新建空间默认[关闭网络](https://docs.docker.com/engine/network/drivers/none/)，Web 终端和已授权任务仍可通过各自的 Unix 套接字连接，SSH 使用独立密钥和主机指纹。勾选「允许联网」后，空间使用独立的桥接网络，可能访问互联网、内网和宿主机网络服务。需要更细的出站限制时应在主机配置防火墙。
-
-操作账号为普通用户 `shell`，新增空间的系统文件只读，可写工作目录为 `/home/shell`。**授权某个空间意味着可读写该空间的全部工作文件。** 请勿放入生产密钥、管理员令牌或其他人的数据。容器共享宿主机内核，建议仅在可信个人环境使用。
+**授权某个空间意味着可以读写该空间的全部工作文件。** 不要把生产密钥、管理员令牌或其他人的数据放入工作空间。如需每个工作空间使用独立容器和 cgroup，可选用 [Compose 部署](deploy/COMPOSE.md#权限和隔离范围)。
 
 ### CLI 与 MCP
 
@@ -78,7 +98,7 @@ Compose 用同一份镜像启动三个常驻容器。每新建一个空间，管
 ```sh
 go build -trimpath -o bin/aissh .
 export PATH="$PWD/bin:$PATH"
-aissh login http://127.0.0.1:8022
+aissh login https://ssh.example.com:8443
 aissh hosts
 aissh run cloud 'pwd && uptime'
 # 若已创建名为 Codex 的空间，并授权给此令牌
@@ -120,62 +140,11 @@ MCP 提交任务请使用 `list_hosts` 返回的准确 ID。受管空间的 `wor
 1. 后台命令提交时先记账，记录发起人、令牌 ID、来源、时间、目标账号、状态和退出码。CLI、MCP 标记由适配器申报，身份授权以服务端校验的令牌为准。同名令牌可按 ID 区分。
 2. 记录网页登录成功和失败、退出、SSH 登录、主机变更、CloudShell 生命周期、令牌和审批操作。Web 终端捕获输出用于回放，不记录原始按键。Bash 4.4+ 有 `base64` 且命令钩子正常时另记提交的命令行和返回码，终端底栏会标明是否启用。其他 Shell 以会话输出为准。回放压缩空闲时间，在当前窗口宽度下呈现。
 3. **录屏和客户端命令记录不能保证主机级全覆盖**。脚本内部、交互程序、嵌套会话、被修改的 shell 钩子、绕开 AiSSH 的访问都可能无法逐条还原。服务器管理员也可修改数据库。需要合规审计时，应配合目标机审计和受保护的异地存档。
-4. 单次任务输出保留前 1 MiB，单个交互会话回放保留前 8 MiB。不会自动清理历史，请监控卷容量。命令摘要和任务输出做常见敏感字段遮盖，覆盖有限。执行时回显的令牌、文件内容和其他敏感数据可能留在回放里。尽量使用不回显的密钥输入方式。
+4. 单次任务输出保留前 1 MiB，单个交互会话回放保留前 8 MiB。不会自动清理历史，请监控磁盘容量。命令摘要和任务输出做常见敏感字段遮盖，覆盖有限。执行时回显的令牌、文件内容和其他敏感数据可能留在回放里。尽量使用不回显的密钥输入方式。
 5. 关闭浏览器不影响后台任务。取消、超时和连接丢失后，应在目标机核实远端子进程的状态。服务重启不会自动重放未完成的命令，异常中断的运行中或排队任务会标记为中断。当前版本采用单实例运行。
-6. SSH 凭据、执行所需的命令原文、任务输出和录制数据用 AES-GCM 加密，管理员密码使用 Argon2id，令牌以哈希保存。主机信息和可搜索的审计字段以明文保存。加密密钥与数据库保存在同一数据卷，能读取整个卷的人可解密，请保护宿主机与备份。
+6. SSH 凭据、执行所需的命令原文、任务输出和录制数据用 AES-GCM 加密，管理员密码使用 Argon2id，令牌以哈希保存。主机信息和可搜索的审计字段以明文保存。加密密钥与数据库保存在同一数据目录，能读取整个卷的人可解密，请保护宿主机与备份。
 
-## HTTPS 部署
-
-默认只接受回环主机名。需要远程域名时，在项目目录的 `.env` 设置下列变量并重新运行 `docker compose up -d`。应用自身监听 HTTP，外层应由可信反向代理提供 TLS，保留 Host 并转发 WebSocket。仅在代理覆盖真实来源头且无其他入口时启用 `AISSH_TRUST_PROXY`，否则默认记录直连地址，例如容器网关。
-
-```dotenv
-AISSH_ORIGIN=https://ssh.example.com
-AISSH_TRUST_PROXY=1
-AISSH_PORT=8022
-```
-
-同一主机运行的 [Caddy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy) 可使用下面的配置，替换为实际域名。建议同时收紧防火墙，限制到个人设备或私有网络。
-
-```caddyfile
-ssh.example.com {
-    reverse_proxy 127.0.0.1:8022 {
-        header_up X-Real-IP {remote_host}
-    }
-}
-```
-
-## 维护和备份
-
-```sh
-docker compose ps
-docker compose logs --tail=60
-docker compose stop
-docker compose start
-```
-
-**原地升级**　先结束任务并备份，沿用原目录和 Compose 项目名，更新代码后执行 `docker compose up -d --build --wait`。原来的管理员、默认空间、令牌与历史记录继续有效。管理服务正常退出时会停止运行中的受管容器，再次启动时恢复这些容器。手动停止的空间仍保持停止。原有受管空间保留各自的镜像版本，需要更新时在网页点「重建」。
-
-**备份**　停服后备份 `data`（SQLite 和主密钥）、`home`、`bridge`、`keys`（默认空间）、`channels`（各空间的 SSH 身份）、`control`（恢复标记），以及每个独立空间的工作卷。以下命令可列出独立工作卷，请将项目名替换为实际值。
-
-```sh
-docker volume ls --filter label=io.aissh.project=aissh
-```
-
-恢复时保留原项目名、卷名、标签、所有者和权限。工作卷标签包含创建参数与绝对到期时间，恢复数据不会延长时限。丢失 `master.key` 将无法解密原凭据和历史输出。不要执行 [`docker compose down -v`](https://docs.docker.com/reference/cli/docker/compose/down/)，它会删除 Compose 命名卷。彻底卸载前请先从页面删除独立空间，避免遗留受管工作卷和容器。
-
-### 单镜像部署
-
-源码部署直接使用快速开始的命令。根目录的 `Dockerfile` 只构建一次，默认镜像名为 `<Compose 项目名>-aissh`。有可用的镜像后，可在源码目录生成独立部署文件，再单独复制到服务器并命名为 `compose.yaml`。将下方示例替换为已发布或已加载的统一镜像，正式部署建议固定版本或摘要。
-
-```sh
-sh deploy/image-compose.sh cppla/aissh:latest > compose.images.yaml
-docker compose -f compose.images.yaml up -d --wait
-docker compose -f compose.images.yaml exec aissh aissh setup-code
-```
-
-从双镜像版升级时换用新的 Compose 文件，保留项目名、数据卷与 `.env`。旧的独立空间会沿用原容器，按需点「重建」切换到统一镜像。请在所有旧空间完成迁移后再清理旧镜像。
-
-### 构建与发布
+## 构建与发布
 
 在支持三个目标平台的 Buildx 构建器上，以下命令会向仓库发布一个多架构标签。仅在准备发布且拥有目标仓库写权限时运行。
 
@@ -192,11 +161,12 @@ docker buildx build --platform linux/amd64,linux/arm64,linux/arm/v7 \
 go test -race ./...
 go vet ./...
 # 可选，使用一次性 Docker 项目，含真实的 1 分钟到期测试
-python3 deploy/test-workspaces.py
+python3 -B deploy/test-standalone.py
+python3 -B deploy/test-workspaces.py
 go build -o bin/aissh .
 bin/aissh serve
 ```
 
-原生模式使用 `AISSH_DATA`（默认 `./data`）和 `AISSH_LISTEN`（默认 `127.0.0.1:8022`）。首次运行在另一终端执行 `bin/aissh setup-code`。未提供 `AISSH_CLOUD_DIR` 时只提供普通 SSH 主机，完整 CloudShell 环境建议使用 Compose。内置终端依赖已随源码存放，更新依赖时运行 `pnpm install --frozen-lockfile --ignore-scripts && pnpm vendor`。
+原生模式使用 `AISSH_DATA`（默认 `./data`）和 `AISSH_LISTEN`（默认 `127.0.0.1:8022`）。首次运行在另一终端执行 `bin/aissh setup-code`。未提供 `AISSH_CLOUD_DIR` 时只提供普通 SSH 主机，完整 CloudShell 环境建议使用镜像默认入口。内置终端依赖已随源码存放，更新依赖时运行 `pnpm install --frozen-lockfile --ignore-scripts && pnpm vendor`。
 
 测试覆盖初始化与会话、同源校验、令牌范围和撤销、主机指纹、SSH 执行、任务审批与重复提交、取消与超时、记录分包和导出、重启恢复、独立空间的权限与资源、生命周期、到期清理和重试。

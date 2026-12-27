@@ -9,4 +9,6 @@
 deploy/*
 !deploy/cloud-entry.sh
 !deploy/sshd_config
+!deploy/sshd_local
+!deploy/workspace-shell.c
 !LICENSE

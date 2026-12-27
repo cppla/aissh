@@ -1,0 +1,17 @@
+# A single connection from a private Unix socket, supplied by the supervisor.
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+AuthenticationMethods publickey
+DisableForwarding yes
+PermitTunnel no
+PermitUserEnvironment no
+PermitUserRC no
+PrintMotd no
+MaxAuthTries 2
+MaxSessions 1
+LoginGraceTime 10
+ClientAliveInterval 60
+ClientAliveCountMax 3
+LogLevel ERROR

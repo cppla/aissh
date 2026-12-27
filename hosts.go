@@ -41,6 +41,9 @@ func (h Host) label() string {
 	if h.Workspace != nil {
 		return h.Name + " · " + h.ID
 	}
+	if h.ID == "cloud" && h.socket != "" {
+		return h.Name + " · " + h.User
+	}
 	if h.Address == "" {
 		return h.Name
 	}
@@ -97,6 +100,18 @@ func (a *App) loadCloud(dir, addr string) error {
 	return nil
 }
 func (h *Host) readIdentity(dir string) error {
+	if filepath.Dir(dir) == standaloneChannels {
+		user, err := os.ReadFile(filepath.Join(dir, "user"))
+		if err != nil {
+			return err
+		}
+		n, err := strconv.Atoi(strings.TrimPrefix(string(user), "ws"))
+		if err != nil || n < 0 || n > maxWorkspaces || string(user) != "ws"+strconv.Itoa(n) {
+			return errors.New("CloudShell 用户信息无效")
+		}
+		h.User = string(user)
+		h.socket = filepath.Join(dir, "ssh.sock")
+	}
 	pin, e := os.ReadFile(filepath.Join(dir, "host.pub"))
 	if e != nil {
 		return e

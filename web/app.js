@@ -32,6 +32,7 @@ const logo = `<div class="logo"><img src="/mark.svg" width="30" height="30" alt=
 const root = $('#app'),
   dialog = $('#dialog')
 export let hosts = [],
+  standalone = false,
   page = 'terminal'
 let toastTimer,
   loggedIn = false,
@@ -223,7 +224,7 @@ function loginView(setup) {
  <section class="auth-pane"><form class="signin">${logo}<div class="login-key">${i(setup ? 'ShieldCheck' : 'Fingerprint', 28)}</div>
  <h2>${title}</h2>
  <p>${setup ? '创建个人管理员密码，完成首次设置。' : '输入管理员密码，登录 AiSSH 工作台。'}</p>
- ${setup ? field('一次性初始化码', '<input name="setup" autocomplete="off" required placeholder="粘贴服务端生成的初始化码">', `<small>在部署目录运行以下命令获取</small><div class="code">docker compose exec aissh aissh setup-code${ib('Copy', '复制命令', 'copycode')}</div>`) : ''}
+ ${setup ? field('一次性初始化码', '<input name="setup" autocomplete="off" required placeholder="粘贴服务端生成的初始化码">', `<small>在服务器上运行以下命令获取</small><div class="code">${standalone ? 'docker exec' : 'docker compose exec'} aissh aissh setup-code${ib('Copy', '复制命令', 'copycode')}</div>`) : ''}
  <input type="hidden" name="username" autocomplete="username" value="admin">
  ${field(setup ? '设置密码' : '管理员密码', password('password', setup ? 'new-password' : 'current-password', setup ? '至少 12 位' : '请输入密码'))}
  ${setup ? field('确认密码', password('confirm', 'new-password', '再次输入密码')) : ''}
@@ -257,6 +258,7 @@ function logoutUI() {
 async function workspace() {
   const [allHosts, cloud] = await Promise.all([api('hosts'), api('workspaces')])
   hosts = allHosts
+  standalone = cloud.standalone
   spaceLimit = cloud.enabled ? cloud.limit : 0
   serverOffset = cloud.now - Date.now()
   loggedIn = true
@@ -416,7 +418,7 @@ const spaceStates = {
   stopped: '已停止',
   creating: '创建中',
   updating: '处理中',
-  missing: '容器缺失',
+  missing: '空间缺失',
   deleting: '清理中',
   error: '未就绪',
 }
@@ -503,8 +505,8 @@ function newSpace() {
     </div>
     <div id="ttl" hidden>${field('保留时长', `<select name="ttlMinutes">${options({ 5: '5 分钟', 15: '15 分钟', 30: '30 分钟', 60: '1 小时', 240: '4 小时', 720: '12 小时', 1440: '1 天', 4320: '3 天', 10080: '7 天' }, '60')}</select>`)}</div>
     <div class="cols">
-      ${field('CPU 上限', '<select name="cpu"><option value="0.5">0.5 核</option><option value="1" selected>1 核</option><option value="1.5">1.5 核</option><option value="2">2 核</option><option value="4">4 核</option></select>')}
-      ${field('内存上限', `<select name="memory">${options({ 256: '256 MiB', 512: '512 MiB', 768: '768 MiB', 1024: '1 GiB', 2048: '2 GiB', 4096: '4 GiB' }, '512')}</select>`)}
+      ${field(standalone ? '可用逻辑核数' : 'CPU 上限', `<select name="cpu">${(standalone ? [1, 2, 4] : [0.5, 1, 1.5, 2, 4]).map(n => `<option value="${n}"${n === 1 ? ' selected' : ''}>${n} 核</option>`).join('')}</select>`)}
+      ${field(standalone ? '单进程地址空间' : '内存上限', `<select name="memory">${options({ 256: '256 MiB', 512: '512 MiB', 768: '768 MiB', 1024: '1 GiB', 2048: '2 GiB', 4096: '4 GiB' }, '512')}</select>`)}
     </div>
     <label class="space-network"><input type="checkbox" name="network"><span>允许联网<small>开启后可访问互联网及服务器所在的内网。</small></span></label>
     <div id="space-tip"></div>`,
@@ -536,7 +538,9 @@ function newSpace() {
     $('#ttl').hidden = !temp
     $('#space-tip').innerHTML = temp
       ? info('创建后开始计时，停止或重启不续期。到期将中断任务并删除文件，审计记录保留。', 'Clock3')
-      : info('独立容器和工作目录，重建保留 /home/shell。新空间需要单独授权给 AI。')
+      : info(standalone
+          ? '每个空间使用独立用户和工作目录，共享容器资源。文件保存在宿主机，新空间需单独授权给 AI。'
+          : '独立容器和工作目录，重建保留 /home/shell。新空间需要单独授权给 AI。')
   }
   for (const el of all('[name=mode]')) el.onchange = explain
   explain()
@@ -558,10 +562,10 @@ function manageSpace(id) {
       <div><h3>${h(x.name)}</h3><small>${s.expires ? '临时' : '持久'} · ${s.network ? '允许联网' : '网络关闭'}</small></div>
       <span class="status ${running ? 'success' : ''}"><b></b>${expired ? '已到期' : spaceStates[s.state]}</span>
     </div>
-    ${dl([['资源上限', s.cpu + ' 核 CPU · ' + s.memory + ' MiB'], ['工作目录', '/home/shell'], ['创建时间', date(s.created)], ...(s.expires ? [['到期时间', date(s.expires)]] : [])])}
+    ${dl([['资源上限', s.cpu + (standalone ? ' 逻辑核 · 单进程地址空间 ' : ' 核 CPU · ') + s.memory + ' MiB'], ['工作目录', standalone ? '/config/workspaces/' + id : '/home/shell'], ['创建时间', date(s.created)], ...(s.expires ? [['到期时间', date(s.expires)]] : [])])}
     <div class="space-id"><small>CLI / MCP 目标 ID</small><div class="code">${h(id)}${ib('Copy', '复制目标 ID', 'copycode')}</div></div>
     ${s.expires ? info('到期时会中断所有任务并删除工作文件，审计记录保留。', 'Clock3') : ''}
-    ${s.state === 'missing' || s.state === 'error' ? info('请检查管理服务与数据卷，然后尝试重建。原工作目录会保留。', 'TriangleAlert') : ''}
+    ${s.state === 'missing' || s.state === 'error' ? info('请检查管理服务与数据挂载，然后尝试重建。原工作目录会保留。', 'TriangleAlert') : ''}
     ${
       busy
         ? ''
@@ -599,9 +603,9 @@ async function spaceAction(id, op) {
   if (op === 'start') return run()
   const label = { stop: '停止', restart: '重启', rebuild: '重建', delete: '删除' }[op]
   const note = remove
-    ? '将永久删除容器和所有工作文件，撤销该空间的 AI 授权。此操作无法撤销，历史审计记录会保留。'
+    ? '将永久删除空间和所有工作文件，撤销该空间的 AI 授权。此操作无法撤销，历史审计记录会保留。'
     : op === 'rebuild'
-      ? '将从当前镜像重新创建容器。/home/shell 下的文件、空间 ID 和 AI 授权会保留。'
+      ? '将重置运行环境。工作目录中的文件、空间 ID 和 AI 授权会保留。'
       : '工作目录会保留。' + (x.workspace.expires ? '临时空间的到期时间不变。' : '')
   formModal(
     label + ' CloudShell',
@@ -1070,6 +1074,7 @@ document.addEventListener('keydown', (e) => {
 async function init() {
   try {
     const auth = await api('session')
+    standalone = auth.standalone
     if (auth.loggedIn) await workspace()
     else loginView(auth.setup)
   } catch (e) {

@@ -1,4 +1,4 @@
-import { $, i, ib, h, page, api, currentHost, toast } from './app.js'
+import { $, i, ib, h, page, api, currentHost, toast, standalone } from './app.js'
 export const tabs = []
 let sequence = 0,
   chosen = '',
@@ -54,7 +54,7 @@ function status() {
   const online = t.state === 'open',
     lost = t.state === 'closed'
   bar.innerHTML = `<span class="connection ${t.state}"><b></b>${online ? '已连接' : lost ? '已断开' : '连接中'}</span>
- <span class="path">${t.host.workspace ? h(t.host.name) + ' · ' + (t.host.workspace.network ? '允许联网' : '网络关闭') : h(t.host.user) + '@' + h(t.host.address) + ':' + t.host.port}</span>
+ <span class="path">${t.host.workspace ? h(t.host.name) + ' · ' + (t.host.workspace.network ? '允许联网' : '网络关闭') : standalone && t.host.id === 'cloud' ? 'CloudShell · ' + h(t.host.user) : h(t.host.user) + '@' + h(t.host.address) + ':' + t.host.port}</span>
  ${lost ? `<button data-act="reconnect" data-id="${t.uid}">${i('RefreshCw', 13)}重新连接</button>` : ''}
  <span class="spacer"></span>${t.record ? `<span class="audit-type" title="${t.tracked ? 'Bash 命令与终端输出' : '当前仅记录终端输出，后台任务始终逐条记录'}">${t.tracked ? 'Bash 命令' : '仅输出'} · ${t.limited ? '回放已满' : '回放'}</span>` : ''}${t.record ? `<button data-act="detail" title="查看终端记录" data-id="${h(t.record)}">${i('FileClock', 14)} 记录 #${h(t.record)}</button>` : ''}
  <span class="size">${t.term.cols} × ${t.term.rows}</span><span class="encoding">UTF-8</span>`
@@ -123,7 +123,8 @@ function banner(t) {
   const mode = expires
     ? '临时目录 · ' + new Date(expires).toLocaleString('sv-SE') + ' 到期删除'
     : '持久化目录'
-  t.term.writeln('  ' + lilac + '     ' + muted + '/home/shell · ' + mode + end)
+  const home = standalone ? '/config/workspaces/' + t.host.id : '/home/shell'
+  t.term.writeln('  ' + lilac + '     ' + muted + home + ' · ' + mode + end)
   t.term.writeln('')
 }
 function attach(t) {
