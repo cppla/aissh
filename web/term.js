@@ -1,45 +1,55 @@
-import { $, i, ib, h, page, api, currentHost, toast, standalone, sshLabel } from './app.js'
+import { device } from './brand.js'
+import { $, i, ib, h, hosts, page, api, currentHost, toast, standalone, sshLabel } from './app.js'
 export const tabs = []
 let sequence = 0,
   chosen = '',
   observer,
   player
-const theme = {
-  background: '#101116',
-  foreground: '#e1e3ed',
-  cursor: '#b2a0ff',
-  cursorAccent: '#101116',
-  selectionBackground: '#594f89aa',
-  black: '#242630',
-  red: '#ff7d86',
-  green: '#5bdfb4',
-  yellow: '#efc778',
-  blue: '#81afff',
-  magenta: '#c099ff',
-  cyan: '#76d8ed',
-  white: '#e1e3ed',
-  brightBlack: '#85899e',
-  brightRed: '#ff9ba1',
-  brightGreen: '#73eac5',
-  brightYellow: '#ffda93',
-  brightBlue: '#98bcff',
-  brightMagenta: '#c7adff',
-  brightCyan: '#a4eeff',
-  brightWhite: '#fff',
+const palettes = {
+  light: {
+    background: '#ffffff', foreground: '#292b30',
+    cursor: '#e9571c', cursorAccent: '#ffffff', selectionBackground: '#ef681c32',
+    black: '#16212b', red: '#be3137', green: '#097354', yellow: '#916115',
+    blue: '#2559ac', magenta: '#9a4088', cyan: '#056e87', white: '#e0e6ea',
+    brightBlack: '#666972', brightRed: '#cf3644', brightGreen: '#007963', brightYellow: '#bf4510',
+    brightBlue: '#175fbe', brightMagenta: '#8544b4', brightCyan: '#087688', brightWhite: '#ffffff',
+  },
+  dark: {
+    background: '#101113', foreground: '#e1e2e5',
+    cursor: '#ff773d', cursorAccent: '#101113', selectionBackground: '#ff844f54',
+    black: '#25262a', red: '#ff8184', green: '#65d5ab', yellow: '#eab96a',
+    blue: '#8aafff', magenta: '#dc9dd4', cyan: '#83d9e9', white: '#e2e9ed',
+    brightBlack: '#9fa2ab', brightRed: '#ffa0a3', brightGreen: '#75e6bc', brightYellow: '#ff9965',
+    brightBlue: '#99c1ff', brightMagenta: '#cfb3ff', brightCyan: '#a1ebfe', brightWhite: '#ffffff',
+  },
 }
-const fontSize = () => Number(localStorage.getItem('font')) || 14
+const palette = () => palettes[document.documentElement.dataset.theme]
+document.addEventListener('appearancechange', () => {
+  for (const t of tabs) t.term.options.theme = palette()
+  if (player) player.term.options.theme = palette()
+})
+export let fontSize = 14
+try {
+  const saved = Number(localStorage.getItem('font'))
+  if (saved >= 12 && saved <= 20) fontSize = saved
+} catch {}
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
+reducedMotion.addEventListener('change', () => {
+  for (const t of tabs) t.term.options.cursorBlink = !reducedMotion.matches
+})
 function terminal(readOnly = false) {
   return new Terminal({
     fontFamily: '"SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace',
-    fontSize: readOnly ? 13 : fontSize(),
-    theme,
-    cursorBlink: !readOnly,
+    fontSize: readOnly ? 13 : fontSize,
+    theme: palette(),
+    minimumContrastRatio: 4.5,
+    cursorBlink: !readOnly && !reducedMotion.matches,
     cursorStyle: 'block',
     cursorInactiveStyle: 'none',
     scrollback: 10000,
     allowProposedApi: false,
     disableStdin: readOnly,
-    lineHeight: 1.33,
+    lineHeight: 1.4,
     macOptionIsMeta: true,
   })
 }
@@ -98,6 +108,9 @@ function status() {
  <span class="size">${t.term.cols} × ${t.term.rows}</span><span class="encoding">UTF-8</span>`
   if (remoteOpen(t)) showLatency(t)
 }
+function revealTab() {
+  $('.tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+}
 export function layout() {
   const bar = $('#tabs'),
     screens = $('#screens')
@@ -107,17 +120,42 @@ export function layout() {
   toggle.innerHTML = i(focus ? 'Minimize' : 'Maximize')
   toggle.title = focus ? '退出专注模式 (Esc)' : '专注模式'
   toggle.setAttribute('aria-label', focus ? '退出专注模式' : '专注模式')
+  $('[data-act=clear]').hidden = !tabs.length
   bar.innerHTML = tabs
     .map(
       (t) => `<div class="tab ${chosen === t.uid ? 'active' : ''}">
- <button data-act="activate" data-id="${t.uid}">${i(t.host.id === 'cloud' || t.host.workspace ? 'Cloud' : 'SquareTerminal', 16)}<span>${h(t.host.name)}</span><b class="dot ${t.state}"></b></button>
- ${ib('X', '关闭终端', 'closetab', t.uid)}</div>`,
+ <button data-act="activate" aria-pressed="${chosen === t.uid}" data-id="${t.uid}" title="${h(t.host.name)}">${i(t.host.id === 'cloud' || t.host.workspace ? 'Cloud' : 'SquareTerminal', 16)}<span>${h(t.host.name)}</span><b class="dot ${t.state}"></b></button>
+ ${ib('X', '关闭终端 · ' + t.host.name, 'closetab', t.uid)}</div>`,
     )
     .join('')
-  $('.tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  // A native picker keeps every session reachable on narrow touch screens
+  // without exposing another tab's close control at the edge of the strip.
+  if (tabs.length > 1) {
+    const tab = current()
+    const picker = document.createElement('label')
+    picker.className = 'tab-picker'
+    picker.innerHTML = `<b class="dot ${tab.state}"></b><span>${h(tab.host.name)}</span>
+      <small>${tabs.indexOf(tab) + 1}/${tabs.length}</small>${i('ChevronDown', 13)}
+      <select aria-label="切换终端"></select>`
+    const select = $('select', picker)
+    tabs.forEach((t, j) => {
+      const state = t.state === 'open' ? '已连接' : t.state === 'closed' ? '已断开' : '连接中'
+      select.add(new Option(`${j + 1}. ${t.host.name} · ${state}`, t.uid, false, t === tab))
+    })
+    select.onchange = () => activate(select.value)
+    $('.tab.active', bar).insertBefore(picker, $('.tab.active .ib', bar))
+  }
+  revealTab()
   $('#no-tab')?.remove()
-  if (!tabs.length)
-    screens.innerHTML = `<div id="no-tab" class="empty"><div class="emptyicon">${i('SquareTerminal', 26)}</div><h3>打开终端</h3><p>连接服务器，或进入 CloudShell 工作空间。</p><button class="btn primary" data-act="palette">${i('Plus')}新建终端</button></div>`
+  if (!tabs.length) {
+    const first = !hosts.length
+    const hint = first ? '添加 SSH 主机后，即可从浏览器连接。'
+      : hosts.some((x) => x.id === 'cloud' || x.workspace)
+        ? '选择 CloudShell 工作空间或 SSH 主机。' : '从主机列表中选择要连接的服务器。'
+    screens.innerHTML = `<div id="no-tab" class="empty">${device()}
+      <h3>${first ? '连接第一台主机' : '打开终端'}</h3><p>${hint}</p>
+      <button class="btn primary" data-act="${first ? 'addhost' : 'palette'}">${i('Plus')}${first ? '添加主机' : '新建终端'}</button></div>`
+  }
   for (const t of tabs) t.node.hidden = t.uid !== chosen
   currentHost(current()?.host.id || '')
   status()
@@ -143,8 +181,12 @@ export function full() {
   layout()
   fit()
 }
-export function sendSize() {
-  for (const t of tabs) t.term.options.fontSize = fontSize()
+export function sendSize(size) {
+  fontSize = Number(size)
+  try {
+    localStorage.setItem('font', size)
+  } catch {}
+  for (const t of tabs) t.term.options.fontSize = fontSize
   fit()
 }
 export function clearTerminal() {
@@ -156,21 +198,23 @@ export function clearTerminal() {
 }
 function banner(t) {
   if (t.host.id !== 'cloud' && !t.host.workspace) return
-  const lilac = '\x1b[38;2;179;157;255m',
-    muted = '\x1b[38;2;155;161;183m',
+  // Indexed ANSI colors also update scrollback when the user changes themes.
+  const accent = '\x1b[38;5;208m',
+    muted = '\x1b[90m',
     end = '\x1b[0m'
   t.term.writeln('')
   const label = t.host.workspace ? ' · ' + t.host.name.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, '') : ''
   const system = standalone ? ' · Debian 13' : ''
-  t.term.writeln('  ' + lilac + '❯_   ' + end + '\x1b[1mAiSSH  ' + lilac + 'CloudShell' + end + system + label)
+  const indent = t.term.cols >= 68 ? '   ' : ''
+  t.term.writeln(accent + '>_ ' + end + '\x1b[1mAiSSH ' + end + 'CloudShell' + system + label)
   const expires = t.host.workspace?.expires
   const mode = expires
     ? '临时目录 · ' + new Date(expires).toLocaleString('sv-SE') + ' 到期删除'
     : '持久化目录'
   const home = standalone ? '/config/workspaces/' + t.host.id : '/home/shell'
-  t.term.writeln('  ' + lilac + '     ' + muted + home + ' · ' + mode + end)
+  t.term.writeln(indent + muted + home + ' · ' + mode + end)
   if (t.host.workspace && !t.host.workspace.network)
-    t.term.writeln('       ' + muted + '此空间未联网，ping 和 SSH 等网络命令不可用。' + end)
+    t.term.writeln(indent + muted + '此空间未联网，ping 和 SSH 等网络命令不可用。' + end)
   t.term.writeln('')
 }
 function attach(t) {
@@ -269,7 +313,12 @@ export function openTerminal(host) {
   activate(t.uid)
   attach(t)
   if (!observer) {
-    observer = new ResizeObserver(fit)
+    // A viewport or sidebar change can hide the selected tab without
+    // changing the terminal list. Keep it visible in the scroll strip.
+    observer = new ResizeObserver(() => {
+      revealTab()
+      fit()
+    })
     observer.observe($('#screens'))
   }
 }

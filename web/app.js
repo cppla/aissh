@@ -1,3 +1,4 @@
+import { logo, device } from './brand.js'
 import icons from './vendor/icons.js'
 import {
   openTerminal,
@@ -6,6 +7,7 @@ import {
   closeTab,
   fit,
   sendSize,
+  fontSize,
   clearTerminal,
   full,
   inAlternateScreen,
@@ -29,7 +31,28 @@ export const ib = (name, label, action, id = '', cls = '') =>
   `<button type="button" class="ib ${cls}" title="${h(label)}" aria-label="${h(label)}" data-act="${action}" data-id="${h(id)}">${i(name)}</button>`
 const btn = (name, label, action, id = '', cls = '') =>
   `<button type="button" class="btn ${cls}" data-act="${action}" data-id="${h(id)}">${name ? i(name, 16) : ''}${h(label)}</button>`
-const logo = `<div class="logo"><img src="/mark.svg" width="30" height="30" alt="">AiSSH</div>`
+const jumpKey = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'
+const modes = [
+  ['light', 'Sun', '浅色模式'],
+  ['dark', 'Moon', '深色模式'],
+  ['system', 'Monitor', '跟随系统'],
+]
+function appearance(labels = false) {
+  return `<div class="appearance${labels ? ' labeled' : ''}" role="group" aria-label="外观">
+    ${modes.map(([mode, icon, name]) =>
+      `<button type="button" title="${name}" aria-label="${name}" aria-pressed="${mode === document.documentElement.dataset.mode}" data-appearance="${mode}">${i(icon, 16)}${labels ? name : ''}</button>`,
+    ).join('')}
+  </div>`
+}
+document.addEventListener('appearancechange', () => {
+  for (const b of all('[data-appearance]'))
+    b.setAttribute('aria-pressed', b.dataset.appearance === document.documentElement.dataset.mode)
+})
+// Changing colors with a mouse should leave typing in the current terminal.
+document.addEventListener('mousedown', (event) => {
+  if (event.target.closest('.top [data-appearance]') && document.activeElement?.closest('.screen'))
+    event.preventDefault()
+})
 const root = $('#app'),
   dialog = $('#dialog')
 export let hosts = [],
@@ -44,6 +67,8 @@ let toastTimer,
   dialogVersion = 0,
   tokenRequest = 0,
   filterKey = '',
+  nextCursor = null,
+  paginated = false,
   loadingRows = false,
   records = [],
   filterTimer,
@@ -69,6 +94,10 @@ const kinds = {
   workspace: 'CloudShell 管理',
   access: '授权与审批',
 }
+const kindIcons = {
+  task: 'ListChecks', command: 'Terminal', terminal: 'SquareTerminal', ssh: 'Server',
+  login: 'User', host: 'HardDrive', workspace: 'Cloud', access: 'ShieldCheck',
+}
 const states = {
   pending: '待审批',
   queued: '排队中',
@@ -85,7 +114,7 @@ const pages = {
   terminal: ['SquareTerminal', '终端'],
   tasks: ['ListChecks', '任务'],
   events: ['History', '审计'],
-  tokens: ['Cable', 'AI 接入'],
+  tokens: ['Bot', 'AI 接入'],
 }
 const status = (s) => `<span class="status ${h(s)}"><b></b>${h(states[s] || s)}</span>`
 const date = (t) => (t ? new Date(t).toLocaleString('sv-SE', { hour12: false }) : '—')
@@ -115,10 +144,11 @@ const hostOptions = (value, runnable = false) =>
     .join('')
 const field = (name, content, extra = '') =>
   `<label class="field"><span>${h(name)}</span>${content}${extra}</label>`
-const info = (text, icon = 'ShieldCheck') => `<div class="note">${i(icon, 16)}<div>${text}</div></div>`
+const info = (text, icon = 'ShieldCheck') =>
+  `<div class="note${icon === 'TriangleAlert' ? ' warning' : ''}">${i(icon, 16)}<div>${text}</div></div>`
 const errorBox = '<div class="error" role="alert" hidden></div>'
 const password = (name, auto, placeholder = '', required = true) =>
-  `<div class="input icon-input">${i('LockKeyhole')}<input name="${name}" type="password" ${required ? 'required' : ''} placeholder="${h(placeholder)}" autocomplete="${auto}">${ib('Eye', '显示或隐藏密码', 'reveal')}</div>`
+  `<div class="input icon-input">${i('LockKeyhole')}<input name="${name}" type="password" ${required ? 'required' : ''} placeholder="${h(placeholder)}" autocomplete="${auto}">${ib('Eye', '显示密码', 'reveal')}</div>`
 const search = (id, placeholder) =>
   `<div class="input search">${i('Search', 16)}<input id="${id}" type="search" placeholder="${h(placeholder)}" aria-label="${h(placeholder)}"></div>`
 const active = (v) => ['queued', 'running', 'canceling'].includes(v.state)
@@ -129,7 +159,7 @@ export function toast(text) {
   el.textContent = text
   el.classList.add('visible')
   clearTimeout(toastTimer)
-  toastTimer = setTimeout(() => el.classList.remove('visible'), 3400)
+  toastTimer = setTimeout(() => el.classList.remove('visible'), 3200)
 }
 export async function api(path, body, method = body ? 'POST' : 'GET') {
   const { signal } = session
@@ -189,12 +219,13 @@ function bindForm(form, fn) {
     }
   }
 }
-function modal(title, html, cls = '') {
+function modal(title, html, cls = '', icon = '') {
   clearTimeout(modalTimer)
   dialogVersion++
   disposeReplay()
   dialog.className = cls
-  dialog.innerHTML = `<div class="modal-title"><h2 id="dialog-title">${h(title)}</h2>${ib('X', '关闭', 'close')}</div>${html}`
+  if (cls.includes('danger-confirm')) icon = 'TriangleAlert'
+  dialog.innerHTML = `<div class="modal-title"><h2 id="dialog-title">${icon ? i(icon, 20) : ''}${h(title)}</h2>${ib('X', '关闭', 'close')}</div>${html}`
   if (!dialog.open) dialog.showModal()
   const focus = $('input:not([type=hidden]):not([readonly]):not(:disabled),textarea', dialog)
     || $('[data-act=close]', dialog)
@@ -222,11 +253,12 @@ dialog.addEventListener('click', (e) => {
     if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) closeDialog()
   }
 })
-function formModal(title, html, submit, fn, cls = '', extra = '') {
+function formModal(title, html, submit, fn, cls = '', extra = '', icon = '') {
   modal(
     title,
     `<form id="form"><div class="body">${html}${errorBox}</div><footer>${extra}${btn('', '取消', 'close')}<button class="btn primary" type="submit">${h(submit)}</button></footer></form>`,
     cls,
+    icon,
   )
   bindForm($('#form'), fn)
 }
@@ -257,23 +289,30 @@ async function copy(text) {
 }
 
 function loginView(setup) {
-  const title = setup ? '初始化工作台' : '欢迎回来'
+  const title = setup ? '初始化工作台' : '登录工作台'
   const named = !setup && usernameRequired
+  const secure = location.protocol === 'https:'
   document.title = title + ' · AiSSH'
-  root.innerHTML = `<main class="auth">
- <section class="auth-art">${logo}<div class="art-visual"><img src="/stack.svg" alt=""></div>
- <div class="art-text"><span class="art-kicker"><b></b> AISSH WORKSPACE</span>
- <h1>连接你的服务器</h1><p>Web SSH <em>·</em> CloudShell <em>·</em> AI 接入</p></div></section>
- <section class="auth-pane"><form class="signin">${logo}<div class="login-key">${i(setup ? 'ShieldCheck' : 'Fingerprint', 28)}</div>
- <h2>${title}</h2>
- <p>${setup ? '创建个人管理员密码，完成首次设置。' : named ? '使用管理员账号和密码登录工作台。' : '输入管理员密码，登录 AiSSH 工作台。'}</p>
+  root.innerHTML = `<main class="auth${setup ? ' setup' : ''}">
+ <header>${logo}${appearance()}</header>
+ <section class="auth-pane">
+ <form class="signin">
+ <div class="welcome"><h1>${title}</h1>
+ <p>${setup ? '验证初始化码，并为管理员设置密码。' : named ? '使用管理员账号登录 AiSSH。' : '输入管理员密码，进入 AiSSH。'}</p></div>
  ${setup ? field('一次性初始化码', '<input name="setup" autocomplete="off" required placeholder="粘贴服务端生成的初始化码">', `<small>在服务器上运行以下命令获取</small><div class="code">${standalone ? 'docker exec' : 'docker compose exec'} aissh aissh setup-code${ib('Copy', '复制命令', 'copycode')}</div>`) : ''}
  ${named ? field('管理员账号', `<div class="input icon-input">${i('User')}<input type="text" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required placeholder="请输入账号"></div>`) : '<input type="hidden" name="username" autocomplete="username" value="admin">'}
  ${field(setup ? '设置密码' : '管理员密码', password('password', setup ? 'new-password' : 'current-password', setup ? '至少 12 位' : '请输入密码'))}
  ${setup ? field('确认密码', password('confirm', 'new-password', '再次输入密码')) : ''}
  ${errorBox}
- <button class="btn primary wide" type="submit">${setup ? '创建并进入工作台' : '登录'}${i('ArrowRight')}</button>
- </form></section></main>`
+ <button class="btn primary wide" type="submit"><span>${setup ? '创建并进入工作台' : '登录'}</span>${i('ArrowRight', 19)}${i('LoaderCircle', 19)}</button>
+ </form></section>
+ <footer>${i(secure ? 'LockKeyhole' : 'Globe', 14)}<span title="${h(location.origin)}">${h(location.host)}</span>
+ <b>${secure ? 'HTTPS' : 'HTTP'}</b></footer>
+ <aside class="blueprint" aria-label="AiSSH 功能">
+  <div class="registration"></div>
+  ${device()}
+  <div class="features">${i('Terminal')} Web SSH <b></b>${i('Cloud')} CloudShell <b></b>${i('Braces')} MCP</div>
+ </aside></main>`
 
   bindForm($('.signin'), async ({ username, password, confirm, setup: code }) => {
     if (setup && password !== confirm) throw Error('两次输入的密码不一致')
@@ -313,29 +352,37 @@ async function workspace() {
   loggedIn = true
   $('#toast').classList.remove('visible')
   root.innerHTML = `<div class="shell">
-  <header class="top"><div class="identity">${logo}${ib('PanelLeft', '展开或收起主机栏', 'sidebar')}</div>
-  <nav>${Object.entries(pages)
+  <header class="top"><div class="identity">${logo}</div>
+  <nav aria-label="主导航">${Object.entries(pages)
     .map(
       ([id, [icon, label]]) =>
-        `<button data-act="page" data-id="${id}">${i(icon, 18)}<span>${label}</span>${id === 'tasks' ? '<b id="counts" hidden></b>' : ''}</button>`,
+        `<button data-act="page" data-id="${id}">${i(icon, 20)}<span>${label}</span>${id === 'tasks' ? '<b id="counts" hidden></b>' : ''}</button>`,
     )
     .join('')}</nav>
-  <div class="user"><button class="jump" data-act="palette">${i('Search', 15)}<span>快速连接</span><kbd>⌘ K</kbd></button>
-  <button class="avatar" data-act="settings" title="账户与设置" aria-label="账户与设置">${i('User', 18)}</button></div>
+  <div class="user">${ib('Search', '快速连接 (' + jumpKey + ')', 'palette', '', 'quick')}
+  ${appearance()}
+  <button class="avatar" data-act="settings" title="账户与设置" aria-label="账户与设置">${adminName ? h(adminName[0].toUpperCase()) : i('User', 18)}</button></div>
   </header>
-  <div class="terminal-page"><aside id="sidebar"><div class="side-head space-head">工作空间${spaceLimit ? `<button data-act="newspace" title="新建 CloudShell" aria-label="新建 CloudShell">${i('Plus', 15)}新建</button>` : ''}</div><div id="cloud"></div>
-   <div class="side-head hosts-label">主机 <span id="total"></span>${ib('Plus', '添加主机', 'addhost')}</div>
+  <div class="terminal-page"><aside id="sidebar" aria-label="连接目标">
+   <div class="quick-bar"><button class="jump" data-act="palette" title="快速连接 (${jumpKey})">${i('Search', 16)}快速连接<kbd>${jumpKey}</kbd></button>
+    ${ib('X', '收起主机栏', 'sidebar', '', 'close-side')}</div>
+   <div class="side-head space-head">工作空间${spaceLimit ? `<button data-act="newspace" title="新建 CloudShell" aria-label="新建 CloudShell">${i('Plus', 15)}新建</button>` : ''}</div><div id="cloud"></div>
+   <div class="side-head hosts-label">SSH 主机 <span id="total"></span></div>
    <div id="hostlist"></div>
    <div class="side-foot">${btn('Plus', '添加主机', 'addhost', '', 'outline')}</div></aside>
    <div class="backdrop" data-act="sidebar"></div>
-   <main class="console"><div class="tabbar"><div id="tabs"></div>${ib('Plus', '新建终端', 'palette')}<div class="tools">
-    ${ib('Trash2', '清空终端', 'clear')}${ib('Maximize', '专注模式', 'full', '', 'focus-mode')}
-    <div class="divider"></div>${btn('Play', '后台执行', 'newtask', '', 'subtle')}
+   <main class="console"><div class="tabbar">
+    <button class="ib side-toggle" data-act="sidebar" aria-controls="sidebar"></button>
+    <div id="tabs" role="group" aria-label="终端标签"></div>${ib('Plus', '新建终端', 'palette')}<div class="tools">
+    ${ib('Eraser', '清空终端', 'clear')}${ib('Maximize', '专注模式', 'full', '', 'focus-mode')}
+    <div class="divider"></div>${btn('Play', '后台执行', 'newtask')}
    </div></div><div id="screens"></div><div id="statusbar"></div></main></div>
   <main id="content" hidden></main></div>`
   renderHosts()
+  // Skip the illustrated empty state when the default terminal opens directly.
+  const initial = findHost('cloud')
+  if (initial) openTerminal(initial)
   go('terminal')
-  if (findHost('cloud')) connect('cloud')
   updateCounts()
   clearInterval(poll)
   poll = setInterval(refreshWorkspace, 3500)
@@ -356,16 +403,31 @@ if (updates) updates.onmessage = ({ data }) => {
   if (data === 'hosts') syncHosts().catch((e) => showError(root, e))
   if (data === 'tokens' && page === 'tokens') refreshTokens()
 }
-matchMedia('(max-width: 820px)').addEventListener('change', () => {
-  $('.shell')?.classList.remove('mobile-open')
-  if (loggedIn) fit()
+const compactScreen = matchMedia('(max-width: 820px)')
+function syncSidebar() {
+  const shell = $('.shell')
+  const button = $('.side-toggle')
+  const mobile = compactScreen.matches
+  const open = mobile ? shell.classList.contains('mobile-open') : !shell.classList.contains('collapsed')
+  button.title = open ? '收起主机栏' : '展开主机栏'
+  button.setAttribute('aria-label', button.title)
+  button.setAttribute('aria-expanded', open)
+  $('.quick').hidden = page === 'terminal' && open
+  button.innerHTML = i(open ? 'PanelLeftClose' : 'PanelLeftOpen', 18)
+  $('.console').inert = mobile && open
+}
+compactScreen.addEventListener('change', () => {
+  if (!loggedIn) return
+  $('.shell').classList.remove('mobile-open')
+  syncSidebar()
+  fit()
 })
 async function updateCounts() {
   try {
     const request = ++countRequest
     const version = dialogVersion
     const snapshot = records
-    const paged = page === 'tasks' && records.length > 50
+    const paged = page === 'tasks' && paginated
     let query = ''
     if ((paged || page === 'events') && !dialog.open && !loadingRows) {
       const ids = records.filter((v) => active(v) || v.state === 'pending').map((v) => v.id)
@@ -396,7 +458,11 @@ function go(id) {
   clearTimeout(filterTimer)
   $('.shell').classList.remove('mobile-open', 'focus')
   document.title = pages[id][1] + ' · AiSSH'
-  all('nav button').forEach((b) => b.classList.toggle('selected', b.dataset.id === id))
+  syncSidebar()
+  for (const b of all('nav button')) {
+    if (b.dataset.id === id) b.setAttribute('aria-current', 'page')
+    else b.removeAttribute('aria-current')
+  }
   $('.terminal-page').hidden = id !== 'terminal'
   $('#content').hidden = id === 'terminal'
   if (id === 'terminal') {
@@ -410,7 +476,13 @@ function go(id) {
 }
 export function currentHost(id) {
   activeTarget = id
-  all('.host').forEach((b) => b.classList.toggle('current', b.dataset.host === id))
+  const connected = new Set(tabs.filter((t) => t.state === 'open').map((t) => t.host.id))
+  for (const row of all('.host')) {
+    const current = row.dataset.host === id
+    row.classList.toggle('current', current)
+    row.classList.toggle('connected', connected.has(row.dataset.host))
+    $('.host-main', row).setAttribute('aria-current', current)
+  }
 }
 function hostRow(x) {
   const cloud = x.id === 'cloud'
@@ -418,19 +490,21 @@ function hostRow(x) {
     const label = spaceLabel(x.workspace)
     return `<div data-host="${h(x.id)}" class="host cloud managed ${x.id === activeTarget ? 'current' : ''}">
       <button class="host-main" data-act="connect" data-id="${h(x.id)}" title="${h(x.name + ' · ' + label)}">
-      <span class="cloud-glyph ${ready(x) ? 'online' : ''}">${i(x.workspace.expires ? 'Clock3' : 'Cloud', 18)}<b></b></span>
+      <span class="cloud-glyph ${ready(x) ? 'online' : ''}">${i(x.workspace.expires ? 'Clock3' : 'Layers', 18)}<b></b></span>
       <span>${h(x.name)}<small>${h(label)}</small></span></button>
       ${ib('Ellipsis', '管理 ' + x.name, 'managespace', x.id)}</div>`
   }
   return `<div data-host="${h(x.id)}" class="host ${cloud ? 'cloud' : ''} ${x.id === activeTarget ? 'current' : ''}">
  <button class="host-main" data-act="connect" data-id="${h(x.id)}" title="${h(sshLabel(x))}">
- ${i(cloud ? 'Cloud' : 'Server', cloud ? 19 : 16)}<span>${h(x.name)}${cloud ? '<small>默认空间</small>' : `<small>${h(sshLabel(x, false))}</small>`}</span></button>
- ${cloud ? '' : ib('Ellipsis', '编辑主机', 'edithost', x.id)}</div>`
+ <span class="cloud-glyph">${i(cloud ? 'Cloud' : 'Server', 18)}</span><span>${h(x.name)}${cloud ? '<small>默认空间</small>' : `<small>${h(sshLabel(x, false))}</small>`}</span></button>
+ ${cloud ? '' : ib('Ellipsis', '编辑主机 ' + x.name, 'edithost', x.id)}</div>`
 }
 function renderSpaces() {
   const cloud = findHost('cloud')
   const html = (cloud ? hostRow(cloud) : '') + spaces().map(hostRow).join('')
-  $('#cloud').innerHTML = html || '<div class="host-hint">未配置 CloudShell</div>'
+  $('#cloud').innerHTML = html
+  $('.space-head').hidden = !html && !spaceLimit
+  currentHost(activeTarget)
 }
 function renderHosts() {
   renderSpaces()
@@ -442,14 +516,31 @@ function renderHosts() {
     groups.get(g).push(x)
   }
   $('#total').textContent = remote.length
-  $('#hostlist').innerHTML =
+  const list = $('#hostlist')
+  $('#sidebar').classList.toggle('without-hosts', !remote.length)
+  const collapsed = new Set(all('details:not([open])', list).map((el) => el.dataset.group))
+  const scroll = list.scrollTop
+  list.innerHTML =
     [...groups]
       .map(
         ([group, items]) =>
-          `<details open><summary>${i('ChevronRight', 14)}<span>${h(group)}</span> <small>${items.length}</small></summary>${items.map(hostRow).join('')}</details>`,
+          `<details data-group="${h(group)}" ${collapsed.has(group) ? '' : 'open'}><summary>${i('ChevronRight', 14)}<span>${h(group)}</span> <small>${items.length}</small></summary>${items.map(hostRow).join('')}</details>`,
       )
       .join('') ||
-    `<div class="no-hosts">${i('Server', 24)}<p>还没有主机</p><small>添加后可在这里快速连接</small></div>`
+    `<div class="no-hosts">
+       <svg viewBox="0 0 72 56" fill="none" aria-hidden="true">
+         <g stroke="currentColor" stroke-linejoin="round">
+           <path d="m6 26 21-9 39 8v14L45 51 6 42Z" fill="var(--panel)"/>
+           <path d="m6 29 39 9 21-12M45 38v13M10 37l13 3m27-1 12-7m-12 11 12-7"/>
+           <path d="m6 13 21-9 39 8v12L45 36 6 27Z" fill="var(--panel)"/>
+           <path d="m6 13 39 9 21-10M45 22v14M10 21l13 3m27-1 12-7m-12 11 12-7"/>
+         </g>
+         <g fill="var(--signal)"><circle cx="37" cy="27" r="2"/><circle cx="37" cy="43" r="2"/></g>
+       </svg>
+       <p>还没有 SSH 主机</p>
+       <small>添加后，点主机名即可连接。</small></div>`
+  list.scrollTop = scroll
+  currentHost(activeTarget)
 }
 function refreshTargets() {
   $('#jump-search')?.dispatchEvent(new Event('targetschange'))
@@ -465,13 +556,7 @@ function refreshTargets() {
   const target = $('select[name=target]', dialog)
   if (target) {
     const id = target.value
-    target.innerHTML = hostOptions(id, true)
-    if (id && !findHost(id)) {
-      const missing = new Option('已移除的目标', id, true, true)
-      missing.disabled = true
-      target.add(missing)
-    }
-    target.value = id
+    target.innerHTML = taskTargets(ready(findHost(id)) ? id : '')
     target.dispatchEvent(new Event('change'))
   }
 }
@@ -506,13 +591,16 @@ function connect(id, fresh = false) {
 }
 function palette() {
   modal(
-    '新建终端',
+    '快速连接',
     `<div class="body">${search('jump-search', '搜索主机名、地址或分组')}
      <div class="matches"><div id="jump-results" role="listbox" aria-label="连接目标"></div>
      <p class="host-hint" role="status" hidden>没有匹配的主机或工作空间</p>
-     ${spaceLimit ? btn('Cloud', '新建 CloudShell', 'newspace') : ''}
-     ${btn('Plus', '添加主机', 'addhost')}</div></div>`,
-    'compact',
+     </div>
+     <div class="palette-actions">${spaceLimit ? btn('Cloud', '新建 CloudShell', 'newspace') : ''}
+     ${btn('Plus', '添加主机', 'addhost')}</div></div>
+     <footer><kbd>↑</kbd><kbd>↓</kbd>选择<kbd>Enter</kbd>连接<kbd>Esc</kbd>关闭</footer>`,
+    'palette',
+    'Search',
   )
   const input = $('#jump-search')
   const results = $('#jump-results')
@@ -556,7 +644,11 @@ function palette() {
   input.addEventListener('targetschange', () => draw(true))
   input.onkeydown = (e) => {
     if (e.isComposing || e.keyCode === 229) return
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    if (e.key === 'Escape') {
+      // Native search inputs may consume Escape just to clear their text.
+      e.preventDefault()
+      closeDialog()
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault()
       select(index < 0 ? 0 : index + (e.key === 'ArrowDown' ? 1 : -1), true)
     } else if (e.key === 'Enter') {
@@ -680,6 +772,8 @@ function newSpace() {
       }
     },
     'space-form',
+    '',
+    'Cloud',
   )
   const explain = () => {
     const temp = $('[name=mode]:checked').value === 'temporary'
@@ -729,6 +823,7 @@ function manageSpace(id) {
     ${running ? btn('SquareTerminal', '打开终端', 'connect', id, 'primary') : !busy && s.state === 'stopped' ? control('start', 'Play', '启动并打开', 'primary') : ''}
     </footer>`,
     'space-detail',
+    'CloudCog',
   )
 }
 async function spaceAction(id, op) {
@@ -764,6 +859,8 @@ async function spaceAction(id, op) {
     remove ? '永久删除' : '确认' + label,
     async (data) => run(data.confirm),
     'compact' + (remove ? ' danger-confirm' : ''),
+    '',
+    'CloudCog',
   )
 }
 
@@ -817,6 +914,7 @@ function hostForm(id) {
     },
     '',
     editing ? btn('Trash2', '删除', 'removehost', id, 'danger push') : '',
+    'Server',
   )
   function credentials() {
     const type = $('[name=auth]').value,
@@ -863,11 +961,13 @@ function taskForm(previous) {
     hostForm('')
     return
   }
-  const target = previous?.target || (ready(findHost(activeTarget)) ? activeTarget : hosts.find(ready)?.id)
-  if (!target || !ready(findHost(target))) {
-    toast('目标不可用，请先启动 CloudShell 或选择其他主机')
+  if (!hosts.some(ready)) {
+    toast('没有可用的执行目标，请先启动 CloudShell 或添加主机')
     return
   }
+  // Don't silently redirect a draft to an unrelated host.
+  const requested = previous?.target || activeTarget
+  const target = ready(findHost(requested)) ? requested : ''
   // Retrying a timed-out POST must never trigger a second execution.
   const attempts = new Map()
   const timeout = previous?.timeout || 900
@@ -876,7 +976,7 @@ function taskForm(previous) {
   timeouts[timeout] ??= timeout + ' 秒'
   formModal(
     '后台执行',
-    `${field('执行目标', `<select name="target">${hostOptions(target, true)}</select>`)}
+    `${field('执行目标', `<select name="target" required>${taskTargets(target)}</select>`)}
  <div id="task-expiry" hidden></div>
  ${field('命令', `<textarea name="command" class="cmd" rows="5" spellcheck="false" placeholder="例如 df -h" required>${h(previous?.detail || '')}</textarea>`)}
  ${field('超时时间', `<select name="timeout">${options(timeouts, String(timeout))}</select>`)}
@@ -896,11 +996,22 @@ function taskForm(previous) {
       go('tasks')
       await showDetail(v.id)
     },
+    'task-form',
+    '',
+    'SquareTerminal',
   )
   $('#form').dataset.wait = '正在提交…'
   const select = $('[name=target]')
+  let hadTarget = !!requested
   select.onchange = () => {
-    const expires = findHost(select.value)?.workspace?.expires
+    const selected = findHost(select.value)
+    if (selected) hadTarget = true
+    if (!ready(selected) && hadTarget) {
+      $('#task-expiry').hidden = false
+      $('#task-expiry').innerHTML = info('原执行目标已不可用。请核对命令，手动选择其他目标。', 'TriangleAlert')
+      return
+    }
+    const expires = selected?.workspace?.expires
     $('#task-expiry').hidden = !expires
     if (expires)
       $('#task-expiry').innerHTML = info(
@@ -909,7 +1020,11 @@ function taskForm(previous) {
       )
   }
   select.onchange()
-  $('[name=command]').focus()
+  if (target) $('[name=command]').focus()
+  else select.focus()
+}
+function taskTargets(value) {
+  return (value ? '' : '<option value="" disabled selected>请选择执行目标</option>') + hostOptions(value, true)
 }
 function pageTitle(title, desc, actions = '') {
   return `<div class="page-title"><div><h1>${h(title)}</h1><p>${h(desc)}</p></div><div class="actions">${actions}</div></div>`
@@ -918,17 +1033,22 @@ function listPage(id) {
   const jobs = id === 'tasks'
   records = []
   watchOffset = 0
+  nextCursor = null
+  paginated = false
   loadingRows = false
   filterKey = ''
   $('#content').innerHTML = `<section class="wrap">
  ${pageTitle(jobs ? '后台任务' : '操作审计', jobs ? '审批 AI 请求，查看独立于浏览器运行的任务。' : '查找登录、终端、命令和授权记录，查看会话回放。', ib('RefreshCw', '刷新', 'refresh') + (jobs ? btn('Plus', '新建任务', 'newtask', '', 'primary') : btn('Download', '导出记录', 'exportLogs')))}
- <div class="filters">${search('query', jobs ? '搜索任务、主机、发起方' : '搜索命令、主机、来源 IP')}
+ <div class="filters">${search('query', jobs ? '任务、主机、发起方或 #编号' : '命令、主机、来源 IP 或 #编号')}
  ${jobs ? '' : `<select id="kind" aria-label="类型"><option value="">全部类型</option>${options(kinds)}</select>`}
  <select id="target" aria-label="目标"><option value="">全部目标</option>${hostOptions()}</select>
  <select id="state" aria-label="状态"><option value="">全部状态</option>${options(states)}</select></div>
  <div class="table"><div class="thead row"><span>${jobs ? '任务 / 命令' : '操作记录'}</span><span>目标</span><span>发起方</span><span>状态</span><span>开始时间</span><span></span></div><div id="rows"></div></div>
  <div class="more" hidden>${btn('ChevronDown', '加载更多', 'more')}</div></section>`
-  for (const b of all('.filters select')) b.onchange = () => refreshRows()
+  for (const b of all('.filters select')) b.onchange = () => {
+    clearTimeout(filterTimer)
+    refreshRows()
+  }
   $('#query').oninput = () => {
     clearTimeout(filterTimer)
     requestNumber++
@@ -948,51 +1068,69 @@ async function refreshRows(quiet = false, more = false) {
     state: $('#state').value,
   })
   const key = q.toString()
-  if (more && (!records.length || key !== filterKey)) return
-  if (more) q.set('before', records.at(-1).id)
+  if (more && (!nextCursor || key !== filterKey)) return
+  if (more) q.set('before', nextCursor)
   const seq = ++requestNumber
   loadingRows = !quiet
   if (filterKey !== key) {
     records = []
-    $('#rows').replaceChildren()
+    nextCursor = null
+    paginated = false
+    $('#rows').innerHTML = loading('正在读取记录…')
     $('.more').hidden = true
   }
   try {
     const list = await api((jobs ? 'tasks?' : 'events?') + q)
     if (seq !== requestNumber || !$('#rows')) return
     filterKey = key
-    $('.more').hidden = list.length < 50
-    if (quiet && JSON.stringify(list) === JSON.stringify(records)) return
+    // A live state filter can remove every visible row. Keep the server
+    // cursor independent of the remaining rows and keep watching all pages.
+    nextCursor = list.length >= 50 ? list.at(-1).id : null
+    paginated = more
+    $('.more').hidden = !nextCursor
+    if (quiet && $('#rows .record, #rows .no-records') && JSON.stringify(list) === JSON.stringify(records)) return
     records = more ? records.concat(list) : list
     renderRows()
   } catch (e) {
-    if (!quiet && seq === requestNumber) toast(e.message)
+    if (seq === requestNumber && (!quiet || !records.length)) {
+      if (records.length) toast(e.message)
+      else $('#rows').innerHTML = empty('Unplug', '未能读取记录', e.message, btn('RefreshCw', '重试', 'refresh'))
+    }
   } finally {
     if (seq === requestNumber) loadingRows = false
   }
 }
+function loading(message) {
+  return `<div class="loading" role="status">${i('LoaderCircle')}${h(message)}</div>`
+}
 function renderRows() {
   const jobs = page === 'tasks'
   const q = new URLSearchParams(filterKey)
-  $('#rows').innerHTML =
-    records
-      .map(
-        (v) => `<button class="row record" data-act="detail" data-id="${v.id}">
-   <div><span class="cmdline">${h(v.detail)}</span><small>#${v.id}　${kinds[v.kind]}${v.code != null ? ' · exit ' + v.code : ''}</small></div>
-   <span title="${h(v.label)}">${h(v.label.split(' · ').slice(0, -1).join(' · ') || v.label || '工作台')}</span>
-   <span>${h(v.actor)}<small>${h(v.source)}</small></span>
-   ${status(v.state)}<span class="date">${compact(v.at)}</span>${i('ChevronRight', 15)}</button>`,
-      )
-      .join('') ||
-    empty(
-      jobs ? 'ListChecks' : 'History',
-      q.get('q') || q.get('target') || q.get('kind') || q.get('state')
-        ? '没有匹配的记录'
-        : jobs
-          ? '暂无后台任务'
-          : '暂无记录',
-      jobs ? '你和 AI 提交的任务会出现在这里。' : '尝试调整搜索条件。',
-    )
+  const rows = $('#rows')
+  if (!records.length) {
+    const filtered = [...q.values()].some(Boolean)
+    const heading = nextCursor ? '本页记录的状态已更新' : filtered ? '没有匹配的记录' : jobs ? '暂无后台任务' : '暂无审计记录'
+    const message = nextCursor ? '可继续加载更早的记录。' : filtered ? '请尝试其他关键词或筛选条件。'
+      : jobs ? '你和 AI 提交的后台任务会出现在这里。' : '登录、连接和执行命令后，可在这里查看记录。'
+    rows.innerHTML = `<div class="no-records">${empty(jobs ? 'ListChecks' : 'History', heading, message,
+      filtered && !nextCursor ? btn('RotateCcw', '清除筛选', 'resetfilters') : '')}</div>`
+    return
+  }
+  rows.innerHTML = records.map((v) => {
+    const duration = jobs && v.updated > v.at && !active(v) && v.state !== 'pending'
+      ? ' · ' + seconds(v.updated - v.at) : ''
+    const detail = v.detail || kinds[v.kind]
+    const target = v.label?.split(' · ').slice(0, -1).join(' · ') || v.label || '工作台'
+    return `<button class="row record" data-act="detail" data-id="${v.id}">
+      <div class="record-main">
+        ${jobs ? '' : `<span class="record-icon">${i(kindIcons[v.kind] || 'FileText', 17)}</span>`}
+        <div><span class="cmdline">${h(detail)}</span>
+        <small><code>#${v.id}</code>${jobs ? duration : ' · ' + h(kinds[v.kind])}${v.code != null ? ' · exit ' + v.code : ''}</small></div>
+      </div>
+      <span title="${h(v.label)}">${h(target)}</span>
+      <span>${h(v.actor)}<small>${h(v.source)}</small></span>
+      ${status(v.state)}<span class="date" title="${date(v.at)}">${compact(v.at)}</span>${i('ChevronRight', 15)}</button>`
+  }).join('')
 }
 const dl = (items) => `<dl>${items.map(([k, v]) => `<dt>${h(k)}</dt><dd>${h(v)}</dd>`).join('')}</dl>`
 async function showDetail(id) {
@@ -1026,6 +1164,7 @@ async function displayDetail(v) {
  ${v.parent ? btn('ArrowUpRight', '关联记录 #' + v.parent, 'detail', v.parent) : ''}
  ${errorBox}</div><footer>${btn('', '关闭', 'close')}${action()}</footer>`,
     term ? 'large' : 'detail',
+    kindIcons[v.kind],
   )
   if (term) await playRecording(v.id)
   if (job && (active(v) || v.state === 'pending')) {
@@ -1090,36 +1229,58 @@ async function taskAction(action, id) {
   }
   updateCounts()
 }
-function refreshTokens() {
-  tokensPage().catch((e) => showError(root, e))
+const tools = {
+  codex: ['Codex', 'codex mcp add aissh -- aissh mcp'],
+  claude: ['Claude Code', 'claude mcp add --transport stdio aissh -- aissh mcp'],
+  cli: ['CLI', 'aissh hosts'],
 }
-async function tokensPage() {
+function chooseTool(key) {
+  const [name, command] = tools[key]
+  for (const b of all('.clients button')) b.setAttribute('aria-pressed', b.dataset.id === key)
+  $('#client-guide').innerHTML = `<p>${key === 'cli' ? '列出当前令牌有权访问的目标。' : '为 ' + name + ' 注册本地 MCP 服务。'}</p>
+   <div class="code">${command}${ib('Copy', '复制 ' + name + ' 命令', 'copycode')}</div>`
+}
+async function refreshTokens() {
+  if (page !== 'tokens') return
   const seq = ++tokenRequest
-  const list = await api('tokens')
+  const content = $('#content')
+  if (!$('.tokenlist')) content.innerHTML = loading('正在读取令牌…')
+  let list
+  try {
+    list = await api('tokens')
+  } catch (e) {
+    if (seq !== tokenRequest || page !== 'tokens') return
+    if ($('.tokenlist')) showError(root, e)
+    else content.innerHTML = empty('Unplug', '未能读取令牌', e.message, btn('RefreshCw', '重试', 'refreshTokens'))
+    return
+  }
   if (seq !== tokenRequest || page !== 'tokens') return
+  const selected = $('.clients [aria-pressed=true]')?.dataset.id || 'codex'
   const enabled = list.filter((x) => !x.revoked)
   $('#content').innerHTML = `<section class="wrap narrow">
  ${pageTitle('AI 接入', '为每个工具单独创建令牌，指定可访问的目标。', btn('Plus', '创建令牌', 'newtoken', '', 'primary'))}
  <div class="tokenlist">${
    enabled
      .map(
-       (
-         t,
-       ) => `<div class="tokenrow"><div class="emptyicon">${i('KeyRound', 21)}</div><div><strong title="令牌 ID · ${h(t.id)}">${h(t.name)}</strong>
+       (t) => `<div class="tokenrow"><div class="emptyicon">${i('KeyRound', 21)}</div><div><strong title="令牌 ID · ${h(t.id)}">${h(t.name)}</strong>
  <small>ID · ${h(t.id)}</small><small>${h(t.hosts.map((id) => findHost(id)?.name || '已移除主机').join('、'))}</small></div>
  <div class="token-mode">${t.auto ? '自动执行' : '逐次审批'}<small>${t.expires <= Date.now() + serverOffset ? '已过期' : date(t.expires).slice(0, 10) + ' 到期'}</small></div>
  <div class="last-use">上次调用<small>${t.used ? compact(t.used) : '未使用'}</small></div>${btn('', '撤销', 'revoke', t.id, 'danger')}</div>`,
      )
      .join('') || empty('Cable', '还没有访问令牌', 'Codex 和 Claude Code 可以通过 CLI 或 MCP 提交后台任务。')
  }</div>
- <div class="guide"><h3>${i('Terminal')}连接工具</h3>
- <p>安装 aissh 命令后，在本机终端登录。按提示粘贴令牌，不要把它写进对话或命令参数。</p>
- <div class="code">aissh login ${h(location.origin)}${ib('Copy', '复制登录命令', 'copycode')}</div>
- <p>选择你的工具，注册本地 MCP 服务。</p>
- <div class="code">codex mcp add aissh -- aissh mcp${ib('Copy', '复制 Codex 命令', 'copycode')}</div>
- <div class="code">claude mcp add --transport stdio aissh -- aissh mcp${ib('Copy', '复制 Claude Code 命令', 'copycode')}</div>
- <p>也可直接用 CLI 运行 <code>aissh hosts</code>。多个令牌可通过 AISSH_PROFILE 使用不同配置文件。</p>
- </div></section>`
+ <section class="guide">
+   <div class="guide-title"><h3>${i('Terminal', 18)}连接工具</h3>
+   <div class="clients" role="group" aria-label="选择接入工具">
+      ${Object.entries(tools).map(([key, [name]]) =>
+        `<button data-act="chooseTool" data-id="${key}">${name}</button>`).join('')}
+   </div></div>
+   <p>安装 <code>aissh</code> 后在本机终端登录。按提示粘贴令牌，请勿将令牌写进对话或命令。</p>
+   <div class="code">aissh login ${h(location.origin)}${ib('Copy', '复制登录命令', 'copycode')}</div>
+   <div id="client-guide"></div>
+   <p class="profile-tip">使用多个令牌时，可通过 <code>AISSH_PROFILE</code> 切换配置文件。</p>
+ </section></section>`
+  chooseTool(selected)
 }
 function newToken(selected = '') {
   if (!hosts.length) {
@@ -1152,8 +1313,13 @@ function newToken(selected = '') {
         '保存访问令牌',
         `<div class="body">${dl([['名称', data.name], ['令牌 ID', v.id]])}<p class="explain">此令牌仅显示一次。请在可信设备上运行 <code>aissh login ${h(location.origin)}</code> 后粘贴。</p>
   <div class="snippet"><pre>${h(v.token)}</pre>${ib('Copy', '复制令牌', 'copycode')}</div></div><footer>${btn('Check', '已保存', 'close', '', 'primary')}</footer>`,
+        '',
+        'KeyRound',
       )
     },
+    'token-form',
+    '',
+    'KeyRound',
   )
   $('#form').dataset.wait = '正在创建…'
   const mode = $('[name=mode]')
@@ -1169,16 +1335,15 @@ function settings() {
   modal(
     '账户与设置',
     `<div class="body">
- <div class="account">${i('User', 23)}<strong>${adminName ? h(adminName) + ' · 管理员' : '管理员'}</strong>${btn('LogOut', '退出登录', 'logout')}</div>
- ${field('终端字号', `<select id="size">${options(Object.fromEntries([12, 13, 14, 15, 16, 18, 20].map((x) => [x, x + ' px'])), localStorage.getItem('font') || '14')}</select>`)}
- <div class="shortcuts"><span>快速连接</span><kbd>⌘ K</kbd><span>离开专注模式</span><kbd>Esc</kbd></div>
+ <div class="account"><span class="avatar">${i('User', 19)}</span><strong>${adminName ? h(adminName) + ' · 管理员' : '管理员'}</strong>${btn('LogOut', '退出登录', 'logout')}</div>
+ <div class="field"><span>外观</span>${appearance(true)}</div>
+ ${field('终端字号', `<select id="size">${options(Object.fromEntries([12, 13, 14, 15, 16, 18, 20].map((x) => [x, x + ' px'])), String(fontSize))}</select>`)}
+ <div class="shortcuts"><span>快速连接</span><kbd>${jumpKey}</kbd><span>离开专注模式</span><kbd>Esc</kbd></div>
  ${btn('KeyRound', '修改密码', 'passwd')}</div>`,
     'compact',
+    'Settings',
   )
-  $('#size').onchange = (e) => {
-    localStorage.setItem('font', e.target.value)
-    sendSize()
-  }
+  $('#size').onchange = (e) => sendSize(e.target.value)
 }
 function changePassword() {
   formModal(
@@ -1196,6 +1361,8 @@ function changePassword() {
       toast('密码已更新，请重新登录')
     },
     'compact',
+    '',
+    'LockKeyhole',
   )
 }
 function exportLogs() {
@@ -1212,6 +1379,8 @@ function exportLogs() {
 }
 const actions = {
   exportLogs,
+  refreshTokens,
+  chooseTool,
   page: go,
   close: closeDialog,
   settings,
@@ -1223,8 +1392,10 @@ const actions = {
   },
   reveal: (_, el) => {
     const x = $('input', el.parentNode)
-    x.type = x.type === 'password' ? 'text' : 'password'
-    el.innerHTML = i(x.type === 'text' ? 'EyeOff' : 'Eye')
+    const visible = x.type === 'password'
+    x.type = visible ? 'text' : 'password'
+    el.innerHTML = i(visible ? 'EyeOff' : 'Eye')
+    el.setAttribute('aria-label', el.title = visible ? '隐藏密码' : '显示密码')
   },
   copycode: async (_, el) => {
     if (await copy(el.parentNode.textContent.trim())) {
@@ -1236,7 +1407,10 @@ const actions = {
   },
   sidebar: () => {
     if (page !== 'terminal') go('terminal')
-    $('.shell').classList.toggle(innerWidth <= 820 ? 'mobile-open' : 'collapsed')
+    $('.shell').classList.toggle(compactScreen.matches ? 'mobile-open' : 'collapsed')
+    syncSidebar()
+    if ($('.shell.mobile-open')) $('.jump').focus()
+    else fit()
   },
   palette,
   newspace: newSpace,
@@ -1261,6 +1435,12 @@ const actions = {
   },
   detail: showDetail,
   refresh: () => refreshRows(),
+  resetfilters: () => {
+    clearTimeout(filterTimer)
+    for (const el of all('.filters input, .filters select')) el.value = ''
+    $('#query').focus()
+    return refreshRows()
+  },
   more: () => refreshRows(false, true),
   approve: (id) => taskAction('approve', id),
   reject: (id) => taskAction('reject', id),
@@ -1307,6 +1487,7 @@ document.addEventListener('keydown', (e) => {
     palette()
   } else {
     $('.shell').classList.remove('mobile-open', 'focus')
+    syncSidebar()
     layout()
     fit()
   }
