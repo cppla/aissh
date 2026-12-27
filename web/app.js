@@ -48,9 +48,12 @@ let toastTimer,
   records = [],
   filterTimer,
   requestNumber = 0,
+  countRequest = 0,
+  watchOffset = 0,
   modalTimer,
   activeTarget = '',
   spaceLimit = 0,
+  hostVersion = 0,
   spaceVersion = 0,
   spaceRefreshPending = false,
   serverOffset = 0,
@@ -291,6 +294,7 @@ function logoutUI() {
   dismiss()
   disposeAll()
   hosts = []
+  hostVersion++
   spaceVersion++
   spaceRefreshPending = false
   spaceLimit = 0
@@ -343,11 +347,13 @@ function refreshWorkspace() {
 }
 document.addEventListener('visibilitychange', () => {
   refreshWorkspace()
+  if (!document.hidden && loggedIn) syncHosts().catch(() => {})
   if (!document.hidden && loggedIn && page === 'tokens') refreshTokens()
 })
 if (updates) updates.onmessage = ({ data }) => {
   if (!loggedIn) return
   if (data === 'logout') logoutUI()
+  if (data === 'hosts') syncHosts().catch((e) => showError(root, e))
   if (data === 'tokens' && page === 'tokens') refreshTokens()
 }
 matchMedia('(max-width: 820px)').addEventListener('change', () => {
@@ -356,16 +362,30 @@ matchMedia('(max-width: 820px)').addEventListener('change', () => {
 })
 async function updateCounts() {
   try {
-    const c = await api('counts')
+    const request = ++countRequest
+    const version = dialogVersion
+    const snapshot = records
+    const paged = page === 'tasks' && records.length > 50
+    let query = ''
+    if ((paged || page === 'events') && !dialog.open && !loadingRows) {
+      const ids = records.filter((v) => active(v) || v.state === 'pending').map((v) => v.id)
+      if (watchOffset >= ids.length) watchOffset = 0
+      const watch = ids.slice(watchOffset, watchOffset + 200)
+      watchOffset += watch.length
+      if (watch.length) query = '?' + new URLSearchParams({ watch: JSON.stringify(watch) })
+    }
+    const c = await api('counts' + query)
     const badge = $('#counts')
-    if (!badge) return
+    if (!badge || request !== countRequest) return
     badge.hidden = !c.pending && !c.running
     badge.className = c.pending ? 'pending' : 'running'
     badge.textContent = c.pending || c.running
     if (oldCounts.pending != null && c.pending > oldCounts.pending && page !== 'tasks')
       toast('有新的 AI 任务等待审批')
     oldCounts = c
-    if (page === 'tasks' && !dialog.open && records.length < 51) await refreshRows(true)
+    if (dialog.open || version !== dialogVersion || snapshot !== records) return
+    if (c.states) updateRecords(c.states)
+    if (page === 'tasks' && !paged) await refreshRows(true)
   } catch {}
 }
 function go(id) {
@@ -430,6 +450,46 @@ function renderHosts() {
       )
       .join('') ||
     `<div class="no-hosts">${i('Server', 24)}<p>还没有主机</p><small>添加后可在这里快速连接</small></div>`
+}
+function refreshTargets() {
+  $('#jump-search')?.dispatchEvent(new Event('targetschange'))
+  if (page === 'tokens') refreshTokens()
+  const filter = $('#target')
+  if (filter) {
+    const id = filter.value
+    filter.innerHTML = '<option value="">全部目标</option>' + hostOptions(id)
+    if (id && !findHost(id)) filter.add(new Option('已移除的目标', id, true, true))
+  }
+  // Preserve the target of a draft. A disappearing server must never
+  // cause the browser to select the first available server instead.
+  const target = $('select[name=target]', dialog)
+  if (target) {
+    const id = target.value
+    target.innerHTML = hostOptions(id, true)
+    if (id && !findHost(id)) {
+      const missing = new Option('已移除的目标', id, true, true)
+      missing.disabled = true
+      target.add(missing)
+    }
+    target.value = id
+    target.dispatchEvent(new Event('change'))
+  }
+}
+async function syncHosts() {
+  const seq = ++hostVersion
+  const remote = (await api('hosts')).filter((x) => !x.workspace)
+  if (!loggedIn || seq !== hostVersion) return
+  if (JSON.stringify(remote) === JSON.stringify(hosts.filter((x) => !x.workspace))) return
+  hosts = [...remote, ...spaces()]
+  for (const t of [...tabs]) {
+    if (t.host.workspace) continue
+    const updated = findHost(t.host.id)
+    if (!updated) closeTab(t.uid)
+    else t.host = updated
+  }
+  renderHosts()
+  layout()
+  refreshTargets()
 }
 function connect(id, fresh = false) {
   const host = findHost(id)
@@ -551,18 +611,7 @@ async function syncSpaces() {
     if (!updated || updated.workspace.state === 'stopped') closeTab(t.uid)
     else t.host = updated
   }
-  if (changed) {
-    $('#jump-search')?.dispatchEvent(new Event('targetschange'))
-    if (page === 'tokens') refreshTokens()
-    if (page === 'tasks' || page === 'events') {
-      const el = $('#target')
-      if (el) {
-        const id = el.value
-        el.innerHTML = '<option value="">全部目标</option>' + hostOptions(id)
-        if (id && !findHost(id)) el.add(new Option('已移除的目标', id, true, true))
-      }
-    }
-  }
+  if (changed) refreshTargets()
   if (!loggedIn) return
   if (changed) {
     renderSpaces()
@@ -759,15 +808,11 @@ function hostForm(id) {
         return
       }
       const saved = await api('hosts', v)
-      hosts = await api('hosts')
-      renderHosts()
+      updates?.postMessage('hosts')
+      await syncHosts()
       if (!form.isConnected) return
       dismiss()
       if (!editing) connect(saved.id)
-      else {
-        tabs.filter((t) => t.host.id === id).forEach((t) => (t.host = saved))
-        layout()
-      }
       toast(editing ? '主机已更新' : '主机已添加')
     },
     '',
@@ -803,13 +848,12 @@ function removeHost(id) {
   const name = findHost(id)?.name
   confirmAction(
     '删除主机',
-    '确定移除 ' + name + ' 和保存的凭据吗？历史执行记录将保留。',
+    '确定移除「' + name + '」、保存的凭据和该主机的 AI 授权吗？只授权此主机的令牌将失效。历史执行记录会保留。',
     '删除',
     async () => {
-      await api('hosts/' + id, {}, 'DELETE')
-      hosts = await api('hosts')
-      tabs.filter((t) => t.host.id === id).forEach((t) => closeTab(t.uid))
-      renderHosts()
+      await api('hosts/' + id, { revokeGrants: true }, 'DELETE')
+      updates?.postMessage('hosts')
+      await syncHosts()
       toast('主机已移除')
     },
   )
@@ -839,6 +883,7 @@ function taskForm(previous) {
  ${info('在独立 SSH 会话中执行，关闭浏览器不影响任务。不继承终端的当前目录和环境变量。请勿把密钥或密码写进命令。', 'Clock3')}`,
     '提交任务',
     async (data, form) => {
+      if (!ready(findHost(data.target))) throw Error('执行目标已不可用，请重新选择')
       const content = JSON.stringify(data)
       if (!attempts.has(content)) attempts.set(content, crypto.randomUUID())
       const v = await api('tasks', {
@@ -872,6 +917,7 @@ function pageTitle(title, desc, actions = '') {
 function listPage(id) {
   const jobs = id === 'tasks'
   records = []
+  watchOffset = 0
   loadingRows = false
   filterKey = ''
   $('#content').innerHTML = `<section class="wrap">
@@ -962,7 +1008,7 @@ async function displayDetail(v) {
   const action = () => {
     if (v.state === 'pending')
       return btn('X', '拒绝', 'reject', id, 'danger') + btn('Check', '批准并执行', 'approve', id, 'primary')
-    if (job && active(v)) return btn('CircleStop', '取消任务', 'cancel', id, 'danger')
+    if (job && (v.state === 'queued' || v.state === 'running')) return btn('CircleStop', '取消任务', 'cancel', id, 'danger')
     if ((job || v.kind === 'command') && findHost(v.target) && !v.detail.includes('••••••'))
       return btn('RotateCcw', job ? '重新填写' : '转为后台任务', 'repeat', id)
     return ''
@@ -989,7 +1035,7 @@ async function displayDetail(v) {
         const b = await api('events/' + id)
         if (version !== dialogVersion) return
         if (v.state !== b.state) {
-          updateRecord(b)
+          updateRecords([b])
           return displayDetail(b)
         }
         if ($('#output') && b.output) $('#output').textContent = b.output
@@ -1001,14 +1047,23 @@ async function displayDetail(v) {
     modalTimer = setTimeout(check, 1500)
   }
 }
-function updateRecord(v) {
+function updateRecords(changes) {
   if (!$('#rows')) return
-  const pos = records.findIndex((r) => r.id === v.id)
-  if (pos < 0) return
+  const byID = new Map(changes.map((v) => [v.id, v]))
   const state = $('#state').value
-  if (state && v.state !== state) records.splice(pos, 1)
-  else Object.assign(records[pos], { state: v.state, updated: v.updated, code: v.code })
-  renderRows()
+  let changed = false
+  const next = records.filter((row) => {
+    const v = byID.get(row.id)
+    if (!v || v.updated < row.updated || (v.state === row.state && v.code == row.code)) return true
+    changed = true
+    if (state && v.state !== state) return false
+    Object.assign(row, { state: v.state, updated: v.updated, code: v.code })
+    return true
+  })
+  if (changed) {
+    records = next
+    renderRows()
+  }
 }
 async function taskAction(action, id) {
   const version = ++dialogVersion
@@ -1017,8 +1072,19 @@ async function taskAction(action, id) {
   controls.forEach((el) => (el.disabled = true))
   try {
     const v = await api('tasks/' + id + '/' + action, {})
-    updateRecord(v)
+    updateRecords([v])
     if (version === dialogVersion) await displayDetail(v)
+  } catch (err) {
+    if (version !== dialogVersion) return
+    // Another tab may already have handled the request. Resume polling
+    // from the latest state, without replaying the original POST.
+    const latest = await api('events/' + id).catch(() => null)
+    if (version !== dialogVersion) return
+    if (latest) {
+      updateRecords([latest])
+      await displayDetail(latest)
+    }
+    showError(dialog, err)
   } finally {
     controls.forEach((el) => (el.disabled = false))
   }

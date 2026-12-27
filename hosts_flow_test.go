@@ -73,3 +73,77 @@ func TestHostRenameAndCredentials(t *testing.T) {
 		t.Fatal("host creation or update missing its fingerprint in the audit log")
 	}
 }
+
+func TestHostChangeAuditRollback(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	h, _ := sshFixture(t)
+	block := func() func() {
+		_, err := s.db.Exec("CREATE TEMP TRIGGER fail_host BEFORE INSERT ON events WHEN NEW.kind='host' BEGIN SELECT RAISE(ABORT,'host audit unavailable'); END")
+		must(t, err)
+		return func() { _, err := s.db.Exec("DROP TRIGGER fail_host"); must(t, err) }
+	}
+	input := hostFormFixture{h, h.secret}
+	restore := block()
+	s.call("POST", "hosts", input, "", 500)
+	restore()
+	hosts, err := s.hosts(Actor{Admin: true})
+	must(t, err)
+	if len(hosts) != 0 {
+		t.Fatal("host was saved despite missing audit")
+	}
+	var saved Host
+	must(t, json.Unmarshal(s.call("POST", "hosts", input, "", 200), &saved))
+	rename := saved
+	rename.Name = "new"
+	restore = block()
+	s.call("POST", "hosts", rename, "", 500)
+	got, err := s.host(saved.ID)
+	must(t, err)
+	if got.Name != saved.Name {
+		t.Error("unaudited rename committed")
+	}
+	s.call("DELETE", "hosts/"+saved.ID, object{}, "", 500)
+	restore()
+	if _, err = s.host(saved.ID); err != nil {
+		t.Fatal("unaudited removal committed", err)
+	}
+	s.call("DELETE", "hosts/"+saved.ID, object{}, "", 200)
+}
+
+func TestWebRemovalUpdatesOnlySelectedTarget(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	s.cloud = &Host{ID: "cloud", Name: "CloudShell"}
+	h, _ := sshFixture(t)
+	var host Host
+	must(t, json.Unmarshal(s.call("POST", "hosts", hostFormFixture{h, h.secret}, "", 200), &host))
+	only := s.grant(host.ID, false)
+	var both grant
+	must(t, json.Unmarshal(s.call("POST", "tokens", object{"name": "both", "days": 1, "hosts": []string{host.ID, "cloud"}}, "", 200), &both))
+	var task Event
+	must(t, json.Unmarshal(s.call("POST", "tasks", TaskSpec{Target: host.ID, Command: "fixture"}, both.Token, 200), &task))
+	remove := func(status int) {
+		t.Helper()
+		s.call("DELETE", "hosts/"+host.ID, object{"revokeGrants": true}, "", status)
+	}
+	remove(409)
+	event := "tasks/" + strconv.FormatInt(task.ID, 10)
+	s.call("POST", event+"/reject", object{}, "", 200)
+	_, err := s.db.Exec("CREATE TEMP TRIGGER host_rollback BEFORE INSERT ON events WHEN NEW.kind='host' BEGIN SELECT RAISE(ABORT,'storage offline'); END")
+	must(t, err)
+	remove(500)
+	_, err = s.db.Exec("DROP TRIGGER host_rollback")
+	must(t, err)
+	s.call("GET", "hosts", nil, only.Token, 200)
+	s.call("GET", event, nil, both.Token, 200)
+	remove(200)
+	s.call("GET", "hosts", nil, only.Token, 401)
+	s.call("GET", event, nil, both.Token, 404)
+	s.call("GET", event, nil, "", 200)
+	u, err := s.tokenActor("id", both.ID)
+	must(t, err)
+	if len(u.Hosts) != 1 || u.Hosts[0] != "cloud" {
+		t.Fatalf("unexpected targets after removing one host: %v", u.Hosts)
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -173,4 +174,35 @@ func TestRequestIDsRejectOverflow(t *testing.T) {
 		s.call("GET", path, nil, "", 400)
 	}
 	s.call("POST", "tasks/"+over+"/cancel", map[string]string{}, "", 400)
+}
+
+func TestWatchedRecordStatesIncludeSecondPage(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	u := Actor{ID: "admin", Name: "web", Admin: true}
+	old, err := s.event(u, "task", Host{ID: "cloud"}, "original", "running", 0)
+	must(t, err)
+	for range 51 {
+		must(t, s.record(u, "task", Host{ID: "cloud"}, "other", "pending", 0))
+	}
+	s.finish(old, "success", "", new(0), []byte("output"))
+	path := "counts?watch=" + url.QueryEscape(string(jsonBytes([]int64{old, old})))
+	var got struct {
+		Pending int
+		Running int
+		States  []map[string]any
+	}
+	must(t, json.Unmarshal(s.call("GET", path, nil, "", 200), &got))
+	if got.Pending != 51 || got.Running != 0 || len(got.States) != 1 {
+		t.Fatalf("bad counts: %+v", got)
+	}
+	v := got.States[0]
+	if len(v) != 4 || v["id"] != float64(old) || v["state"] != "success" || v["code"] != float64(0) || v["updated"] == nil {
+		t.Fatalf("unexpected watch fields: %v", v)
+	}
+	for _, bad := range []string{"[]", "bad", "[0]", "[null]", "[" + strings.Repeat("1,", 200) + "1]"} {
+		s.call("GET", "counts?watch="+url.QueryEscape(bad), nil, "", 400)
+	}
+	s.cloud = &Host{ID: "cloud", Name: "CloudShell"}
+	s.call("GET", path, nil, s.grant("cloud", false).Token, 403)
 }

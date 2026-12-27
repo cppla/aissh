@@ -210,8 +210,16 @@ test -n "$(head -c 1 /proc/cpuinfo)" && cat /proc/cpuinfo >/dev/null &&
     # Use only loopback and the private test network.
     assert command("cloud", "ping -c1 -W2 127.0.0.1 >/dev/null && echo ok") == "ok"
     assert "127.0.0.1" in command("cloud", "ip -br addr show")
+    assert "127.0.0.1" in command("cloud", "ip -4 addr show")
+    assert command("cloud", "hostname") == "aissh"
+    assert command("cloud", "hostname -I")
+    interface = command("cloud", "ifconfig lo")
+    assert "127.0.0.1" in interface and "Permission denied" not in interface
     assert command("cloud", "dig +short target")
     assert "/config" in command("cloud", "df -h")
+    for invocation, mount in (("df -h .", "/config"), ('df -Th "$TMPDIR"', "/run"), ("df -i /tmp", "/tmp")):
+        disk = command("cloud", invocation)
+        assert len(disk.splitlines()) == 2 and disk.endswith(" " + mount), disk
     # ssh -G evaluates the per-user client configuration without connecting.
     assert command("cloud", """mkdir -m 700 -p ~/.ssh &&
 printf 'Host test-alias\\n  Port 28022\\n' > ~/.ssh/config &&
@@ -254,7 +262,8 @@ def run(tmp):
     assert command(b, "test ! -f ~/proof && id -u") == "20002"
     assert command(b, 'python3 -c "import socket; socket.socket(); print(1)"') == "1"
     assert command(b, "ping -c1 -W2 target >/dev/null && echo ok") == "ok"
-    assert command(a, """if ping -c1 -W1 127.0.0.1 >/dev/null 2>&1 || ip addr >/dev/null 2>&1; then
+    assert command(a, """if ping -c1 -W1 127.0.0.1 >/dev/null 2>&1 || ip addr >/dev/null 2>&1 ||
+    hostname -I >/dev/null 2>&1 || ifconfig >/dev/null 2>&1; then
     exit 1
 fi
 echo offline""") == "offline"

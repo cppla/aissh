@@ -85,7 +85,9 @@ func (s *streamAudit) mark(data []byte) error {
 			return nil
 		}
 		if s.current != 0 {
-			s.a.finish(s.current, "interrupted", "未收到退出码", nil, nil)
+			if e := s.a.finish(s.current, "interrupted", "未收到退出码", nil, nil); e != nil {
+				return e
+			}
 		}
 		id, e := s.a.event(s.u, "command", s.h, cmd, "running", s.id)
 		if e != nil {
@@ -106,7 +108,9 @@ func (s *streamAudit) mark(data []byte) error {
 		if code != 0 {
 			state = "failed"
 		}
-		s.a.finish(s.current, state, "", &code, nil)
+		if e := s.a.finish(s.current, state, "", &code, nil); e != nil {
+			return e
+		}
 		s.current = 0
 	}
 	return nil
@@ -288,20 +292,47 @@ func dimensions(c, r int) (int, int) {
 	return c, r
 }
 
+// Serialize admission with host removal and workspace state changes. Do
+// not hold the lock across a WebSocket write or the SSH handshake.
+func (a *App) startTerminal(u Actor, target string, cols, rows int) (Host, int64, error) {
+	a.tasksMu.Lock()
+	defer a.tasksMu.Unlock()
+	h, err := a.host(target)
+	if err != nil {
+		return Host{}, 0, err
+	}
+	id, err := a.event(u, "terminal", h, fmt.Sprintf("终端回放 · %d × %d", cols, rows), "running", 0)
+	if err != nil {
+		return Host{}, 0, fail(500, "无法创建审计记录")
+	}
+	return h, id, nil
+}
+
+var errBrowserDisconnected = errors.New("浏览器连接意外中断")
+
+func browserClose(err error) error {
+	switch websocket.CloseStatus(err) {
+	case websocket.StatusNormalClosure, websocket.StatusGoingAway, websocket.StatusNoStatusRcvd:
+		return nil
+	default:
+		return errBrowserDisconnected
+	}
+}
+
 func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 	a.jobs.Add(1)
 	defer a.jobs.Done()
-	h, e := a.host(r.PathValue("id"))
-	if e != nil {
-		return e
-	}
 	ws, e := websocket.Accept(w, r, nil)
 	if e != nil {
 		return nil
 	}
 	ws.SetReadLimit(256 * 1024)
-	ctx, cancel := context.WithCancel(u.Session.ctx)
-	defer cancel()
+	cols, _ := strconv.Atoi(r.URL.Query().Get("cols"))
+	rows, _ := strconv.Atoi(r.URL.Query().Get("rows"))
+	cols, rows = dimensions(cols, rows)
+	h, id, e := a.startTerminal(u, r.PathValue("id"), cols, rows)
+	ctx, cancel := context.WithCancelCause(u.Session.ctx)
+	defer cancel(nil)
 	if h.Workspace != nil && h.Workspace.Expires > 0 {
 		var end context.CancelFunc
 		ctx, end = context.WithDeadline(ctx, time.UnixMilli(h.Workspace.Expires))
@@ -318,12 +349,8 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 	status := func(state, msg string) {
 		_ = write(websocket.MessageText, jsonBytes(map[string]string{"state": state, "message": msg}))
 	}
-	cols, _ := strconv.Atoi(r.URL.Query().Get("cols"))
-	rows, _ := strconv.Atoi(r.URL.Query().Get("rows"))
-	cols, rows = dimensions(cols, rows)
-	id, e := a.event(u, "terminal", h, fmt.Sprintf("终端回放 · %d × %d", cols, rows), "running", 0)
 	if e != nil {
-		status("error", "无法创建审计记录")
+		status("error", message(e))
 		return nil
 	}
 	state, msg := "failed", "无法启动远端终端"
@@ -331,18 +358,29 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 	tag := randomID(18)
 	audit := streamAudit{a: a, u: u, h: h, id: id, start: time.Now(), prefix: []byte("\x1b]777;" + tag + ";")}
 	defer func() {
+		if state == "success" && exitCode == nil {
+			switch context.Cause(ctx) {
+			case errBrowserDisconnected:
+				state, msg = "interrupted", errBrowserDisconnected.Error()
+			case context.DeadlineExceeded:
+				state, msg = "interrupted", "登录会话或临时空间已到期"
+			}
+		}
+		var commandErr error
 		if audit.current != 0 && exitCode != nil {
-			a.finish(audit.current, state, "", exitCode, nil)
+			commandErr = a.finish(audit.current, state, "", exitCode, nil)
 		} else if audit.current != 0 {
-			a.finish(audit.current, "interrupted", "终端已关闭，未收到退出码", nil, nil)
+			commandErr = a.finish(audit.current, "interrupted", "终端已关闭，未收到退出码", nil, nil)
 		}
 		if audit.truncated {
 			msg += " · 仅保留前 8 MiB 终端输出"
 		}
-		if err := audit.flush(); err != nil {
-			state, msg = "failed", "保存终端输出失败"
+		if err := audit.flush(); err != nil || commandErr != nil {
+			state, msg = "failed", "保存终端审计失败"
 		}
-		a.finish(id, state, msg, exitCode, nil)
+		if err := a.finish(id, state, msg, exitCode, nil); err != nil {
+			state, msg = "failed", "保存终端审计失败"
+		}
 		if state != "success" {
 			status("error", msg)
 		} else {
@@ -385,10 +423,11 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 	exited := make(chan error, 1)
 	go func() { exited <- session.Wait(); wr.Close() }()
 	go func() {
-		defer cancel()
+		defer cancel(nil)
 		for {
 			typ, data, err := ws.Read(ctx)
 			if err != nil {
+				cancel(browserClose(err))
 				return
 			}
 			if typ == websocket.MessageBinary {
@@ -421,7 +460,7 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 				err := ws.Ping(ping)
 				stop()
 				if err != nil {
-					cancel()
+					cancel(browserClose(err))
 					return
 				}
 			}
@@ -469,8 +508,11 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 				state, msg = "failed", "审计写入失败，已断开"
 				return nil
 			}
-			if len(out) > 0 && write(websocket.MessageBinary, out) != nil {
-				return nil
+			if len(out) > 0 {
+				if err := write(websocket.MessageBinary, out); err != nil {
+					cancel(browserClose(err))
+					return nil
+				}
 			}
 			if !ok {
 				// Drain stdout/stderr (including all audit markers) before

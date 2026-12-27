@@ -212,12 +212,15 @@ type Event struct {
 	Msg     string `json:"message,omitempty"`
 	Timeout int    `json:"timeout,omitempty"`
 	Output  string `json:"output,omitempty"`
+	// Only the admin detail endpoint explicitly includes this value.
+	review string
 }
 
 const fields = "id,at,updated,kind,actor,owner,source,ip,target,label,detail,state,parent,code,msg,timeout"
 
-func readEvent(r interface{ Scan(...any) error }) (v Event, err error) {
-	err = r.Scan(&v.ID, &v.At, &v.Updated, &v.Kind, &v.Actor, &v.Owner, &v.Source, &v.IP, &v.Target, &v.Label, &v.Detail, &v.State, &v.Parent, &v.Code, &v.Msg, &v.Timeout)
+func readEvent(r interface{ Scan(...any) error }, extra ...any) (v Event, err error) {
+	dst := []any{&v.ID, &v.At, &v.Updated, &v.Kind, &v.Actor, &v.Owner, &v.Source, &v.IP, &v.Target, &v.Label, &v.Detail, &v.State, &v.Parent, &v.Code, &v.Msg, &v.Timeout}
+	err = r.Scan(append(dst, extra...)...)
 	return
 }
 
@@ -242,31 +245,53 @@ func redact(s string) string {
 	return apiKey.ReplaceAllString(secrets.ReplaceAllString(s, "$1••••••"), "ais_••••••")
 }
 
-func (a *App) event(u Actor, kind string, h Host, detail, state string, parent int64) (int64, error) {
+type eventWriter interface {
+	Exec(string, ...any) (sql.Result, error)
+}
+
+// Use the caller's transaction for an operation that changes persistent
+// state. The audit queue is populated by the same INSERT via its trigger.
+func insertEvent(db eventWriter, u Actor, kind string, h Host, detail, state string, parent int64) (int64, error) {
 	ts := now()
-	r, err := a.db.Exec(`INSERT INTO events(at,updated,kind,actor,owner,source,ip,target,label,detail,state,parent) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+	r, err := db.Exec(`INSERT INTO events(at,updated,kind,actor,owner,source,ip,target,label,detail,state,parent) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
 		ts, ts, kind, u.Name, u.ID, u.Source, u.IP, h.ID, h.label(), redact(detail), state, parent)
 	if err != nil {
 		return 0, err
 	}
 	return r.LastInsertId()
 }
+func (a *App) event(u Actor, kind string, h Host, detail, state string, parent int64) (int64, error) {
+	return insertEvent(a.db, u, kind, h, detail, state, parent)
+}
 func (a *App) record(u Actor, kind string, h Host, detail, state string, parent int64) error {
 	_, err := a.event(u, kind, h, detail, state, parent)
 	return err
 }
-func (a *App) finish(id int64, state, msg string, code *int, result []byte) {
+func (a *App) finish(id int64, state, msg string, code *int, result []byte) error {
 	var data []byte
 	if result != nil {
 		data = a.seal(fmt.Sprint("result:", id), result)
 	}
 	if _, err := a.db.Exec("UPDATE events SET updated=?,state=?,msg=?,code=?,result=?,secret=NULL WHERE id=?", now(), state, msg, code, data, id); err != nil {
 		log.Printf("审计写入失败 #%d: %v", id, err)
+		return err
 	}
+	return nil
 }
 
 func (a *App) getEvent(u Actor, id int64, output bool) (Event, error) {
-	v, err := readEvent(a.db.QueryRow("SELECT "+fields+" FROM events WHERE id=?", id))
+	// Read state and content from the same snapshot. A concurrent decision
+	// can clear the pending command or replace partial output at any time.
+	var v Event
+	var err error
+	var result, pending []byte
+	if output {
+		v, err = readEvent(a.db.QueryRow("SELECT "+fields+`,result,
+			CASE WHEN ? AND kind='task' AND state='pending' THEN secret END
+			FROM events WHERE id=?`, u.Admin, id), &result, &pending)
+	} else {
+		v, err = readEvent(a.db.QueryRow("SELECT "+fields+" FROM events WHERE id=?", id))
+	}
 	if err == sql.ErrNoRows || err == nil && !u.Admin && (v.Owner != u.ID || v.Kind != "task" || !u.allows(v.Target)) {
 		return Event{}, fail(404, "找不到记录")
 	}
@@ -276,18 +301,19 @@ func (a *App) getEvent(u Actor, id int64, output bool) (Event, error) {
 	if !u.Admin {
 		v.IP = ""
 	}
-	if output && v.Kind == "task" {
-		var b []byte
-		if err = a.db.QueryRow("SELECT result FROM events WHERE id=?", id).Scan(&b); err != nil {
-			return v, err
+	if output && v.Kind == "task" && u.Admin && v.State == "pending" {
+		cmd, e := a.open(fmt.Sprint("task:", id), pending)
+		if e != nil {
+			return v, e
 		}
-		if len(b) > 0 {
-			plain, e := a.open(fmt.Sprint("result:", id), b)
-			if e != nil {
-				return v, e
-			}
-			v.Output = string(plain)
+		v.review = string(cmd)
+	}
+	if len(result) > 0 && v.Kind == "task" {
+		plain, e := a.open(fmt.Sprint("result:", id), result)
+		if e != nil {
+			return v, e
 		}
+		v.Output = string(plain)
 	}
 	return v, nil
 }

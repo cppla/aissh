@@ -354,10 +354,7 @@ func (a *App) forgetWorkspace(id string) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec(`UPDATE tokens SET
-		revoked=CASE WHEN json_array_length(hosts)=1 THEN ? ELSE revoked END,
-		hosts=(SELECT json_group_array(value) FROM json_each(tokens.hosts) WHERE value<>?)
-		WHERE revoked=0 AND EXISTS(SELECT 1 FROM json_each(tokens.hosts) WHERE value=?)`, now(), id, id); err != nil {
+	if err = removeTargetGrants(tx, id); err != nil {
 		return err
 	}
 	if _, err = tx.Exec("DELETE FROM hosts WHERE id=?", id); err != nil {

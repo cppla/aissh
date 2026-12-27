@@ -125,3 +125,29 @@ func TestTerminalRecordingReadback(t *testing.T) {
 		t.Fatal("expected a recording read error")
 	}
 }
+
+func TestAuditCompletionFailureStopsSession(t *testing.T) {
+	s := testServer(t)
+	h, logins := sshFixture(t)
+	h.ID = "cloud"
+	s.cloud = &h
+	_, err := s.db.Exec(`CREATE TEMP TRIGGER no_completion BEFORE UPDATE OF state ON events WHEN NEW.state='success'
+		BEGIN SELECT RAISE(ABORT,'storage offline'); END`)
+	must(t, err)
+	u := Actor{Admin: true, ID: "admin"}
+	client, err := s.loginSSH(t.Context(), u, h, 0)
+	if client != nil {
+		client.Close()
+		t.Fatal("handed out an SSH connection after failing to finish the audit entry")
+	}
+	if logins.Load() != 1 || err == nil {
+		t.Fatal("expected successful authentication and failed audit write")
+	}
+	var audit streamAudit
+	audit.a, audit.u, audit.h = s.App, u, h
+	audit.current, err = s.event(u, "command", h, "printf test", "running", 0)
+	must(t, err)
+	if err = audit.mark([]byte("end;0")); err == nil || audit.current == 0 {
+		t.Fatal("command finalization error was ignored")
+	}
+}

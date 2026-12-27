@@ -44,9 +44,7 @@ func (a *App) password() ([]byte, error) {
 }
 
 func authEvent(tx *sql.Tx, u Actor, kind, detail string) error {
-	ts := now()
-	_, err := tx.Exec(`INSERT INTO events(at,updated,kind,actor,owner,source,ip,target,label,detail,state)
-		VALUES(?,?,?,?,?,?,?,'','',?,'success')`, ts, ts, kind, u.Name, u.ID, u.Source, u.IP, redact(detail))
+	_, err := insertEvent(tx, u, kind, Host{}, detail, "success", 0)
 	return err
 }
 
@@ -296,6 +294,16 @@ type tokenInfo struct {
 	Expires int64    `json:"expires"`
 	Used    int64    `json:"used"`
 	Revoked int64    `json:"revoked"`
+}
+
+// Keep unrelated targets on a multi-host token. The host and its grants
+// must be removed together, even if the audit insert later fails.
+func removeTargetGrants(tx *sql.Tx, id string) error {
+	_, err := tx.Exec(`UPDATE tokens SET
+		revoked=CASE WHEN json_array_length(hosts)=1 THEN ? ELSE revoked END,
+		hosts=(SELECT json_group_array(value) FROM json_each(tokens.hosts) WHERE value<>?)
+		WHERE revoked=0 AND EXISTS(SELECT 1 FROM json_each(tokens.hosts) WHERE value=?)`, now(), id, id)
+	return err
 }
 
 func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {

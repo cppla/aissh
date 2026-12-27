@@ -53,7 +53,7 @@ COPY deploy/cloud-entry.sh /usr/local/bin/cloud-entry
 COPY deploy/sshd_config /etc/ssh/sshd_config
 COPY deploy/sshd_local /etc/ssh/sshd_local
 COPY --chmod=0755 deploy/cloud-view /usr/local/libexec/cloud-tools/ps
-RUN cd /usr/local/libexec/cloud-tools && for tool in top df ip lscpu; do ln -s ps "$tool" || exit 1; done
+RUN cd /usr/local/libexec/cloud-tools && for tool in top df ip ifconfig hostname lscpu; do ln -s ps "$tool" || exit 1; done
 COPY --from=build /out/aissh /usr/local/bin/
 ENV AISSH_DATA=/data AISSH_LISTEN=:8080
 ENTRYPOINT ["/usr/local/bin/aissh"]

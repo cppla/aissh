@@ -157,17 +157,10 @@ func (a *App) router() http.Handler {
 		if strings.HasPrefix(r.URL.Path, "/api/tasks/") && v.Kind != "task" {
 			return fail(404, "找不到任务")
 		}
-		var review string
-		if u.Admin && v.State == "pending" {
-			review, e = a.taskCommand(id)
-			if e != nil {
-				return e
-			}
-		}
 		return reply(w, struct {
 			Event
 			Review string `json:"review,omitempty"`
-		}{v, review})
+		}{v, v.review})
 	}
 	authenticated("GET /api/tasks/{id}", single)
 	admin("GET /api/events/{id}", single)
@@ -184,7 +177,38 @@ func (a *App) router() http.Handler {
 		if e != nil {
 			return e
 		}
-		return reply(w, map[string]int{"pending": pending, "running": running})
+		result := object{"pending": pending, "running": running}
+		// Keep paginated lists live without reloading earlier pages or
+		// downloading task output just to check a status.
+		if watch := r.URL.Query().Get("watch"); watch != "" {
+			var ids []int64
+			if len(watch) > 4200 || json.Unmarshal([]byte(watch), &ids) != nil || len(ids) == 0 || len(ids) > 200 {
+				return fail(400, "每次可查询 1 至 200 条记录的状态")
+			}
+			for _, id := range ids {
+				if id <= 0 {
+					return fail(400, "无效的记录编号")
+				}
+			}
+			rows, err := a.db.Query("SELECT id,updated,state,code FROM events WHERE id IN (SELECT value FROM json_each(?))", string(jsonBytes(ids)))
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			states := make([]object, 0, len(ids))
+			for rows.Next() {
+				var v Event
+				if err = rows.Scan(&v.ID, &v.Updated, &v.State, &v.Code); err != nil {
+					return err
+				}
+				states = append(states, object{"id": v.ID, "updated": v.Updated, "state": v.State, "code": v.Code})
+			}
+			if err = rows.Err(); err != nil {
+				return err
+			}
+			result["states"] = states
+		}
+		return reply(w, result)
 	})
 	m.HandleFunc("GET /api/", func(w http.ResponseWriter, r *http.Request) { writeError(w, fail(404, "接口不存在")) })
 	static, _ := fs.Sub(web, "web")

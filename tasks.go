@@ -195,6 +195,8 @@ func (a *App) taskAction(w http.ResponseWriter, r *http.Request, u Actor) error 
 		return fail(403, "需要管理员审批")
 	}
 	h := Host{ID: v.Target, Name: v.Label}
+	var next, detail string
+	var stop func()
 	switch action {
 	case "approve":
 		if len(a.running) >= 200 {
@@ -210,33 +212,53 @@ func (a *App) taskAction(w http.ResponseWriter, r *http.Request, u Actor) error 
 		if _, e = a.host(v.Target); e != nil {
 			return e
 		}
-		if e = a.record(u, "access", h, fmt.Sprintf("批准任务 #%d", id), "success", id); e != nil {
-			return e
-		}
-		if _, e = a.db.Exec("UPDATE events SET state='queued',updated=? WHERE id=?", now(), id); e != nil {
-			return e
-		}
-		a.startLocked(v)
+		next, detail = "queued", fmt.Sprintf("批准任务 #%d", id)
 	case "reject", "cancel":
+		detail = fmt.Sprintf("终止任务 #%d · %s", id, action)
 		if v.State == "pending" {
-			state := "rejected"
+			next = "rejected"
 			if action == "cancel" {
-				state = "canceled"
+				next = "canceled"
 			}
-			a.finish(id, state, "", nil, nil)
-		} else if stop, ok := a.running[id]; action == "cancel" && ok && (v.State == "running" || v.State == "queued") {
-			if _, e = a.db.Exec("UPDATE events SET state='canceling',updated=? WHERE id=?", now(), id); e != nil {
-				return e
-			}
-			stop()
+		} else if action == "cancel" && a.running[id] != nil && (v.State == "running" || v.State == "queued") {
+			next, stop = "canceling", a.running[id]
 		} else {
 			return fail(409, "此任务无法再取消或拒绝")
 		}
-		if e = a.record(u, "access", h, fmt.Sprintf("终止任务 #%d · %s", id, action), "success", id); e != nil {
-			return e
-		}
 	default:
 		return fail(404, "操作不存在")
+	}
+	// A queued worker can acquire a slot while cancellation is in progress.
+	// Allow that transition but never overwrite an already finished task.
+	tx, e := a.db.Begin()
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
+	result, e := tx.Exec(`UPDATE events SET state=?,updated=?,
+		secret=CASE WHEN ? IN ('rejected','canceled') THEN NULL ELSE secret END
+		WHERE id=? AND (state=? OR (?='canceling' AND state='running'))`,
+		next, now(), next, id, v.State, next)
+	if e != nil {
+		return e
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return fail(409, "任务状态已变化，请刷新后重试")
+	}
+	if _, e = insertEvent(tx, u, "access", h, detail, "success", id); e != nil {
+		return e
+	}
+	if e = tx.Commit(); e != nil {
+		return e
+	}
+	// Dispatch and cancellation are irreversible. Only signal the worker
+	// after both the decision and the audit event are durable.
+	if next == "queued" {
+		a.startLocked(v)
+	} else if stop != nil {
+		stop()
 	}
 	v, e = a.getEvent(u, id, false)
 	if e != nil {

@@ -3,6 +3,14 @@
 set -euo pipefail
 reports=/run/aissh/channels/${AISSH_WORKSPACE:?}/reports
 tool=${0##*/}
+mountpoint=
+interface=
+need_network() {
+    if [[ ! -p $reports/addresses ]]; then
+        echo 'CloudShell: network disabled' >&2
+        exit 1
+    fi
+}
 report() {
     # Bound opening the FIFO as well as reading it. Release the lock before
     # printing to a potentially slow pager or terminal in another tab.
@@ -25,7 +33,17 @@ ps)
     esac
     ;;
 df)
-    case "$*" in
+    flags=$*
+    if (( $# )) && [[ ${!#} != -* ]]; then
+        # stat can determine the mount by walking the path without reading
+        # /proc/self/mountinfo. Paths never cross into the report worker.
+        mountpoint=$(/usr/bin/stat -Lc %m -- "${!#}" 2>/dev/null) || exec /usr/bin/df "$@"
+        case "$mountpoint" in
+            /|/config|/run|/tmp) flags=${*:1:$#-1} ;;
+            *) exec /usr/bin/df "$@" ;;
+        esac
+    fi
+    case "$flags" in
         ""|-k) view=df ;;
         -h|--human-readable) view=human ;;
         -Th|-hT|"-h -T"|"-T -h") view=types ;;
@@ -33,19 +51,37 @@ df)
         *) exec /usr/bin/df "$@" ;;
     esac
     ;;
+hostname)
+    case "$*" in
+        -I|--all-ip-addresses) need_network; view=host-ip ;;
+        *) exec /usr/bin/hostname "$@" ;;
+    esac
+    ;;
+ifconfig)
+    need_network
+    case "$*" in
+        "") view=ifconfig ;;
+        -a) view=interfaces ;;
+        *) if (( $# != 1 )) || [[ ! $1 =~ ^[[:alnum:]_.-]+$ ]]; then
+               echo 'CloudShell: ifconfig [-a | interface]' >&2
+               exit 2
+           fi
+           view=interfaces
+           interface=$1 ;;
+    esac
+    ;;
 ip)
-    if [[ ! -p $reports/addresses ]]; then
-        echo 'CloudShell: network disabled' >&2
-        exit 1
-    fi
+    need_network
     args=$*
     case "${args% show}" in
         a|addr|address) view=addresses ;;
+        "-4 a"|"-4 addr"|"-4 address") view=ipv4 ;;
+        "-6 a"|"-6 addr"|"-6 address") view=ipv6 ;;
         "-br a"|"-br addr"|"-br address") view=brief ;;
         l|link) view=links ;;
         r|route) view=routes ;;
         -V|-Version) exec /usr/bin/ip -V ;;
-        *) echo 'CloudShell: ip addr | ip -br addr | ip link | ip route' >&2; exit 2 ;;
+        *) echo 'CloudShell: ip [-4|-6|-br] addr | ip link | ip route' >&2; exit 2 ;;
     esac
     ;;
 lscpu)
@@ -57,7 +93,16 @@ top) view=top ;;
 esac
 if [[ $view != top ]]; then
     report "$view"
-    printf '%s\n' "$frame"
+    if [[ -n $mountpoint ]]; then
+        awk -v path="$mountpoint" 'NR == 1 || $NF == path' <<<"$frame"
+    elif [[ -n $interface ]]; then
+        if ! awk -v name="$interface:" 'BEGIN {RS=""} $1==name {print; seen=1} END {exit !seen}' <<<"$frame"; then
+            echo "ifconfig: $interface: No such device" >&2
+            exit 1
+        fi
+    else
+        printf '%s\n' "$frame"
+    fi
     exit
 fi
 batch=0

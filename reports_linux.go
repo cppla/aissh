@@ -27,7 +27,7 @@ func (s *localSpace) reports() []shellReport {
 		return shellReport{name, []string{"/usr/bin/ps", "-u", user, "-o", format}}
 	}
 	df := func(name, flags string) shellReport {
-		return shellReport{name, []string{"/usr/bin/df", flags, "/", "/config", "/run", "/tmp"}}
+		return shellReport{name, []string{"/usr/bin/df", "-P", flags, "/", "/config", "/run", "/tmp"}}
 	}
 	views := []shellReport{
 		ps("ps", "pid,tty,time,comm"),
@@ -42,7 +42,12 @@ func (s *localSpace) reports() []shellReport {
 	// Offline workspaces have no network report endpoints at all.
 	if s.Spec.Network {
 		views = append(views,
+			shellReport{"host-ip", []string{"/usr/bin/hostname", "-I"}},
+			shellReport{"ifconfig", []string{"/usr/sbin/ifconfig"}},
+			shellReport{"interfaces", []string{"/usr/sbin/ifconfig", "-a"}},
 			shellReport{"addresses", []string{"/usr/bin/ip", "address", "show"}},
+			shellReport{"ipv4", []string{"/usr/bin/ip", "-4", "address", "show"}},
+			shellReport{"ipv6", []string{"/usr/bin/ip", "-6", "address", "show"}},
 			shellReport{"brief", []string{"/usr/bin/ip", "-br", "address", "show"}},
 			shellReport{"links", []string{"/usr/bin/ip", "link", "show"}},
 			shellReport{"routes", []string{"/usr/bin/ip", "route", "show"}},

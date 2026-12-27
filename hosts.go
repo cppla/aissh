@@ -260,7 +260,10 @@ func (a *App) loginSSH(ctx context.Context, u Actor, h Host, parent int64) (*ssh
 		a.finish(id, "failed", message(e), nil, nil)
 		return nil, e
 	}
-	a.finish(id, "success", "", nil, nil)
+	if err := a.finish(id, "success", "", nil, nil); err != nil {
+		client.Close()
+		return nil, fail(500, "无法保存 SSH 登录记录，已断开")
+	}
 	return client, nil
 }
 func (a *App) saveHost(w http.ResponseWriter, r *http.Request, u Actor) error {
@@ -324,10 +327,18 @@ func (a *App) saveHost(w http.ResponseWriter, r *http.Request, u Actor) error {
 	}
 	c.Close()
 	data := a.seal("host:"+h.ID, jsonBytes(h.secret))
+	// Authentication may take seconds. Do not hold a SQLite transaction
+	// across the network request or report a deleted host as updated.
+	tx, e := a.db.Begin()
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
+	var result sql.Result
 	if action == "添加主机" {
-		_, e = a.db.Exec("INSERT INTO hosts(id,name,public,secret) VALUES(?,?,?,?)", h.ID, h.Name, jsonBytes(h), data)
+		result, e = tx.Exec("INSERT INTO hosts(id,name,public,secret) VALUES(?,?,?,?)", h.ID, h.Name, jsonBytes(h), data)
 	} else {
-		_, e = a.db.Exec("UPDATE hosts SET name=?,public=?,secret=? WHERE id=?", h.Name, jsonBytes(h), data, h.ID)
+		result, e = tx.Exec("UPDATE hosts SET name=?,public=?,secret=? WHERE id=?", h.Name, jsonBytes(h), data, h.ID)
 	}
 	if e != nil {
 		if strings.Contains(e.Error(), "UNIQUE") {
@@ -335,7 +346,15 @@ func (a *App) saveHost(w http.ResponseWriter, r *http.Request, u Actor) error {
 		}
 		return e
 	}
-	if e = a.record(u, "host", h, action+" · "+h.Fingerprint, "success", 0); e != nil {
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return fail(409, "主机已移除，请刷新后重试")
+	}
+	if _, e = insertEvent(tx, u, "host", h, action+" · "+h.Fingerprint, "success", 0); e != nil {
+		return e
+	}
+	if e = tx.Commit(); e != nil {
 		return e
 	}
 	return reply(w, h)
@@ -344,6 +363,18 @@ func (a *App) removeHost(w http.ResponseWriter, r *http.Request, u Actor) error 
 	if workspaceID.MatchString(r.PathValue("id")) {
 		return fail(400, "请在工作空间管理中删除 CloudShell")
 	}
+	// The new Web confirmation explicitly includes withdrawing AI access.
+	// Older clients delete only the credentials and retain task history access.
+	var in struct {
+		RevokeGrants bool `json:"revokeGrants"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decode(w, r, &in); err != nil {
+			return err
+		}
+	}
+	a.tasksMu.Lock()
+	defer a.tasksMu.Unlock()
 	h, e := a.host(r.PathValue("id"))
 	if e != nil {
 		return e
@@ -351,19 +382,32 @@ func (a *App) removeHost(w http.ResponseWriter, r *http.Request, u Actor) error 
 	if h.ID == "cloud" {
 		return fail(400, "内置 CloudShell 不能删除")
 	}
-	a.tasksMu.Lock()
-	defer a.tasksMu.Unlock()
+	tx, e := a.db.Begin()
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
 	var active int
-	if e = a.db.QueryRow("SELECT count(*) FROM events WHERE target=? AND state IN ('running','pending','queued','canceling')", h.ID).Scan(&active); e != nil {
+	if e = tx.QueryRow("SELECT count(*) FROM events WHERE target=? AND state IN ('running','pending','queued','canceling')", h.ID).Scan(&active); e != nil {
 		return e
 	}
 	if active > 0 {
 		return fail(409, "请先关闭终端并结束此主机的待处理任务")
 	}
-	if _, e = a.db.Exec("DELETE FROM hosts WHERE id=?", h.ID); e != nil {
+	if _, e = tx.Exec("DELETE FROM hosts WHERE id=?", h.ID); e != nil {
 		return e
 	}
-	if e = a.record(u, "host", h, "删除主机", "success", 0); e != nil {
+	detail := "删除主机"
+	if in.RevokeGrants {
+		if e = removeTargetGrants(tx, h.ID); e != nil {
+			return e
+		}
+		detail += "并移除该主机的 AI 授权"
+	}
+	if _, e = insertEvent(tx, u, "host", h, detail, "success", 0); e != nil {
+		return e
+	}
+	if e = tx.Commit(); e != nil {
 		return e
 	}
 	return reply(w, map[string]bool{"ok": true})

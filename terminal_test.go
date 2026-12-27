@@ -152,3 +152,47 @@ func TestTerminalSSHExitAudit(t *testing.T) {
 		})
 	}
 }
+
+func TestBrowserDisconnectAudit(t *testing.T) {
+	for _, deliberate := range []bool{true, false} {
+		t.Run(fmt.Sprintf("normal=%t", deliberate), func(t *testing.T) {
+			s := testServer(t)
+			s.setup()
+			host, _ := sshFixtureWithPTY(t, func(ch ssh.Channel, cmd string) {
+				var input [1]byte
+				_, _ = ch.Read(input[:])
+			})
+			host.ID = "cloud"
+			s.cloud = &host
+			web := httptest.NewServer(s.handler)
+			defer web.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+			defer cancel()
+			conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(web.URL, "http")+"/api/terminal/cloud", &websocket.DialOptions{
+				HTTPHeader: http.Header{"Origin": {web.URL}, "Cookie": {s.cookie.Name + "=" + s.cookie.Value}},
+			})
+			must(t, err)
+			defer conn.CloseNow()
+			_, body, err := conn.Read(ctx)
+			must(t, err)
+			var response struct{ State string }
+			must(t, json.Unmarshal(body, &response))
+			if response.State != "open" {
+				t.Fatal("test shell did not open")
+			}
+			expected := "interrupted"
+			if deliberate {
+				expected = "success"
+				must(t, conn.Close(websocket.StatusNormalClosure, "user closed tab"))
+			} else {
+				must(t, conn.CloseNow())
+			}
+			s.jobs.Wait()
+			events, err := s.events(Actor{Admin: true}, "terminal", "", "", "", 0)
+			must(t, err)
+			if len(events) != 1 || events[0].State != expected {
+				t.Fatalf("expected %s for normal=%t, got %+v", expected, deliberate, events)
+			}
+		})
+	}
+}
