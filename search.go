@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -85,6 +86,31 @@ func validTaskResponse(v Event) bool {
 	return v.ID > 0 && v.Kind == "task" && v.Target != "" && taskStates[v.State] != ""
 }
 
+func (in taskQuery) matches(v Event) bool {
+	return (in.Target == "" || v.Target == in.Target) && (in.State == "" || v.State == in.State)
+}
+
+// Old servers treat "#42" as literal search text. Use the scoped task
+// endpoint, request a bounded page where supported, and return metadata only.
+func (p profile) exactTask(ctx context.Context, in taskQuery, id int64) ([]Event, error) {
+	if in.Before > 0 && id >= in.Before {
+		return []Event{}, nil
+	}
+	v, err := p.requestTask(ctx, id, "?offset=0", nil)
+	if err != nil {
+		var api apiError
+		if errors.As(err, &api) && api.status == http.StatusNotFound {
+			return []Event{}, nil
+		}
+		return nil, err
+	}
+	if !in.matches(v.Event) {
+		return []Event{}, nil
+	}
+	v.Output = ""
+	return []Event{v.Event}, nil
+}
+
 func (p profile) tasks(ctx context.Context, in taskQuery) ([]Event, error) {
 	if in.Before < 0 {
 		return nil, errors.New("无效的分页位置")
@@ -96,9 +122,6 @@ func (p profile) tasks(ctx context.Context, in taskQuery) ([]Event, error) {
 	q := url.Values{}
 	if in.Before > 0 {
 		q.Set("before", strconv.FormatInt(in.Before, 10))
-	}
-	if in.Query != "" {
-		q.Set("q", strings.TrimSpace(in.Query))
 	}
 	if in.State != "" {
 		in.State = strings.ToLower(strings.TrimSpace(in.State))
@@ -123,6 +146,14 @@ func (p profile) tasks(ctx context.Context, in taskQuery) ([]Event, error) {
 		}
 		q.Set("target", in.Target)
 	}
+	if text := strings.TrimSpace(in.Query); text != "" {
+		if number, ok := strings.CutPrefix(text, "#"); ok {
+			if id, err := strconv.ParseInt(number, 10, 64); err == nil && id > 0 {
+				return p.exactTask(ctx, in, id)
+			}
+		}
+		q.Set("q", text)
+	}
 	path := "tasks"
 	if len(q) > 0 {
 		path += "?" + q.Encode()
@@ -135,7 +166,7 @@ func (p profile) tasks(ctx context.Context, in taskQuery) ([]Event, error) {
 		if !validTaskResponse(v) || in.Before > 0 && v.ID >= in.Before {
 			return nil, errors.New("AiSSH 返回的任务列表不完整或顺序错误")
 		}
-		if in.Target != "" && v.Target != in.Target || in.State != "" && v.State != in.State {
+		if !in.matches(v) {
 			return nil, errors.New("服务端返回了不符合筛选条件的任务，请使用 aissh doctor 检查版本")
 		}
 		p.reviewLink(&list[i])

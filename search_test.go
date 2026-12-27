@@ -171,3 +171,33 @@ func TestAgentFilterValidation(t *testing.T) {
 		}
 	}
 }
+
+// Early servers interpreted "#123" as literal text in a command. They can
+// still return a single authorized task by ID.
+func TestExactTaskSearch(t *testing.T) {
+	p := cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tasks":
+			_ = reply(w, []Event{{ID: 56, Kind: "task", Target: "cloud", State: "success", Detail: "echo '#42'"}})
+		case "/api/tasks/42":
+			_ = reply(w, Event{ID: 42, Kind: "task", Target: "cloud", State: "success", Output: "not part of a list"})
+		default:
+			writeError(w, fail(404, "找不到任务"))
+		}
+	})
+	p.via = "MCP"
+	result, err := p.mcpTasks(t.Context(), taskQuery{Query: "#42"})
+	must(t, err)
+	if len(result.Tasks) != 1 || result.Tasks[0].ID != 42 || result.Tasks[0].Output != "" {
+		t.Fatal("exact lookup included the wrong task or its output")
+	}
+	for _, in := range []taskQuery{
+		{Query: "#43"}, {Query: "#42", Before: 42}, {Query: "#42", Target: "other"}, {Query: "#42", State: "failed"},
+	} {
+		result, err := p.mcpTasks(t.Context(), in)
+		must(t, err)
+		if result.Tasks == nil || len(result.Tasks) != 0 || result.NextBefore != 0 {
+			t.Fatal("exact task did not satisfy the other filters")
+		}
+	}
+}
