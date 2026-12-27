@@ -66,6 +66,7 @@ let toastTimer,
   session = new AbortController(),
   dialogVersion = 0,
   taskFragment = '',
+  queuedTaskLink = '',
   tokenRequest = 0,
   filterKey = '',
   nextCursor = null,
@@ -241,12 +242,17 @@ function dismiss() {
   resetTaskLink()
   dialog.replaceChildren()
   if (page === 'terminal' && loggedIn) fit()
+  if (queuedTaskLink) {
+    const link = queuedTaskLink
+    queuedTaskLink = ''
+    if (loggedIn && !location.hash) {
+      history.replaceState(null, '', link)
+      openLinkedTask()
+    }
+  }
 }
 function closeDialog() {
-  if ($('form[data-wait][aria-busy]', dialog)) return
-  dismiss()
-  // A link opened while editing must wait until the user closes the form.
-  openLinkedTask()
+  if (!$('form[data-wait][aria-busy]', dialog)) dismiss()
 }
 dialog.addEventListener('cancel', (e) => {
   e.preventDefault()
@@ -409,7 +415,14 @@ function openLinkedTask() {
   if (fragment === taskFragment) return true
   // Replace a record opened from the table too. Keep drafts and one-time
   // credentials visible until dismissed.
-  if (dialog.open && !$('#cmdview', dialog)) return false
+  queuedTaskLink = ''
+  if (dialog.open && !$('#cmdview', dialog)) {
+    if (linked) {
+      queuedTaskLink = fragment
+      history.replaceState(null, '', location.pathname + location.search)
+    }
+    return false
+  }
   if (dialog.open || taskFragment) dismiss()
   if (!linked) return false
   go('tasks')
@@ -1036,9 +1049,17 @@ function taskForm(previous) {
         request_id: attempts.get(content),
       })
       if (!form.isConnected) return
-      dismiss()
+      // Replace the form in place, so a deferred review link opens only
+      // after the user closes the submitted task.
       go('tasks')
-      await showDetail(v.id)
+      try {
+        await showDetail(v.id)
+      } catch {
+        if (form.isConnected) {
+          await displayDetail(v)
+          toast(`任务 #${v.id} 已提交，请稍后查看最新状态`)
+        }
+      }
     },
     'task-form',
     '',
