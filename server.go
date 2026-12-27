@@ -87,7 +87,11 @@ func (a *App) router() http.Handler {
 			return
 		}
 		u, _ := a.authenticate(r)
-		_ = reply(w, map[string]bool{"loggedIn": u.Admin, "setup": len(p) == 0, "standalone": a.standalone})
+		result := object{"loggedIn": u.Admin, "setup": len(p) == 0, "standalone": a.standalone, "usernameRequired": a.adminName != ""}
+		if u.Admin {
+			result["username"] = a.adminName
+		}
+		_ = reply(w, result)
 	})
 	m.HandleFunc("POST /api/login", func(w http.ResponseWriter, r *http.Request) {
 		if e := a.signIn(w, r); e != nil {
@@ -256,7 +260,35 @@ func serve(dir string) error {
 		return e
 	}
 	defer closeLog()
-	a, e := newApp(dir, origin)
+	standalone := os.Getenv("AISSH_STANDALONE") == "1"
+	var input workerInput
+	var https net.Listener
+	s := &http.Server{Addr: addr, ReadHeaderTimeout: 8 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16384}
+	listen := s.ListenAndServe
+	if standalone {
+		if e := json.NewDecoder(io.LimitReader(os.Stdin, 4<<20)).Decode(&input); e != nil {
+			return errors.New("无法读取 HTTPS 启动配置")
+		}
+		if s.TLSConfig, e = directTLS(origin, input.TLS); e != nil {
+			return e
+		}
+		sock := os.NewFile(3, "https-80")
+		https, e = net.FileListener(sock)
+		_ = sock.Close()
+		if e != nil {
+			return e
+		}
+		defer https.Close()
+		// Bind both sockets before starting either ServeTLS loop. The
+		// original port remains available to existing 8443 deployments.
+		legacy, err := net.Listen("tcp", addr)
+		if err != nil {
+			return err
+		}
+		defer legacy.Close()
+		listen = func() error { return s.ServeTLS(legacy, "", "") }
+	}
+	a, e := newAppWithAdmin(dir, origin, input.Admin)
 	if e != nil {
 		return e
 	}
@@ -266,30 +298,27 @@ func serve(dir string) error {
 		return e
 	}
 	defer drain()
-	a.standalone = os.Getenv("AISSH_STANDALONE") == "1"
+	a.standalone = standalone
 	if a.standalone {
 		a.channels = standaloneChannels
 	}
 	if e = a.loadCloud(os.Getenv("AISSH_CLOUD_DIR"), env("AISSH_CLOUD_ADDR", "cloud:2222")); e != nil {
 		return e
 	}
-	s := &http.Server{Addr: addr, Handler: a.router(), ReadHeaderTimeout: 8 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16384}
-	listen := s.ListenAndServe
-	if a.standalone {
-		s.TLSConfig, e = directTLS(origin, os.Stdin)
-		if e != nil {
-			return e
-		}
-		listen = func() error { return s.ListenAndServeTLS("", "") }
-	}
+	s.Handler = a.router()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if path := os.Getenv("AISSH_MANAGER_SOCKET"); path != "" {
 		a.manager = localManager{socketClient(path)}
 		a.jobs.Go(func() { a.monitorWorkspaces(ctx) })
 	}
-	done := make(chan error, 1)
-	log.Printf("AiSSH listening on %s (TLS=%t)", addr, s.TLSConfig != nil)
+	done := make(chan error, 2)
+	if https != nil {
+		log.Printf("AiSSH HTTPS listening on %s and %s", https.Addr(), addr)
+		go func() { done <- s.ServeTLS(https, "", "") }()
+	} else {
+		log.Printf("AiSSH listening on %s", addr)
+	}
 	go func() { done <- listen() }()
 	select {
 	case e = <-done:

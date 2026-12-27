@@ -30,7 +30,7 @@ ORIGIN = "https://127.0.0.1:8443"
 class DirectTLS(urllib.request.HTTPSHandler):
     """Use Docker's random loopback mapping, preserving the public Host."""
     def https_open(self, req):
-        req.add_unredirected_header("Host", "127.0.0.1:8443")
+        req.add_unredirected_header("Host", req.host)
         req.host = self.address
         return super().https_open(req)
 
@@ -63,7 +63,7 @@ extendedKeyUsage=serverAuth
         for path in tmp.glob("server.*"):
             tar.add(path, arcname=path.name)
     subprocess.run(["docker", "run", "--rm", "-i", "--network", "none", "-v", FIXTURE + ":/site",
-                    "--entrypoint", "sh", IMAGE, "-ec", "mkdir /site/config /site/ssl; cd /site/ssl; "
+                    "--entrypoint", "sh", IMAGE, "-ec", "mkdir /site/config /site/admin /site/ssl; cd /site/ssl; "
                     "tar xf -; chown 0:0 server.*; chmod 600 server.key"],
                    input=buf.getvalue(), check=True)
     docker("run", "-d", "--name", SSH, "--network", NAME, "--network-alias", "target",
@@ -83,27 +83,68 @@ def start(base, tmp, first=False):
     mounts = {m["Destination"]: m for m in state["Mounts"] if m["Type"] != "tmpfs"}
     assert set(mounts) == {"/config", "/ssl"} and not mounts["/ssl"]["RW"]
     assert all(m["Type"] == "bind" for m in mounts.values())
-    tls = DirectTLS(context=ssl.create_default_context(cafile=str(tmp / "server.pem")))
-    tls.address = docker("port", NAME, "8443")
-    assert tls.address.startswith("127.0.0.1:")
-    t.origin = ORIGIN
-    t.CLIENT = urllib.request.build_opener(urllib.request.ProxyHandler({}), tls,
-        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-    for _ in range(60):
-        try:
-            session = api("session")
-            break
-        except (ConnectionError, urllib.error.URLError):
-            time.sleep(.2)
-    else:
-        raise RuntimeError("HTTPS did not become ready")
+    session = connect(tmp, "8443", ORIGIN)
     assert session["standalone"] and session["setup"] == first and not session["loggedIn"]
+    assert not session["usernameRequired"]
     api("hosts", expected=401)
     login = {"password": t.PASSWORD}
     if first:
         login["setup"] = docker("exec", NAME, "aissh", "setup-code")
     api("login", login)
     assert api("workspaces")["standalone"]
+
+
+def connect(tmp, container_port, origin):
+    tls = DirectTLS(context=ssl.create_default_context(cafile=str(tmp / "server.pem")))
+    tls.address = docker("port", NAME, container_port)
+    assert tls.address.startswith("127.0.0.1:")
+    t.origin = origin
+    t.CLIENT = urllib.request.build_opener(urllib.request.ProxyHandler({}), tls,
+        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    for _ in range(60):
+        try:
+            return api("session")
+        except (ConnectionError, urllib.error.URLError):
+            time.sleep(.2)
+    raise RuntimeError("HTTPS did not become ready")
+
+
+def check_admin(base, tmp):
+    origin = "https://127.0.0.1:8444"
+    initial, changed = secrets.token_urlsafe(22), secrets.token_urlsafe(22)
+    for first in (True, False):
+        # Docker receives the value via its environment, not the command line.
+        subprocess.run(["docker", "run", "-d", "--name", NAME, "--hostname", "aissh",
+                        "--read-only", "--tmpfs", "/run:rw,noexec,nosuid,nodev,size=128m,mode=755",
+                        "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777",
+                        "--security-opt=no-new-privileges:true", "-p", "127.0.0.1::80",
+                        "-e", "USER=root", "-e", "PASSWORD", "-e", "AISSH_ORIGIN=" + origin,
+                        "-v", base + "/admin:/config", "-v", base + "/ssl:/ssl:ro", IMAGE],
+                       env=dict(os.environ, PASSWORD=initial), check=True, stdout=subprocess.DEVNULL)
+        session = connect(tmp, "80", origin)
+        assert session["usernameRequired"] and not session["setup"] and "username" not in session
+        docker("exec", NAME, "test", "!", "-e", "/config/data/setup-code")
+        password = initial if first else changed
+        api("login", {"password": password}, expected=401)
+        api("login", {"username": "admin", "password": password}, expected=401)
+        if not first:
+            api("login", {"username": "root", "password": initial}, expected=401)
+        api("login", {"username": "root", "password": password})
+        assert api("session")["username"] == "root"
+        assert command("cloud", 'test -z "${PASSWORD+x}" && echo "$USER-$(id -u)"') == "ws0-20000"
+        if first:
+            api("password", {"current": initial, "password": changed})
+            api("hosts", expected=401)
+        logs = subprocess.check_output(["docker", "logs", NAME], text=True, stderr=subprocess.STDOUT)
+        assert initial not in logs and changed not in logs
+        stop()
+    log = docker("run", "--rm", "--network", "none", "-v", FIXTURE + ":/site:ro",
+                 "--entrypoint", "sh", IMAGE, "-ec", "cat /site/admin/logs/audit-*.jsonl")
+    assert initial not in log and changed not in log
+    events = [json.loads(line) for line in log.splitlines()]
+    assert sum(e["source"] == "Docker" for e in events) == 1
+    assert any(e["kind"] == "task" and e["actor"] == "root" for e in events)
+    print("HTTPS on 80, Docker account, shell isolation, password change and recreation passed.", flush=True)
 
 
 def stop():
@@ -165,6 +206,7 @@ def run(tmp):
     rejected(cert, "/config")
     rejected(config, "/ssl:ro")
     rejected(config + cert + ["-e", "AISSH_ORIGIN=https://mismatch.invalid"], "域名不符")
+    check_admin(base, tmp)
     start(base, tmp, first=True)
     rejected(config + cert + ["-e", "AISSH_ORIGIN=" + ORIGIN], "正在使用")
     host = dict(name="SSH fixture", address="target", port=2222, user="shell", auth="key")

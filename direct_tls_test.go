@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
@@ -26,18 +25,18 @@ func TestStandaloneTLS(t *testing.T) {
 	}
 	valid := makeCert(time.Now().Add(time.Hour))
 	const origin = "https://ssh.example.org:8443"
-	cfg, err := directTLS(origin, bytes.NewReader(jsonBytes(valid)))
+	cfg, err := directTLS(origin, valid)
 	must(t, err)
 	if cfg.MinVersion < tls.VersionTLS12 || len(cfg.Certificates) != 1 {
 		t.Fatal("unsafe TLS config")
 	}
 	for _, bad := range []string{"", "http://ssh.example.org", "https://other.example.org", "https://ssh.example.org/path", "https://user@ssh.example.org"} {
-		if _, err = directTLS(bad, bytes.NewReader(jsonBytes(valid))); err == nil {
+		if _, err = directTLS(bad, valid); err == nil {
 			t.Errorf("invalid origin %q accepted", bad)
 		}
 	}
 	for _, bad := range []tlsFiles{{}, {Certificate: valid.Certificate}, makeCert(time.Now().Add(-time.Hour))} {
-		if _, err = directTLS(origin, bytes.NewReader(jsonBytes(bad))); err == nil {
+		if _, err = directTLS(origin, bad); err == nil {
 			t.Error("invalid certificate accepted")
 		}
 	}

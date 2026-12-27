@@ -57,6 +57,7 @@ type App struct {
 	dir, origin string
 	cloud       *Host
 	standalone  bool
+	adminName   string // Set once at startup. Empty for password-only installations.
 	manager     cloudControl
 	channels    string
 	workspaceMu sync.Mutex
@@ -100,6 +101,10 @@ func secureFile(path string, data []byte) error {
 }
 
 func newApp(dir, origin string) (app *App, err error) {
+	return newAppWithAdmin(dir, origin, nil)
+}
+
+func newAppWithAdmin(dir, origin string, preset *initialAdmin) (app *App, err error) {
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
@@ -156,16 +161,8 @@ func newApp(dir, origin string) (app *App, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("校验 master.key 失败: %w", err)
 	}
-	var count int
-	if err = db.QueryRow("SELECT count(*) FROM settings WHERE k='password'").Scan(&count); err != nil {
+	if err = a.initAdmin(preset); err != nil {
 		return nil, err
-	}
-	if count == 0 {
-		path := filepath.Join(dir, "setup-code")
-		if err = secureFile(path, []byte(randomID(24)+"\n")); err != nil && !os.IsExist(err) {
-			return nil, err
-		}
-		log.Println("首次使用，请在本机执行 aissh setup-code 获取一次性初始化码")
 	}
 	// A crash may have happened after dispatch. Never replay a command on startup.
 	_, err = db.Exec("UPDATE events SET state='interrupted',secret=NULL,msg='服务已重启，请核实远端执行状态',updated=? WHERE state IN ('running','queued','canceling')", now())

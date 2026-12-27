@@ -54,8 +54,12 @@ func remote(r *http.Request) string {
 	}
 	return h
 }
-func identity(r *http.Request) Actor {
-	return Actor{ID: "admin", Name: "管理员", Source: "Web", IP: remote(r)}
+func (a *App) identity(r *http.Request) Actor {
+	name := a.adminName
+	if name == "" {
+		name = "管理员"
+	}
+	return Actor{ID: "admin", Name: name, Source: "Web", IP: remote(r)}
 }
 func (a *App) pruneLocked() {
 	t := time.Now()
@@ -78,13 +82,14 @@ func (a *App) pruneLocked() {
 }
 func (a *App) signIn(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
+		Username string `json:"username"`
 		Password string `json:"password"`
 		Setup    string `json:"setup"`
 	}
 	if e := decode(w, r, &in); e != nil {
 		return e
 	}
-	u := identity(r)
+	u := a.identity(r)
 	a.authMu.Lock()
 	defer a.authMu.Unlock()
 	a.pruneLocked()
@@ -98,7 +103,7 @@ func (a *App) signIn(w http.ResponseWriter, r *http.Request) error {
 		if e := a.record(u, "login", Host{}, "登录失败", "failed", 0); e != nil {
 			return e
 		}
-		return fail(401, "密码或初始化码错误")
+		return fail(401, "账号、密码或初始化码错误")
 	}
 	if len(in.Password) > 256 {
 		return reject()
@@ -113,7 +118,7 @@ func (a *App) signIn(w http.ResponseWriter, r *http.Request) error {
 		if e != nil || len(b) < 32 || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(string(b))), []byte(in.Setup)) != 1 {
 			return reject()
 		}
-		if len([]rune(in.Password)) < 12 {
+		if !validNewPassword(in.Password) {
 			return fail(400, "请设置至少 12 位密码")
 		}
 		if _, e = a.db.Exec("INSERT INTO settings(k,v) VALUES('password',?)", newPassword(in.Password)); e != nil {
@@ -125,8 +130,14 @@ func (a *App) signIn(w http.ResponseWriter, r *http.Request) error {
 		if e = a.record(u, "login", Host{}, "初始化管理员", "success", 0); e != nil {
 			return e
 		}
-	} else if !validPassword(pw, in.Password) {
-		return reject()
+	} else {
+		// Do the password check even for a wrong username. A password-only
+		// request must never authenticate a Docker-configured account.
+		passwordOK := validPassword(pw, in.Password)
+		usernameOK := in.Username == a.adminName || a.adminName == "" && in.Username == "admin"
+		if !passwordOK || !usernameOK {
+			return reject()
+		}
 	}
 	if err = a.record(u, "login", Host{}, "登录工作台", "success", 0); err != nil {
 		return err
@@ -143,7 +154,7 @@ func (a *App) signIn(w http.ResponseWriter, r *http.Request) error {
 	ctx, stop := context.WithTimeout(context.Background(), 12*time.Hour)
 	a.sessions[digest(key)] = &session{expires: time.Now().Add(12 * time.Hour), ctx: ctx, stop: stop}
 	a.cookie(w, key, 43200)
-	return reply(w, map[string]bool{"ok": true})
+	return reply(w, object{"ok": true, "username": a.adminName})
 }
 func (a *App) signOut(w http.ResponseWriter, r *http.Request, u Actor) error {
 	a.authMu.Lock()
@@ -180,7 +191,7 @@ func (a *App) changePassword(w http.ResponseWriter, r *http.Request, u Actor) er
 		a.failures[u.IP] = append(a.failures[u.IP], time.Now())
 		return fail(403, "当前密码错误")
 	}
-	if len([]rune(in.Password)) < 12 || len(in.Password) > 256 {
+	if !validNewPassword(in.Password) {
 		return fail(400, "新密码至少 12 位，最多 256 字节")
 	}
 	if _, e = a.db.Exec("UPDATE settings SET v=? WHERE k='password'", newPassword(in.Password)); e != nil {
@@ -222,7 +233,7 @@ func (a *App) authenticate(r *http.Request) (Actor, error) {
 		defer a.authMu.Unlock()
 		a.pruneLocked()
 		if s := a.sessions[digest(c.Value)]; s != nil {
-			u := identity(r)
+			u := a.identity(r)
 			u.Admin = true
 			u.Session = s
 			return u, nil

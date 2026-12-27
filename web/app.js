@@ -36,6 +36,8 @@ export let hosts = [],
   page = 'terminal'
 let toastTimer,
   loggedIn = false,
+  usernameRequired = false,
+  adminName = '',
   poll,
   visibleDetail = 0,
   records = [],
@@ -216,6 +218,7 @@ async function copy(text) {
 
 function loginView(setup) {
   const title = setup ? '初始化工作台' : '欢迎回来'
+  const named = !setup && usernameRequired
   document.title = title + ' · AiSSH'
   root.innerHTML = `<main class="auth">
  <section class="auth-art">${logo}<div class="art-visual"><img src="/stack.svg" alt=""></div>
@@ -223,23 +226,25 @@ function loginView(setup) {
  <h1>连接你的服务器</h1><p>Web SSH <em>·</em> CloudShell <em>·</em> AI 接入</p></div></section>
  <section class="auth-pane"><form class="signin">${logo}<div class="login-key">${i(setup ? 'ShieldCheck' : 'Fingerprint', 28)}</div>
  <h2>${title}</h2>
- <p>${setup ? '创建个人管理员密码，完成首次设置。' : '输入管理员密码，登录 AiSSH 工作台。'}</p>
+ <p>${setup ? '创建个人管理员密码，完成首次设置。' : named ? '使用管理员账号和密码登录工作台。' : '输入管理员密码，登录 AiSSH 工作台。'}</p>
  ${setup ? field('一次性初始化码', '<input name="setup" autocomplete="off" required placeholder="粘贴服务端生成的初始化码">', `<small>在服务器上运行以下命令获取</small><div class="code">${standalone ? 'docker exec' : 'docker compose exec'} aissh aissh setup-code${ib('Copy', '复制命令', 'copycode')}</div>`) : ''}
- <input type="hidden" name="username" autocomplete="username" value="admin">
+ ${named ? field('管理员账号', `<div class="input icon-input">${i('User')}<input type="text" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required placeholder="请输入账号"></div>`) : '<input type="hidden" name="username" autocomplete="username" value="admin">'}
  ${field(setup ? '设置密码' : '管理员密码', password('password', setup ? 'new-password' : 'current-password', setup ? '至少 12 位' : '请输入密码'))}
  ${setup ? field('确认密码', password('confirm', 'new-password', '再次输入密码')) : ''}
  ${errorBox}
  <button class="btn primary wide" type="submit">${setup ? '创建并进入工作台' : '登录'}${i('ArrowRight')}</button>
  </form></section></main>`
 
-  bindForm($('.signin'), async ({ password, confirm, setup: code }) => {
+  bindForm($('.signin'), async ({ username, password, confirm, setup: code }) => {
     if (setup && password !== confirm) throw Error('两次输入的密码不一致')
-    await api('login', { password, setup: code })
+    const auth = await api('login', { username: named ? username.trim() : undefined, password, setup: code })
+    adminName = auth.username || ''
     await workspace()
   })
 }
 function logoutUI() {
   loggedIn = false
+  adminName = ''
   clearInterval(poll)
   clearTimeout(filterTimer)
   requestNumber++
@@ -940,7 +945,7 @@ function settings() {
   modal(
     '账户与设置',
     `<div class="body">
- <div class="account">${i('User', 23)}<strong>管理员</strong>${btn('LogOut', '退出登录', 'logout')}</div>
+ <div class="account">${i('User', 23)}<strong>${adminName ? h(adminName) + ' · 管理员' : '管理员'}</strong>${btn('LogOut', '退出登录', 'logout')}</div>
  ${field('终端字号', `<select id="size">${options(Object.fromEntries([12, 13, 14, 15, 16, 18, 20].map((x) => [x, x + ' px'])), localStorage.getItem('font') || '14')}</select>`)}
  <div class="shortcuts"><span>快速连接</span><kbd>⌘ K</kbd><span>离开专注模式</span><kbd>Esc</kbd></div>
  ${btn('KeyRound', '修改密码', 'passwd')}</div>`,
@@ -1075,6 +1080,8 @@ async function init() {
   try {
     const auth = await api('session')
     standalone = auth.standalone
+    usernameRequired = !!auth.usernameRequired
+    adminName = auth.username || ''
     if (auth.loggedIn) await workspace()
     else loginView(auth.setup)
   } catch (e) {

@@ -982,6 +982,10 @@ dialog footer {
 }
 .account .btn {
   margin-left: auto;
+  flex-shrink: 0;
+}
+.account strong {
+  overflow-wrap: anywhere;
 }
 .shortcuts {
   font-size: 13px;

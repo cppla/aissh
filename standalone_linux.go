@@ -138,7 +138,7 @@ func certificatePaths(dir, cert, key string) (string, string, error) {
 	return cert, key, nil
 }
 
-func readCertificate(origin string) ([]byte, error) {
+func readWorkerInput(origin string) ([]byte, error) {
 	certPath, keyPath, err := certificatePaths("/ssl", os.Getenv("AISSH_TLS_CERT"), os.Getenv("AISSH_TLS_KEY"))
 	if err != nil {
 		return nil, err
@@ -166,11 +166,11 @@ func readCertificate(origin string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	b := jsonBytes(tlsFiles{cert, key})
-	if _, err = directTLS(origin, bytes.NewReader(b)); err != nil {
+	files := tlsFiles{cert, key}
+	if _, err = directTLS(origin, files); err != nil {
 		return nil, err
 	}
-	return b, nil
+	return jsonBytes(workerInput{TLS: files, Admin: dockerAdmin()}), nil
 }
 
 func privateListener(path string) (*net.UnixListener, error) {
@@ -238,7 +238,7 @@ func standalone() error {
 
 func runStandalone() error {
 	origin := strings.TrimRight(os.Getenv("AISSH_ORIGIN"), "/")
-	tlsData, err := readCertificate(origin)
+	input, err := readWorkerInput(origin)
 	if err != nil {
 		return err
 	}
@@ -293,6 +293,17 @@ func runStandalone() error {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	// Bind the low port before dropping privileges. The worker serves TLS
+	// on the inherited socket without needing CAP_NET_BIND_SERVICE.
+	https, err := net.ListenTCP("tcp", &net.TCPAddr{Port: 80})
+	if err != nil {
+		return fmt.Errorf("无法监听容器内 HTTPS 端口 80: %w", err)
+	}
+	webSocket, err := https.File()
+	_ = https.Close()
+	if err != nil {
+		return err
+	}
 	child := exec.Command(launchPath, "serve")
 	child.Env = []string{
 		"PATH=/usr/local/bin:/usr/bin:/bin", "TZ=" + env("TZ", "UTC"),
@@ -300,9 +311,12 @@ func runStandalone() error {
 		"AISSH_LISTEN=:8443", "AISSH_ORIGIN=" + origin,
 		"AISSH_MANAGER_SOCKET=" + localSocket, "AISSH_CLOUD_DIR=" + standaloneChannels + "/cloud",
 	}
-	child.Stdin, child.Stdout, child.Stderr = bytes.NewReader(tlsData), os.Stdout, os.Stderr
+	child.Stdin, child.Stdout, child.Stderr = bytes.NewReader(input), os.Stdout, os.Stderr
+	child.ExtraFiles = []*os.File{webSocket}
 	child.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: appUID, Gid: appUID}}
-	if err = child.Start(); err != nil {
+	err = child.Start()
+	_ = webSocket.Close()
+	if err != nil {
 		return err
 	}
 	exited := make(chan error, 1)

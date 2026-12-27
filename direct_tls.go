@@ -3,10 +3,8 @@ package main
 import (
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"time"
 )
@@ -20,15 +18,16 @@ type tlsFiles struct {
 	Key         []byte
 }
 
-func directTLS(origin string, input io.Reader) (*tls.Config, error) {
+type workerInput struct {
+	TLS   tlsFiles
+	Admin *initialAdmin
+}
+
+func directTLS(origin string, files tlsFiles) (*tls.Config, error) {
 	u, err := url.Parse(origin)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Path != "" ||
 		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return nil, errors.New("单容器部署需要 AISSH_ORIGIN=https://域名:端口")
-	}
-	var files tlsFiles
-	if err := json.NewDecoder(io.LimitReader(input, 4<<20)).Decode(&files); err != nil {
-		return nil, errors.New("无法读取 HTTPS 证书和私钥")
 	}
 	pair, err := tls.X509KeyPair(files.Certificate, files.Key)
 	if err != nil {

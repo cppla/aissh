@@ -38,7 +38,12 @@ type testApp struct {
 
 func testServer(t *testing.T) *testApp {
 	t.Helper()
-	a, e := newApp(t.TempDir(), "")
+	return testAdminServer(t, t.TempDir(), nil)
+}
+
+func testAdminServer(t *testing.T, dir string, preset *initialAdmin) *testApp {
+	t.Helper()
+	a, e := newAppWithAdmin(dir, "", preset)
 	must(t, e)
 	s := &testApp{App: a, t: t, handler: a.router()}
 	t.Cleanup(func() {

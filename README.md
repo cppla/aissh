@@ -10,30 +10,72 @@
 
 **首次部署**　主机需启用 [Landlock](https://docs.kernel.org/userspace-api/landlock.html) 和 [seccomp](https://docs.docker.com/engine/security/seccomp/)，推荐使用仍受支持的 Linux 6.1 或更新内核。启动时自动验证，检查失败时拒绝运行。已有 Compose 数据卷请看 [兼容部署与升级](deploy/COMPOSE.md)，单容器版不会自动导入旧卷。
 
-1. 将完整证书链和对应的未加密私钥放到 `/data/aissh/ssl/`，例如 `server.pem` 和 `server.key`。私钥仅供宿主机管理员读取，建议 `chmod 600 /data/aissh/ssl/server.key`。目录中只有一对同名的 `.pem` 和 `.key` 时自动识别。文件名不同或有多套证书时，在下面命令中指定 `-e AISSH_TLS_CERT=/ssl/fullchain.pem -e AISSH_TLS_KEY=/ssl/privkey.pem`。使用普通文件，更新证书后执行 `docker restart aissh`。
-2. 在仓库根目录构建当前架构的镜像。已有本版镜像可跳过。
+### 1. 构建镜像
 
-```sh
-docker build -t cppla/aissh:latest .
+在 `aissh` 仓库根目录执行。已有本版镜像可跳到[准备 SSL 证书](#2-准备-ssl-证书)。
+
+**仅在本机部署**　构建服务器当前架构的镜像，直接加载到本机 Docker。
+
+```bash
+docker buildx build --load -f Dockerfile -t cppla/aissh:latest .
 ```
 
-3. 将 `ssh.example.com` 改为证书对应的实际域名。`AISSH_ORIGIN` 包含浏览器使用的端口，不含路径。请按需限制防火墙来源。
+**跨平台编译并发布**　一次构建 `linux/amd64`、`linux/arm64` 和 `linux/arm/v7`。需要支持这三个平台的 [Buildx 构建器](https://docs.docker.com/build/building/multi-platform/)。请先用有目标仓库写权限的账号登录 Docker Hub。发布到自己的仓库时，替换下方及启动命令中的 `cppla/aissh`。
 
-```sh
+```bash
+docker buildx build \
+  --platform linux/amd64,linux/arm64,linux/arm/v7 \
+  -f Dockerfile \
+  -t cppla/aissh:latest \
+  --push .
+```
+
+[`--push` 会更新远端镜像标签](https://docs.docker.com/reference/cli/docker/buildx/build/#push)。在部署服务器上执行 `docker pull cppla/aissh:latest` 获取已发布的版本，尤其是本地已有旧镜像时。
+
+### 2. 准备 SSL 证书
+
+将完整证书链和对应的未加密私钥放在宿主机 **`/data/aissh/ssl/`** 下，目录会以只读方式挂载到容器的 `/ssl`。
+
+| 宿主机文件示例 | 内容 |
+| --- | --- |
+| `/data/aissh/ssl/example.pem` | PEM 格式的服务器证书及中间证书链 |
+| `/data/aissh/ssl/example.key` | 与证书配对的私钥，建议权限 `600` |
+
+**访问域名必须与 SSL 证书匹配。** 例如访问 `https://ssh.example.com:8444`，证书的[使用者可选名称（SAN）](https://pkg.go.dev/crypto/x509#Certificate.VerifyHostname)应包含 `ssh.example.com` 或能覆盖它的 `*.example.com`。端口不参与证书域名校验。证书过期、域名不符或私钥不匹配时服务会拒绝启动。
+
+文件名无需等于域名。目录中只有一对同名的 `.pem` 和 `.key` 普通文件时自动识别。若文件名不同或有多套证书，请在启动命令中加上 `-e AISSH_TLS_CERT=/ssl/fullchain.pem -e AISSH_TLS_KEY=/ssl/privkey.pem`，按实际文件名修改。更新证书后执行 `docker restart aissh`。
+
+### 3. 启动容器
+
+将 `ssh.example.com` 换成证书覆盖的实际域名。**`我的密码` 是占位符，必须替换成至少 12 个字符的强密码。** 使用下列命令时只需放行宿主机 TCP 端口 `8444`，建议限制访问来源。
+
+```bash
 docker run -d \
-  --name=aissh --hostname=aissh --restart=always \
-  --read-only --security-opt=no-new-privileges:true \
+  --name=aissh \
+  --hostname=aissh \
+  --restart=always \
+  --read-only \
+  --security-opt=no-new-privileges:true \
   --tmpfs /run:rw,noexec,nosuid,nodev,size=128m,mode=755 \
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777 \
-  -p 8443:8443 \
+  -p 8444:80 \
   -e TZ=Asia/Shanghai \
-  -e AISSH_ORIGIN=https://ssh.example.com:8443 \
+  -e USER=root \
+  -e PASSWORD='我的密码' \
+  -e AISSH_ORIGIN=https://ssh.example.com:8444 \
   -v /data/aissh/config:/config \
   -v /data/aissh/ssl:/ssl:ro \
   cppla/aissh:latest
 ```
 
-打开 `https://ssh.example.com:8443`。首次登录在宿主机执行 `docker exec aissh aissh setup-code`，粘贴一次性初始化码并设置至少 12 位的密码。初始化成功后自动删除该码。没有默认密码或公开注册。服务未启动时可用 `docker logs --tail=50 aissh` 查看原因。
+打开 **`https://ssh.example.com:8444`**，使用 `USER` 和 `PASSWORD` 登录。`8444:80` 将宿主机 `8444` 映射到容器内提供 **HTTPS** 的 `80`。`AISSH_ORIGIN` 须与浏览器使用的协议、域名和外部端口一致，不含路径。旧部署仍可使用容器端口 `8443`。启动异常时运行 `docker logs --tail=50 aissh` 查看原因。
+
+### 管理员登录
+
+- `USER` 和 `PASSWORD` 仅用于单容器首次初始化。账号区分大小写，允许 1 至 64 个字母、数字或下划线，首字符后还可使用 `.`、`-` 和 `@`。密码至少 **12 个字符**，最多 256 字节。首次部署只传一个变量、传入空值或密码过短都会阻止启动。
+- `root` 是示例 Web 管理员名称。CloudShell 仍以普通用户运行，CLI 和 MCP 仍需单独授权的令牌。管理员密码按 Argon2id 加盐存储。
+- **已有账号优先**。在网页修改密码后，重启或重建会沿用数据库中的账号和密码。首次登录后即可在下次重建时移除这两项环境变量。已完成旧版初始化的实例继续使用原密码登录。
+- 命令行中的密码可能留在终端历史里。[Docker 会把环境变量保留在容器配置中](https://docs.docker.com/engine/cli/proxy/#configure-the-docker-client)。不想在 Docker 配置中保存密码时，首次部署同时省略 `USER` 和 `PASSWORD`，执行 `docker exec aissh aissh setup-code` 获取一次性初始化码，再去网页设置密码。两种方式都没有默认密码或公开注册。
 
 ## 持久数据和备份
 
@@ -98,7 +140,7 @@ grep -h '"command":' /data/aissh/config/logs/audit-*.jsonl | tail -20
 ```sh
 go build -trimpath -o bin/aissh .
 export PATH="$PWD/bin:$PATH"
-aissh login https://ssh.example.com:8443
+aissh login https://ssh.example.com:8444
 aissh hosts
 aissh run cloud 'pwd && uptime'
 # 若已创建名为 Codex 的空间，并授权给此令牌
@@ -144,14 +186,7 @@ MCP 提交任务请使用 `list_hosts` 返回的准确 ID。受管空间的 `wor
 5. 关闭浏览器不影响后台任务。取消、超时和连接丢失后，应在目标机核实远端子进程的状态。服务重启不会自动重放未完成的命令，异常中断的运行中或排队任务会标记为中断。当前版本采用单实例运行。
 6. SSH 凭据、执行所需的命令原文、任务输出和录制数据用 AES-GCM 加密，管理员密码使用 Argon2id，令牌以哈希保存。主机信息和可搜索的审计字段以明文保存。加密密钥与数据库保存在同一数据目录，能读取整个卷的人可解密，请保护宿主机与备份。
 
-## 构建与发布
-
-在支持三个目标平台的 Buildx 构建器上，以下命令会向仓库发布一个多架构标签。仅在准备发布且拥有目标仓库写权限时运行。
-
-```sh
-docker buildx build --platform linux/amd64,linux/arm64,linux/arm/v7 \
-  -f Dockerfile -t cppla/aissh:latest --push .
-```
+## 离线部署
 
 需要离线安装时直接在源码目录运行 `sh deploy/pack.sh`，默认使用 Docker 引擎的架构，也可指定 `amd64`、`arm64` 或 `armv7`。例如 `sh deploy/pack.sh arm64` 生成 `dist/aissh-linux-arm64.tar.gz`，包含一份镜像、Compose 文件和启动脚本。跨架构打包需要构建器能执行目标平台的 Alpine 指令。
 
