@@ -1788,3 +1788,17 @@ dd {
     font-size: 11px;
   }
 }
+
+/* SSH round-trip time in the terminal status bar. */
+.latency {
+  flex: none;
+  white-space: nowrap;
+  font: 11.5px var(--mono);
+  color: var(--muted);
+}
+.latency[data-level='low'] { color: var(--success, var(--mint)); }
+.latency[data-level='medium'] { color: var(--warn, #ffca7c); }
+.latency[data-level='high'] { color: var(--danger, var(--red)); }
+@media (max-width: 600px) {
+  .latency { font-size: 11px; }
+}

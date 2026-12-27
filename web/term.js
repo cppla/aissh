@@ -44,6 +44,35 @@ function terminal(readOnly = false) {
   })
 }
 const current = () => tabs.find((t) => t.uid === chosen)
+
+const remoteOpen = (t) => t?.state === 'open' && t.host.id !== 'cloud' && !t.host.workspace
+const probeInterval = 5000
+let latencyTimer
+function showLatency(t) {
+  const el = $('#statusbar .latency')
+  if (!el || t !== current()) return
+  const ms = t.latency
+  el.textContent = ms == null ? '—' : (ms === 0 ? '<1' : ms) + ' ms'
+  el.dataset.level = ms == null ? '' : ms >= 250 ? 'high' : ms >= 100 ? 'medium' : 'low'
+  el.title = ms === null ? '暂时无法测量延迟' : 'AiSSH 服务端到当前主机的往返延迟'
+}
+function refreshLatency() {
+  clearTimeout(latencyTimer)
+  const t = current()
+  if (document.hidden || page !== 'terminal' || !remoteOpen(t) || t.socket?.readyState !== 1) return
+  const now = Date.now()
+  if (!t.nextProbe || now >= t.nextProbe) {
+    if (now - t.sampledAt > 2 * probeInterval) {
+      t.latency = undefined
+      showLatency(t)
+    }
+    t.socket.send('{"latency":true}')
+    t.nextProbe = now + probeInterval
+  }
+  latencyTimer = setTimeout(refreshLatency, t.nextProbe - now)
+}
+document.addEventListener('visibilitychange', refreshLatency)
+
 // Queue RIS (ESC c) with the output bytes so pending writes and partial UTF-8 end before reset.
 const resetSequence = new Uint8Array([0x1b, 0x63])
 // Full-screen programs such as Vim own their Escape key.
@@ -63,9 +92,11 @@ function status() {
     lost = t.state === 'closed'
   bar.innerHTML = `<span class="connection ${t.state}"><b></b>${online ? '已连接' : lost ? '已断开' : '连接中'}</span>
  <span class="path">${t.host.workspace ? h(t.host.name) + ' · ' + (t.host.workspace.network ? '允许联网' : '网络关闭') : standalone && t.host.id === 'cloud' ? 'CloudShell · ' + h(t.host.user) : h(sshLabel(t.host))}</span>
+ ${remoteOpen(t) ? '<span class="latency"></span>' : ''}
  ${lost ? `<button data-act="reconnect" data-id="${t.uid}">${i('RefreshCw', 13)}重新连接</button>` : ''}
  <span class="spacer"></span>${t.record ? `<span class="audit-type" title="${t.tracked ? 'Bash 命令与终端输出' : '当前仅记录终端输出，后台任务始终逐条记录'}">${t.tracked ? 'Bash 命令' : '仅输出'} · ${t.limited ? '回放已满' : '回放'}</span>` : ''}${t.record ? `<button data-act="detail" title="查看终端记录" data-id="${h(t.record)}">${i('FileClock', 14)} 记录 #${h(t.record)}</button>` : ''}
  <span class="size">${t.term.cols} × ${t.term.rows}</span><span class="encoding">UTF-8</span>`
+  if (remoteOpen(t)) showLatency(t)
 }
 export function layout() {
   const bar = $('#tabs'),
@@ -90,6 +121,7 @@ export function layout() {
   for (const t of tabs) t.node.hidden = t.uid !== chosen
   currentHost(current()?.host.id || '')
   status()
+  refreshLatency()
 }
 export function fit() {
   requestAnimationFrame(() => {
@@ -170,7 +202,11 @@ function attach(t) {
       return
     }
     const msg = JSON.parse(e.data)
-    if (msg.state === 'audit' || msg.state === 'limit') {
+    if (msg.state === 'latency') {
+      t.latency = Number.isInteger(msg.ms) && msg.ms >= 0 ? msg.ms : null
+      t.sampledAt = Date.now()
+      showLatency(t)
+    } else if (msg.state === 'audit' || msg.state === 'limit') {
       if (msg.state === 'audit') t.tracked = true
       else {
         t.limited = true
@@ -197,6 +233,9 @@ export function reconnect(uid) {
   t.socket?.close()
   t.term.write(resetSequence)
   t.state = 'connecting'
+  t.latency = undefined
+  t.sampledAt = 0
+  t.nextProbe = 0
   t.record = null
   t.tracked = false
   t.limited = false
@@ -251,6 +290,7 @@ export function closeTab(uid) {
   fit()
 }
 export function disposeAll() {
+  clearTimeout(latencyTimer)
   observer?.disconnect()
   observer = null
   disposeReplay()

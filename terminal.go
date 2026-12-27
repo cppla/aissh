@@ -464,10 +464,12 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 	opened = true
 	status("open", strconv.FormatInt(id, 10))
 	state, msg = "success", "终端已关闭"
+	latency := make(chan *int64, 1)
 	exited := make(chan error, 1)
 	go func() { exited <- session.Wait(); wr.Close() }()
 	go func() {
 		defer cancel(nil)
+		var lastProbe time.Time
 		for {
 			var p packet
 			select {
@@ -479,17 +481,33 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 				if _, err := input.Write(p.data); err != nil {
 					return
 				}
-			} else {
-				var size struct {
-					Cols int
-					Rows int
+				continue
+			}
+			var control struct {
+				Cols, Rows int
+				Latency    bool
+			}
+			if json.Unmarshal(p.data, &control) != nil {
+				continue
+			}
+			if control.Latency {
+				if h.ID == "cloud" || h.Workspace != nil || time.Since(lastProbe) < 4*time.Second {
+					continue
 				}
-				if json.Unmarshal(p.data, &size) == nil {
-					width, height := dimensions(size.Cols, size.Rows)
-					if session.WindowChange(height, width) != nil {
-						return
+				lastProbe = time.Now()
+				// Never block terminal input or output waiting for a reply.
+				go func() {
+					ms := icmpLatency(ctx, c.RemoteAddr())
+					select {
+					case latency <- ms:
+					default:
 					}
-				}
+				}()
+				continue
+			}
+			width, height := dimensions(control.Cols, control.Rows)
+			if session.WindowChange(height, width) != nil {
+				return
 			}
 		}
 	}()
@@ -535,6 +553,8 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case ms := <-latency:
+			_ = write(websocket.MessageText, jsonBytes(object{"state": "latency", "ms": ms}))
 		case <-tick.C:
 			if e = audit.flush(); e != nil {
 				state, msg = "failed", "审计存储失败，已断开"
