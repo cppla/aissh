@@ -149,6 +149,47 @@ test('one theme switch follows the active view and keeps the terminal connected'
   assert.equal(sockets, 1)
 })
 
+test('IME candidate keys never send the draft or Enter to SSH', { skip: engine !== 'chromium' }, async (t) => {
+  let socket
+  const sent = []
+  const p = await login(t, {
+    direct: false,
+    prepare: (page) => page.on('websocket', (ws) => {
+      socket = ws
+      ws.on('framesent', ({ payload }) => {
+        if (Buffer.isBuffer(payload)) sent.push(payload)
+      })
+    }),
+  })
+  await p.locator('.screen textarea:focus').waitFor({ state: 'attached' })
+  const ime = await p.context().newCDPSession(p)
+  await ime.send('Input.imeSetComposition', { text: 'nihao', selectionStart: 5, selectionEnd: 5 })
+  await p.keyboard.press('ArrowDown')
+  await p.keyboard.press('Enter')
+  const received = (text) => socket.waitForEvent('framesent', () => Buffer.concat(sent).toString().endsWith(text))
+  await Promise.all([received('你好'), ime.send('Input.insertText', { text: '你好' })])
+  await Promise.all([received('\r'), p.keyboard.press('Enter')])
+  assert.equal(Buffer.concat(sent).toString(), '你好\r')
+})
+
+test('resizing a replay preserves the last line without a newline', async (t) => {
+  const p = await login(t, { direct: false, viewport: { width: 1280, height: 800 } })
+  const text = '回放开始' + '0123456789'.repeat(5) + '中文末尾'
+  await p.route('**/api/recordings/*', (r) =>
+    r.fulfill({ json: [{ ms: 0, data: Buffer.from(text).toString('base64') }] }))
+  await p.locator('#statusbar [data-act=detail]').click()
+  const check = (wrapped) => p.waitForFunction(({ text, wrapped }) => {
+    const lines = Array.from(document.querySelectorAll('#player .xterm-rows > div'),
+      (line) => line.textContent.trim()).filter(Boolean)
+    return (lines.length > 1) === wrapped && lines.join('') === text
+  }, { text, wrapped })
+  await check(false)
+  await p.setViewportSize({ width: 390, height: 800 })
+  await check(true)
+  await p.setViewportSize({ width: 1280, height: 800 })
+  await check(false)
+})
+
 const phone = {
   viewport: { width: 390, height: 844 },
   hasTouch: true,
@@ -187,4 +228,116 @@ test('touch users can review the target and submit a multiline command', async (
   await p.locator('#form [type=submit]').tap()
   await p.locator('dialog .status.success').waitFor()
   assert.equal(await p.locator('dialog #cmdview').textContent(), 'first line\nsecond line')
+})
+
+test('grant search keeps hidden choices and never submits on Enter', async (t) => {
+  const p = await login(t, {
+    direct: false,
+    prepare: (page) => page.route('**/api/hosts', async (r) => {
+      const hosts = await (await r.fetch()).json()
+      for (let i = 0; i < 12; i++) {
+        hosts.push({ id: 'node' + i, name: '主机 ' + i, group: '演示', address: 'db' + i + '.example', user: 'demo', port: 22 })
+      }
+      await r.fulfill({ json: hosts })
+    }),
+  })
+  const submissions = []
+  await p.route('**/api/tokens', async (r) => {
+    if (r.request().method() !== 'POST') return r.continue()
+    submissions.push(r.request().postDataJSON().hosts)
+    await r.fulfill({ status: 400, json: { error: '仅检查模拟选择' } })
+  })
+  await p.locator('nav [data-id=tokens]').click()
+  await p.locator('[data-act=newtoken]').click()
+  await p.locator('#form [name=name]').fill('demo')
+  await p.locator('.checks input[value=cloud]').check()
+  const filter = p.locator('#grant-search')
+  await filter.fill('DB11.EXAMPLE')
+  await filter.press('Enter')
+  const selected = p.locator('.checks input:focus')
+  assert.equal(await selected.getAttribute('value'), 'node11')
+  await p.keyboard.press('Space')
+  await p.locator('.grant-tools [aria-pressed]').click()
+  assert.equal(await p.locator('.checks input:visible').count(), 2)
+  await filter.fill('主机 11')
+  await p.locator('#form [type=submit]').click()
+  await p.locator('#form .error:visible').waitFor()
+  assert.deepEqual(submissions, [['cloud', 'node11']])
+})
+
+test('quick connect releases the old terminal before the next frame', async (t) => {
+  const p = await login(t, { direct: false })
+  await p.locator('.screen textarea:focus').waitFor({ state: 'attached' })
+  await p.keyboard.press('Control+k')
+  await p.locator('#jump-search').fill('CloudShell')
+  // A dialog restores focus to its opener synchronously. Check inside the
+  // same event loop turn, before browser layout can hide a stray keystroke.
+  const retainsInput = (button) => {
+    const screen = document.querySelector('.screen:not([hidden])')
+    button.click()
+    return screen.contains(document.activeElement)
+  }
+  assert.equal(await p.locator('#jump-results [data-id=cloud]').evaluate(retainsInput), false)
+  await p.locator('#tabs .tab:nth-child(2) .dot.open').waitFor()
+  await p.locator('.screen:not([hidden]) textarea:focus').waitFor({ state: 'attached' })
+  assert.equal(await p.locator('nav [data-id=tasks]').evaluate(retainsInput), false)
+})
+
+test('a late connection cannot take input on dismissal of settings', async (t) => {
+  const p = await login(t, { direct: false })
+  await p.locator('.screen textarea:focus').waitFor({ state: 'attached' })
+  await p.keyboard.press('Control+k')
+  await p.locator('#jump-results [data-id=cloud]').evaluate((button) => {
+    button.click()
+    document.querySelector('[data-act=settings]').click()
+    // Close as the connection opens, before its scheduled focus update.
+    const bar = document.querySelector('#statusbar')
+    const observer = new MutationObserver(() => {
+      if (!bar.querySelector('.connection.open')) return
+      observer.disconnect()
+      document.querySelector('dialog [data-act=close]').click()
+    })
+    observer.observe(bar, { childList: true })
+  })
+  await p.locator('dialog').waitFor({ state: 'hidden' })
+  await p.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  assert.equal(await p.locator('.screen textarea:focus').count(), 0)
+})
+
+test('a stale detail cannot offer approval after a completed list row', async (t) => {
+  const p = await login(t, { direct: false })
+  const at = Date.now()
+  const row = { id, kind: 'task', actor: 'demo', source: 'Web', target: 'cloud', detail: 'example', at }
+  const done = { ...row, state: 'success', code: 0, updated: at + 5 }
+  let reads = 0
+  await p.route(/\/api\/tasks\?/, (r) => r.fulfill({ json: [done] }))
+  await p.route('**/api/events/' + id, (r) => {
+    // The final state can be recorded with an earlier timestamp.
+    const json = ++reads === 1 ? { ...row, state: 'pending', updated: at + 10 } : done
+    return r.fulfill({ json })
+  })
+  await p.locator('nav [data-id=tasks]').click()
+  await p.locator('#rows .record .status.success').click()
+  await p.locator('dialog #cmdview').waitFor()
+  assert.equal(await p.locator('dialog [data-act=approve]').count(), 0)
+  assert.equal(await p.locator('dialog .status.success').count(), 1)
+  assert.equal(reads, 2)
+})
+
+test('a large phone badge keeps task and audit navigation distinct', async (t) => {
+  const p = await login(t, {
+    ...phone, direct: false,
+    prepare: (page) => page.route('**/api/counts*', (r) => r.fulfill({ json: { pending: 105, running: 0 } })),
+  })
+  await p.locator('#counts').waitFor()
+  assert.equal(await p.locator('#counts span').textContent(), '99+')
+  // The old badge covered the right side of the task title and the left
+  // edge of the next button. Exercise all three touch targets separately.
+  await p.locator('nav [data-id=events]').tap({ position: { x: 2, y: 12 } })
+  await p.locator('#kind').waitFor()
+  await p.locator('nav [data-id=tasks]').tap()
+  await p.locator('#kind').waitFor({ state: 'detached' })
+  assert.equal(await p.locator('#state').inputValue(), '')
+  await p.locator('#counts').tap()
+  assert.equal(await p.locator('#state').inputValue(), 'pending')
 })

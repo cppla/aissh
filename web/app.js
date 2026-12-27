@@ -86,6 +86,7 @@ let toastTimer,
   records = [],
   filterTimer,
   requestNumber = 0,
+  rowButton,
   recordRevision = 0,
   countRequest = 0,
   countRefreshPending = false,
@@ -208,7 +209,7 @@ export async function api(path, body, method = body ? 'POST' : 'GET') {
       logoutUI()
       toast('登录已过期')
     }
-    throw new Error(data.error || '请求失败')
+    throw Object.assign(new Error(data.error || '请求失败'), { status: res.status })
   }
   return data
 }
@@ -230,8 +231,12 @@ function bindForm(form, fn) {
     if (b.disabled) return
     const label = b.textContent
     const lock = form.dataset.wait
-    const controls = lock ? all('[data-act=close]', dialog) : []
+    // Inert keeps the submitted snapshot visible and includes checked values
+    // in FormData, even when the target list is redrawn during the request.
+    const body = lock && $('.body', form)
+    const controls = lock ? all('[data-act=close]:enabled, footer [type=button]:enabled', dialog) : []
     if (lock) {
+      body.inert = true
       b.textContent = lock
       controls.forEach((el) => (el.disabled = true))
     }
@@ -245,6 +250,7 @@ function bindForm(form, fn) {
       showError(form, err)
     } finally {
       if (lock) {
+        body.inert = false
         b.textContent = label
         controls.forEach((el) => (el.disabled = false))
       }
@@ -263,6 +269,8 @@ function modal(title, html, cls = '', icon = '') {
   if (!dialog.open) {
     dialogOrigin = focusedRecord()
     dialog.showModal()
+    // A connection completing behind the dialog no longer owns input.
+    if (page === 'terminal') pauseInput()
   }
   const focus = $('input:not([type=hidden]):not([readonly]):not(:disabled),textarea', dialog)
     || $('[data-act=close]', dialog)
@@ -292,7 +300,10 @@ function dismiss() {
   }
 }
 function closeDialog() {
-  if (!$('form[data-wait][aria-busy]', dialog)) dismiss()
+  if ($('form[data-wait][aria-busy], [data-op=start][aria-disabled=true]', dialog)) return
+  const form = $('#form', dialog)
+  if (form && !form.dispatchEvent(new Event('cancel', { cancelable: true }))) return
+  dismiss()
 }
 dialog.addEventListener('cancel', (e) => {
   e.preventDefault()
@@ -324,15 +335,22 @@ function confirmAction(title, text, label, fn) {
     },
     'compact danger-confirm',
   )
+  $('#form').dataset.wait = '正在' + label + '…'
 }
-async function copy(text) {
+async function copy(text, button) {
+  const version = dialogVersion
+  const owner = button.closest('dialog') || root
+  const message = '浏览器不允许自动复制，请选中内容手动复制'
   try {
     await navigator.clipboard.writeText(text)
-    return true
   } catch {
-    const message = '浏览器不允许自动复制，请选中内容手动复制'
-    showError(dialog.open ? dialog : root, Error(message))
+    if (button.isConnected && version === dialogVersion) showError(owner, Error(message))
+    return false
   }
+  if (!button.isConnected || version !== dialogVersion) return false
+  const error = $('.error', owner)
+  if (error?.textContent === message) error.hidden = true
+  return true
 }
 
 function setupCommands() {
@@ -394,7 +412,7 @@ function logoutUI() {
   adminName = ''
   clearInterval(poll)
   clearTimeout(filterTimer)
-  requestNumber++
+  beginRowRequest()
   tokenRequest++
   dismiss()
   disposeAll()
@@ -496,6 +514,8 @@ function openLinkedTask() {
   })
   return true
 }
+// Back can leave a deferred link even when both entries have the same URL.
+window.addEventListener('popstate', () => { queuedTaskLink = '' })
 window.addEventListener('hashchange', openLinkedTask)
 function refreshWorkspace() {
   if (document.hidden || !loggedIn) return
@@ -537,7 +557,8 @@ async function updateCounts() {
     const request = ++countRequest
     const version = dialogVersion
     const snapshot = records
-    const paged = page === 'tasks' && paginated
+    const listRequest = requestNumber
+    const paged = page === 'tasks' && paginated && (records.length > 0 || nextCursor != null)
     let query = ''
     if ((paged || page === 'events') && !dialog.open && !loadingRows) {
       const ids = records.filter((v) => active(v) || v.state === 'pending').map((v) => v.id)
@@ -561,7 +582,8 @@ async function updateCounts() {
     if (oldCounts.pending != null && c.pending > oldCounts.pending && page !== 'tasks')
       toast('有新的 AI 任务等待审批')
     oldCounts = c
-    if (dialog.open || version !== dialogVersion || snapshot !== records) return
+    // Update the badge, but don't let a late watch supersede a newer list read.
+    if (dialog.open || version !== dialogVersion || snapshot !== records || listRequest !== requestNumber) return
     if (c.states) updateRecords(c.states)
     if (page === 'tasks' && !paged) await refreshRows(true)
   } catch {}
@@ -576,10 +598,11 @@ function go(id, state = '') {
   else listPage(id, state)
 }
 function selectPage(id) {
+  if (page === 'terminal' && id !== 'terminal') pauseInput()
   resetTaskLink()
   dialogVersion++
   page = id
-  requestNumber++
+  beginRowRequest()
   clearTimeout(filterTimer)
   $('.shell').classList.remove('mobile-open', 'focus')
   document.title = pages[id][1] + ' · AiSSH'
@@ -648,6 +671,7 @@ function renderHosts() {
   $('#sidebar').classList.toggle('without-hosts', !remote.length)
   const collapsed = new Set(all('details:not([open])', list).map((el) => el.dataset.group))
   const scroll = list.scrollTop
+  const focusedGroup = $('summary:focus', list)?.parentElement.dataset.group
   list.innerHTML =
     [...groups]
       .map(
@@ -668,6 +692,8 @@ function renderHosts() {
        <p>还没有 SSH 主机</p>
        <small>添加后，点主机名即可连接。</small></div>`
   list.scrollTop = scroll
+  if (focusedGroup)
+    all('summary', list).find((el) => el.parentElement.dataset.group === focusedGroup)?.focus({ preventScroll: true })
   currentHost(activeTarget)
 }
 function refreshTargets() {
@@ -751,6 +777,10 @@ function connect(id, fresh = false, saved = '') {
   else openTerminal(host)
   if (saved) toast(saved)
 }
+function hostSearchText(x) {
+  return [x.name, x.address, x.user, x.id === 'cloud' || x.workspace ? '' : groupName(x.group), x.id, sshLabel(x)]
+    .join(' ').toLowerCase()
+}
 function palette() {
   modal(
     '快速连接',
@@ -760,7 +790,7 @@ function palette() {
      </div>
      <div class="palette-actions">${spaceLimit ? btn('Cloud', '新建 CloudShell', 'newspace') : ''}
      ${btn('Plus', '添加主机', 'addhost')}</div></div>
-     <footer><kbd>↑</kbd><kbd>↓</kbd>选择<kbd>Enter</kbd><span id="jump-action">新建终端</span><kbd>Esc</kbd>关闭</footer>`,
+     <footer><kbd>↑</kbd><kbd>↓</kbd>选择<kbd id="jump-enter">Enter</kbd><span id="jump-action">新建终端</span><kbd>Esc</kbd>关闭</footer>`,
     'palette',
     'Search',
   )
@@ -777,9 +807,11 @@ function palette() {
     if (!items.length || (next < 0 && !scroll)) {
       index = -1
       input.removeAttribute('aria-activedescendant')
-      $('#jump-action').textContent = '新建终端'
+      $('#jump-enter').hidden = true
+      $('#jump-action').textContent = items.length ? '请重新选择' : ''
       return
     }
+    $('#jump-enter').hidden = false
     items[index]?.setAttribute('aria-selected', 'false')
     index = (next + items.length) % items.length
     const item = items[index]
@@ -798,10 +830,7 @@ function palette() {
       const end = start + query.length
       return h(text.slice(0, start)) + '<mark>' + h(text.slice(start, end)) + '</mark>' + h(text.slice(end))
     }
-    const found = hosts.filter((x) =>
-      [x.name, x.address, x.user, x.id === 'cloud' || x.workspace ? '' : groupName(x.group), x.id, sshLabel(x)]
-        .join(' ').toLowerCase().includes(query),
-    )
+    const found = hosts.filter((x) => !query || hostSearchText(x).includes(query))
     results.innerHTML = found.map((x, j) => {
       const cloud = x.id === 'cloud' || x.workspace
       const detail = x.workspace ? spaceLabel(x.workspace) : cloud ? '默认空间' : sshLabel(x)
@@ -816,7 +845,8 @@ function palette() {
     }).join('')
     $('.host-hint', matches).hidden = !!found.length
     if (!keepSelection) matches.scrollTop = 0
-    select(previous ? found.findIndex((x) => x.id === previous) : 0)
+    // Only typing or an explicit selection may choose another host.
+    select(keepSelection ? found.findIndex((x) => x.id === previous) : 0)
   }
   results.onclick = (event) => {
     const item = event.target.closest('button')
@@ -1020,7 +1050,21 @@ async function spaceAction(id, op) {
     if (!remove && op !== 'stop') connect(id, false, message)
     else toast(message)
   }
-  if (op === 'start') return run()
+  if (op === 'start') {
+    const start = $('[data-op=start]', dialog)
+    const label = start.innerHTML
+    const controls = all('[data-op], [data-act=close]', dialog)
+    controls.forEach((button) => (button.disabled = true))
+    $('.error', dialog).hidden = true
+    start.textContent = '正在启动…'
+    try {
+      await run()
+    } finally {
+      start.innerHTML = label
+      controls.forEach((button) => (button.disabled = false))
+    }
+    return
+  }
   const label = { stop: '停止', restart: '重启', rebuild: '重建', delete: '删除' }[op]
   const note = remove
     ? '将永久删除空间和所有工作文件，撤销该空间的 AI 授权。此操作无法撤销，历史审计记录会保留。'
@@ -1038,8 +1082,19 @@ async function spaceAction(id, op) {
     '',
     'CloudCog',
   )
+  $('#form').dataset.wait = '正在' + label + '…'
 }
 
+async function changeHost(path, body, method) {
+  try {
+    return await api(path, body, method)
+  } catch (err) {
+    // A missed update in another tab can leave the next form stale too.
+    if (body.baseRevision !== undefined && loggedIn && (err.status === 404 || err.status === 409))
+      await syncHosts().catch(() => {})
+    throw err
+  }
+}
 function hostForm(id) {
   const x = findHost(id),
     editing = !!x
@@ -1074,6 +1129,7 @@ function hostForm(id) {
         })
         if (!form.isConnected || revision !== request) return
         pin = fingerprint
+        form.dataset.wait = '正在连接…'
         $('#pin').innerHTML =
           `<div class="pin">${i('Fingerprint')}<div>请在服务器控制台核对 ${h(sshLabel(v))} 的指纹
             <div class="pin-value"><code id="host-fingerprint">${h(pin)}</code>${ib('Copy', '复制主机指纹', 'copycode', 'host-fingerprint')}</div>
@@ -1083,7 +1139,14 @@ function hostForm(id) {
         $('[type=submit]', form).textContent = '信任指纹并连接'
         return
       }
-      const saved = await api('hosts', v)
+      if (editing) {
+        const latest = findHost(id)
+        if (!latest) throw Error('这台主机已被移除，无法保存编辑。')
+        if (latest.revision !== x.revision || latest.name !== x.name || latest.group !== x.group || latest.auth !== x.auth)
+          throw Error('这台主机已被修改，本次编辑未保存。请重新打开主机，核对后再编辑。')
+        v.baseRevision = x.revision || ''
+      }
+      const saved = await changeHost('hosts', v)
       savedTarget(saved.id, saved)
       if (!form.isConnected) return
       if (!editing) return connect(saved.id, false, '主机已添加')
@@ -1109,29 +1172,51 @@ function hostForm(id) {
           ) + field('私钥口令', password('passphrase', 'new-password', '未加密可留空', false))
   }
   credentials()
+  if (pin) $('#form').dataset.wait = '正在保存…'
+  if (editing) $('[data-act=removehost]', dialog).dataset.revision = x.revision || ''
   $('[name=auth]').onchange = credentials
   if (!editing)
     for (const name of ['address', 'port', 'user'])
       $('[name=' + name + ']').oninput = () => {
         revision++
         pin = ''
+        delete $('#form').dataset.wait
         $('#pin').innerHTML = ''
         $('#form [type=submit]').removeAttribute('aria-describedby')
         $('#form [type=submit]').textContent = '获取主机指纹'
       }
 }
-function removeHost(id) {
-  const name = findHost(id)?.name
+function removeHost(id, button) {
+  const baseRevision = button.dataset.revision
+  const current = () => {
+    const host = findHost(id)
+    if (!host) throw Error('这台主机已被移除。')
+    if ((host.revision || '') !== baseRevision) throw Error('这台主机已被修改，未执行删除。请重新打开主机并核对。')
+    return host
+  }
+  const { name } = current()
+  const editor = [...dialog.children]
+  const scroll = dialog.scrollTop
   confirmAction(
     '删除主机',
     '确定移除「' + name + '」、保存的凭据和该主机的 AI 授权吗？只授权此主机的令牌将失效。历史执行记录会保留。',
     '删除',
     async () => {
-      await api('hosts/' + id, { revokeGrants: true }, 'DELETE')
+      current()
+      await changeHost('hosts/' + id, { revokeGrants: true, baseRevision }, 'DELETE')
       savedTarget(id)
       toast('主机已移除')
     },
   )
+  // Keep the actual controls and their handlers only until the user decides.
+  $('#form').addEventListener('cancel', (event) => {
+    event.preventDefault()
+    dialogVersion++
+    dialog.className = ''
+    dialog.replaceChildren(...editor)
+    dialog.scrollTop = scroll
+    $('[data-act=removehost]', dialog).focus({ preventScroll: true })
+  })
 }
 function taskForm(previous) {
   if (!hosts.length) {
@@ -1234,32 +1319,51 @@ function listPage(id, state) {
   for (const b of all('.filters select')) b.onchange = () => refreshRows()
   $('#query').oninput = () => {
     clearTimeout(filterTimer)
-    requestNumber++
+    beginRowRequest()
     loadingRows = 'manual'
     $('.more').hidden = true
-    filterTimer = setTimeout(() => refreshRows(), 220)
+    filterTimer = setTimeout(() => {
+      // If the user undid their edit, keep all pages and their cursor.
+      if (records.length && listFilters().toString() === filterKey) {
+        loadingRows = false
+        $('.more').hidden = !nextCursor
+      } else refreshRows()
+    }, 220)
   }
   refreshRows()
 }
-async function refreshRows(quiet = false, more = false) {
-  const jobs = page === 'tasks'
-  const rows = $('#rows')
-  // Don't supersede a slow poll with the next poll. Manual actions still take priority.
-  if (!rows || (quiet && loadingRows) || (more && loadingRows === 'manual')) return
-  if (!quiet && !more) clearTimeout(filterTimer)
-  const q = new URLSearchParams({
+// List controls belong to the latest request. A slower previous filter must
+// neither keep the new view locked nor unlock a newer click when it settles.
+function beginRowRequest(button) {
+  rowButton?.removeAttribute('aria-disabled')
+  rowButton = button
+  rowButton?.setAttribute('aria-disabled', 'true')
+  return ++requestNumber
+}
+function listFilters() {
+  return new URLSearchParams({
     kind: $('#kind')?.value || '',
     q: $('#query').value,
     target: $('#target').value,
     state: $('#state').value,
   })
+}
+async function refreshRows(quiet = false, button) {
+  const jobs = page === 'tasks'
+  const rows = $('#rows')
+  const more = button?.dataset.act === 'more'
+  // Don't supersede a slow poll with the next poll. Manual actions still take priority.
+  if (!rows || (quiet && loadingRows) || (more && loadingRows === 'manual')) return
+  if (!quiet && !more) clearTimeout(filterTimer)
+  const q = listFilters()
   const key = q.toString()
   $('.filters [data-act=resetfilters]').hidden = !q.get('kind') && !q.get('target') && !q.get('state')
   if (more && (!nextCursor || key !== filterKey)) return
   if (more) q.set('before', nextCursor)
-  const seq = ++requestNumber
+  const seq = beginRowRequest(button)
   loadingRows = quiet ? 'poll' : 'manual'
   if (filterKey !== key) {
+    filterKey = key
     records = []
     nextCursor = null
     paginated = false
@@ -1277,17 +1381,20 @@ async function refreshRows(quiet = false, more = false) {
     // A direct approval link can finish before its row has ever rendered.
     if (revision !== recordRevision && records === snapshot) {
       loadingRows = false
-      return refreshRows(quiet, more)
+      return refreshRows(quiet, button)
     }
-    filterKey = key
-    // A live state filter can remove every visible row. Keep the server
-    // cursor independent of the remaining rows and keep watching all pages.
-    nextCursor = list.length >= 50 ? list.at(-1).id : null
-    paginated = more
+    // An empty probe after exactly 50 rows is still the live first page.
+    // Keep a confirmed end hidden while the first page has the same tail.
+    const tail = list.length >= 50 ? list.at(-1).id : null
+    if (!quiet || nextCursor || tail !== records.at(-1)?.id) nextCursor = tail
+    paginated = more && (paginated || list.length > 0)
+    const lastPage = more && !nextCursor && button.matches(':focus-visible')
+    const previous = records.length
     $('.more').hidden = !nextCursor
-    if (more && records.length) {
+    if (more && previous) {
       records = records.concat(list)
       rows.insertAdjacentHTML('beforeend', list.map(recordHTML).join(''))
+      if (lastPage) (rows.children[previous] || rows.lastElementChild).focus()
       return
     }
     // Streaming output advances updated without changing any visible column.
@@ -1295,15 +1402,26 @@ async function refreshRows(quiet = false, more = false) {
     const same = list.length > 0 && list.length === records.length &&
       JSON.stringify(list.map(visible)) === JSON.stringify(records.map(visible))
     records = list
+    if (dialog.open) $('#cmdview', dialog)?.dispatchEvent(new Event('recordchange'))
     if (same || (quiet && !list.length && rows.querySelector('.no-records'))) return
+    const restore = lastPage || rows.contains(document.activeElement) && !previous
     renderRows(quiet)
+    if (restore) ($('.record', rows) || $('#query')).focus()
   } catch (e) {
-    if (!stale() && (!quiet || !records.length)) {
+    if (!stale() && !quiet) {
       if (records.length) toast(e.message)
-      else rows.innerHTML = empty('Unplug', '未能读取记录', e.message, btn('RefreshCw', '重试', 'refresh'))
+      else {
+        const retry = rows.contains(document.activeElement)
+        rows.innerHTML = empty('Unplug', '未能读取记录', e.message, btn('RefreshCw', '重试', 'refresh'))
+        if (retry) $('button', rows).focus()
+      }
     }
   } finally {
-    if (seq === requestNumber) loadingRows = false
+    if (seq === requestNumber) {
+      loadingRows = false
+      rowButton?.removeAttribute('aria-disabled')
+      rowButton = null
+    }
   }
 }
 function loading(message) {
@@ -1314,12 +1432,13 @@ function loading(message) {
 function focusedRecord() {
   const el = document.activeElement
   if (!el?.matches('#rows .record')) return
-  return { page, id: el.dataset.id, index: all('#rows .record').indexOf(el) }
+  return { page, id: Number(el.dataset.id) }
 }
 function focusRecord(saved) {
   if (saved?.page !== page) return
   const rows = all('#rows .record')
-  const el = rows.find((b) => b.dataset.id === saved.id) || rows[Math.min(saved.index, rows.length - 1)] || $('#query')
+  // IDs descend even if several rows before the focused one disappeared.
+  const el = rows.find((b) => Number(b.dataset.id) <= saved.id) || rows.at(-1) || $('#query')
   el?.focus({ preventScroll: true })
 }
 function renderRows(quiet = false) {
@@ -1376,14 +1495,35 @@ function recordHTML(v) {
       ${status(v.state)}<span class="date" title="${stamp}">${stamp.slice(5, 16)}</span>${i('ChevronRight', 15)}</button>`
 }
 const dl = (items) => `<dl>${items.map(([k, v]) => `<dt>${h(k)}</dt><dd>${h(v)}</dd>`).join('')}</dl>`
+function olderTask(v, known) {
+  return known?.kind === 'task' && advancesRecord(v, known)
+}
+const listedRecord = (id) => records.find((row) => row.id === Number(id))
 async function showDetail(id, collection = 'events') {
   if (collection !== 'tasks') resetTaskLink()
   const request = ++dialogVersion
-  const v = await api(collection + '/' + id).catch((e) => {
-    if (request === dialogVersion) throw e
-  })
-  if (request !== dialogVersion) return
-  await displayDetail(v)
+  const listed = listedRecord(id)
+  try {
+    // A newer page can arrive while opening a row, even removing it from
+    // a live filter. Read once more before displaying a stale approval.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const v = await api(collection + '/' + id)
+      if (request !== dialogVersion) return
+      if (v.id !== Number(id)) throw Error('记录编号不一致，请刷新后重试')
+      if (v.kind === 'task') {
+        const row = listedRecord(id)
+        if (olderTask(v, row || listed) || (!attempt && listed && !row)) continue
+        if (row ? advancesRecord(row, v) : loadingRows && v.state !== 'pending') updateRecords([v])
+      }
+      return displayDetail(v)
+    }
+    throw Error('任务状态已变化，请重新打开详情')
+  } catch (e) {
+    if (request !== dialogVersion) return
+    if (dialog.open || collection === 'tasks') throw e
+    // The original button may have been replaced by the page refresh.
+    showError(root, e)
+  }
 }
 function outputPosition(el) {
   return el.scrollHeight - el.scrollTop - el.clientHeight < 4 ? null : el.scrollTop
@@ -1442,13 +1582,17 @@ async function displayDetail(v, previousOutput) {
   if (job && (active(v) || v.state === 'pending')) {
     const version = dialogVersion
     const error = $('.error', dialog)
-    let pollError = ''
+    let pollError = '', known = v, checking = false
     const check = async () => {
+      if (version !== dialogVersion || checking) return
+      checking = true
       try {
         const b = await api('events/' + id)
         if (version !== dialogVersion) return
+        if (b.id !== id || olderTask(b, known))
+          throw Error('任务状态已变化。')
         if (pollError && error.textContent === pollError) error.hidden = true
-        if (v.state !== b.state) {
+        if (v.state !== b.state || known !== v) {
           updateRecords([b])
           return displayDetail(b, output)
         }
@@ -1466,10 +1610,34 @@ async function displayDetail(v, previousOutput) {
           error.hidden = false
         }
       }
+      checking = false
       if (version === dialogVersion) modalTimer = setTimeout(check, 1500)
     }
+    // A list read started before opening the dialog can finish later
+    // with a newer state. Retire old actions until a full read catches up.
+    cmd.addEventListener('recordchange', () => {
+      const row = listedRecord(id)
+      if (version !== dialogVersion || !olderTask(known, row)) return
+      known = row
+      clearTimeout(modalTimer)
+      lockTaskActions()
+      $('.detail-line .status', dialog).outerHTML = status(row.state)
+      if (pending) {
+        cmd.textContent = v.detail
+        $('.note.warning div', dialog).textContent = '任务状态已变化，正在重新读取详情。'
+      }
+      check()
+    })
     modalTimer = setTimeout(check, 1500)
   }
+}
+// A worker captures the exit time before its final progress write drains.
+// The state can therefore advance even when the timestamp goes backwards.
+const liveStates = ['pending', 'queued', 'running', 'canceling']
+function advancesRecord(row, v) {
+  if (v.state === row.state) return v.code != row.code && v.updated >= row.updated
+  const from = liveStates.indexOf(row.state), to = liveStates.indexOf(v.state)
+  return from >= 0 && (to < 0 || to > from)
 }
 function updateRecords(changes) {
   const rows = $('#rows')
@@ -1480,7 +1648,7 @@ function updateRecords(changes) {
   const changed = []
   const next = records.filter((row, index) => {
     const v = byID.get(row.id)
-    if (!v || v.updated < row.updated || (v.state === row.state && v.code == row.code)) return true
+    if (!v || !advancesRecord(row, v)) return true
     const keep = !state || v.state === state
     changed.push([rows.children[index], keep ? row : null])
     if (keep) Object.assign(row, { state: v.state, updated: v.updated, code: v.code })
@@ -1496,23 +1664,29 @@ function updateRecords(changes) {
   }
   focusRecord(focused)
 }
+function lockTaskActions() {
+  for (const button of all('footer button:not([data-act=close])', dialog)) button.disabled = true
+}
 async function taskAction(action, id) {
   // A hash change can precede its event. Never act on the previous task.
   if (location.hash.startsWith('#tasks/') && location.hash !== '#tasks/' + id) return openLinkedTask()
   const output = $('#output', dialog)
   const version = ++dialogVersion
   clearTimeout(modalTimer)
-  for (const button of all('footer button:not([data-act=close])', dialog)) button.disabled = true
+  lockTaskActions()
   let result, failure
   try {
     result = await api('tasks/' + id + '/' + action, {})
+    if (result?.id !== Number(id)) result = null
   } catch (err) {
     failure = err
   }
-  if (result) updateRecords([result])
+  const row = listedRecord(id)
+  const confirmed = result && olderTask(result, row) ? row : result
+  if (result && confirmed === result) updateRecords([result])
   if (version !== dialogVersion) return
   updateCounts()
-  if (result && action !== 'cancel') return displayDetail(result, output)
+  if (result && confirmed === result && action !== 'cancel') return displayDetail(result, output)
 
   // A decision may have taken effect even if its response was lost. A cancel
   // response contains only metadata. Keep the original dialog and lock its
@@ -1521,12 +1695,12 @@ async function taskAction(action, id) {
     if (version !== dialogVersion) return
     const latest = await api((result ? 'tasks/' : 'events/') + id).catch(() => null)
     if (version !== dialogVersion) return
-    if (!latest) {
-      const message = result ? '已收到取消请求，正在重新读取任务详情。'
+    if (!latest || latest.id !== Number(id) || olderTask(latest, confirmed) || olderTask(latest, listedRecord(id))) {
+      const message = result ? '已收到' + (action === 'cancel' ? '取消请求' : '操作结果') + '，正在重新读取任务详情。'
         : '操作结果尚未确认，正在自动查询，请勿重复提交。'
       if ($('.error', dialog).textContent !== message) {
         const badge = $('.detail-line .status', dialog)
-        if (result) badge.outerHTML = status(result.state)
+        if (confirmed) badge.outerHTML = status(confirmed.state)
         else badge.innerHTML = i('Clock3', 14) + '状态确认中'
         if (action !== 'cancel') $('.note.warning', dialog)?.remove()
         showError(dialog, Error(message))
@@ -1628,6 +1802,10 @@ function newToken(selected = '') {
  <div class="cols">${field('令牌名称', '<input name="name" required maxlength="64" placeholder="例如 Codex">')}
  ${field('有效期', `<select name="days">${options({ 1: '1 天', 7: '7 天', 30: '30 天', 90: '90 天', 365: '1 年' }, '30')}</select>`)}</div>
  <div class="grant-heading"><span class="section-label" id="targets-label">授权目标</span><small role="status" id="targets-count"></small></div>
+ <div class="grant-tools" hidden>
+   ${search('grant-search', '搜索名称、地址或分组')}
+   <button type="button" class="btn" aria-pressed="false">只看已选</button>
+ </div>
  <div class="checks" role="group" aria-labelledby="targets-label"></div>
  ${field('执行权限', `<select name="mode"><option value="review">逐条审批（推荐）</option><option value="auto">自动执行</option></select>`)}
  <div id="warning"></div>`,
@@ -1657,13 +1835,76 @@ function newToken(selected = '') {
     'KeyRound',
   )
   $('#form').dataset.wait = '正在创建…'
+  grantTargets(selected)
+  const mode = $('[name=mode]')
+  const update = () =>
+    ($('#warning').innerHTML =
+      mode.value === 'auto'
+        ? info('该令牌将拥有所选账号的任意命令执行权限。建议只授权独立低权限账号。', 'TriangleAlert')
+        : info('AI 命令须由你在任务页逐条批准。'))
+  mode.onchange = update
+  update()
+}
+function grantTargets(selected) {
   const checks = $('.checks', dialog)
-  function countTargets() {
-    $('#targets-count').textContent = '已选 ' + all('input:checked', checks).length + ' / ' + checks.childElementCount
+  let rows
+  const toolbar = $('.grant-tools', dialog)
+  const filter = $('input', toolbar)
+  const picked = $('button.btn', toolbar)
+  const onlyPicked = () => picked.getAttribute('aria-pressed') === 'true'
+  const checkedIds = () => new Set(all('input:checked', checks).map((input) => input.value))
+  function filterTargets(reset = false) {
+    const query = filter.value.trim().toLowerCase()
+    const only = onlyPicked()
+    let shown = 0, count = 0
+    // Filtering never unchecks a target. The form still submits the complete selection.
+    for (const { label, text, input } of rows) {
+      if (input.checked) count++
+      label.hidden = only ? !input.checked : !text.includes(query)
+      if (!label.hidden) shown++
+    }
+    const info = $('#targets-count')
+    info.textContent = (query ? '匹配 ' + shown + ' · ' : '') + '已选 ' + count + ' / ' + rows.length
+    info.classList.toggle('selected', count > 0)
+    const empty = $('.grant-empty', checks)
+    empty.hidden = shown > 0
+    if (!shown) empty.textContent = only ? '还没有选中目标' : '没有匹配的目标'
+    if (reset) checks.scrollTop = 0
+  }
+  filter.oninput = () => {
+    picked.setAttribute('aria-pressed', 'false')
+    filterTargets(true)
+  }
+  filter.onkeydown = (event) => {
+    if (event.isComposing || event.keyCode === 229) return
+    if (event.key === 'Enter' || event.key === 'ArrowDown') {
+      event.preventDefault()
+      $('label:not([hidden]) input:enabled', checks)?.focus()
+    } else if (event.key === 'Escape' && filter.value) {
+      event.preventDefault()
+      filter.value = ''
+      filterTargets(true)
+    }
+  }
+  picked.onclick = () => {
+    filter.value = ''
+    picked.setAttribute('aria-pressed', String(!onlyPicked()))
+    filterTargets(true)
+  }
+  checks.onchange = (event) => {
+    const visible = onlyPicked() && rows.filter(({ label }) => !label.hidden)
+    filterTargets()
+    if (visible) {
+      const index = visible.findIndex(({ input }) => input === event.target)
+      const next = visible[index + 1] || visible[index - 1]
+      if (next) next.input.focus()
+      else picked.focus()
+    }
   }
   function showTargets(selectedIds) {
     const focused = $('input:focus', checks)?.value
     const top = checks.scrollTop
+    toolbar.hidden = hosts.length <= 6 && !filter.value && !onlyPicked()
     checks.innerHTML = hosts.map((x) => {
       const available = ready(x)
       const detail = x.workspace ? spaceLabel(x.workspace) : x.id === 'cloud' ? '默认空间' : sshLabel(x)
@@ -1671,24 +1912,25 @@ function newToken(selected = '') {
         <input name="targets" type="checkbox" value="${h(x.id)}" ${selectedIds.has(x.id) && available ? 'checked' : ''} ${available ? '' : 'disabled'}>
         <span>${h(x.name)}<small>${h(detail)}</small></span>
       </label>`
-    }).join('')
+    }).join('') + '<p class="grant-empty" role="status" hidden></p>'
+    rows = all('label', checks).map((label, j) => ({
+      label, input: $('input', label), text: hostSearchText(hosts[j]),
+    }))
+    filterTargets()
     checks.scrollTop = top
-    if (focused) all('input:enabled', checks).find((el) => el.value === focused)?.focus({ preventScroll: true })
-    countTargets()
+    if (focused) {
+      const same = rows.find(({ input, label }) => input.value === focused && !input.disabled && !label.hidden)
+      if (same) same.input.focus({ preventScroll: true })
+      else if (!toolbar.hidden) filter.focus()
+    }
   }
   showTargets(new Set([selected]))
-  checks.onchange = countTargets
   checks.addEventListener('targetschange', () => {
-    showTargets(new Set(all('input:checked', checks).map((x) => x.value)))
+    const ids = checkedIds()
+    showTargets(ids)
+    if (checkedIds().size < ids.size)
+      showError($('#form'), Error('部分已选目标已不可用，请重新核对授权范围。'))
   })
-  const mode = $('[name=mode]')
-  const update = () =>
-    ($('#warning').innerHTML =
-      mode.value === 'auto'
-        ? info('该令牌将拥有所选账号的任意命令执行权限。建议只授权独立低权限账号。', 'TriangleAlert')
-        : info('请在任务页逐条批准，AI 无法自行审批。'))
-  mode.onchange = update
-  update()
 }
 function accountIcon() {
   return adminName ? h(Array.from(adminName)[0].toUpperCase()) : i('User', 18)
@@ -1734,6 +1976,7 @@ function changePassword() {
     '',
     'LockKeyhole',
   )
+  $('#form').dataset.wait = '正在保存…'
 }
 function exportLogs() {
   const params = new URLSearchParams({
@@ -1777,7 +2020,7 @@ const actions = {
   },
   copycode: async (id, el) => {
     const text = id ? document.getElementById(id).textContent : el.parentNode.textContent.trim()
-    if (await copy(text)) {
+    if (await copy(text, el)) {
       const status = $('.setup-command [role="status"]', el.parentNode)
       if (status) status.textContent = '已复制'
       else toast('已复制')
@@ -1818,13 +2061,13 @@ const actions = {
     if (version === dialogVersion) taskForm(v)
   },
   detail: (id) => showDetail(id),
-  refresh: () => refreshRows(),
-  resetfilters: () => {
+  refresh: (_, button) => void refreshRows(false, button),
+  resetfilters: (_, button) => {
     for (const el of all('.filters input, .filters select')) el.value = ''
     $('#query').focus()
-    return refreshRows()
+    refreshRows(false, button)
   },
-  more: () => refreshRows(false, true),
+  more: (_, button) => void refreshRows(false, button),
   approve: (id) => taskAction('approve', id),
   reject: (id) => taskAction('reject', id),
   cancel: (id) => taskAction('cancel', id),

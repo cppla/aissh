@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -101,4 +102,17 @@ func TestAuthFlowRevokeRetry(t *testing.T) {
 	check("rejected", true)
 	s.call("GET", "hosts", nil, g.Token, 401)
 	s.call("DELETE", "tokens/"+g.ID, object{}, "", 404)
+}
+
+func TestGrantTargetLimitMessage(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	targets := make([]string, 201)
+	for i := range targets {
+		targets[i] = "example-" + strconv.Itoa(i)
+	}
+	body := s.call("POST", "tokens", object{"name": "demo", "days": 1, "hosts": targets}, "", 400)
+	if !strings.Contains(string(body), "200") {
+		t.Fatal("target limit is missing from the validation error")
+	}
 }

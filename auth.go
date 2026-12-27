@@ -328,7 +328,10 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 			return e
 		}
 		in.Name = strings.TrimSpace(in.Name)
-		if !validName(in.Name) || len(in.Hosts) == 0 || len(in.Hosts) > 200 || in.Days < 1 || in.Days > 365 {
+		if len(in.Hosts) > 200 {
+			return fail(400, "每个令牌最多可授权 200 个目标，请减少所选数量")
+		}
+		if !validName(in.Name) || len(in.Hosts) == 0 || in.Days < 1 || in.Days > 365 {
 			return fail(400, "请填写名称、有效期并选择目标")
 		}
 		slices.Sort(in.Hosts)

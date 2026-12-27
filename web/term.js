@@ -108,7 +108,7 @@ function status() {
   bar.innerHTML = `<span class="connection ${t.state}"><b></b>${online ? '已连接' : lost ? '已断开' : '连接中'}</span>
  <span class="path" title="${h(destination)}">${h(destination)}</span>
  ${remoteOpen(t) ? '<span class="latency"></span>' : ''}
- ${lost ? `<button data-act="reconnect" data-id="${t.uid}">${i('RefreshCw', 13)}重新连接</button>` : ''}
+ ${lost ? `<button data-act="reconnect" data-id="${t.uid}" aria-description="${h(t.reason)}">${i('RefreshCw', 13)}重新连接</button>` : ''}
  <span class="spacer"></span>${t.record ? `<span class="audit-type" title="${t.tracked ? 'Bash 命令与终端输出' : '当前仅记录终端输出，后台任务始终逐条记录'}">${t.tracked ? 'Bash 命令' : '仅输出'} · ${t.limited ? '回放已满' : '回放'}</span>` : ''}${t.record ? `<button data-act="detail" title="查看终端记录" data-id="${h(t.record)}">${i('FileClock', 14)} 记录 #${h(t.record)}</button>` : ''}
  <span class="size">${t.term.cols} × ${t.term.rows}</span><span class="encoding">UTF-8</span>`
   if (remoteOpen(t)) showLatency(t)
@@ -153,10 +153,13 @@ const tabLabel = (t, j) => {
 // or dismiss the native picker while the user is choosing a session.
 function connectionChanged(t) {
   $('.connecting-overlay', t.node)?.remove()
-  const dot = $('#tabs [data-act=activate][data-id="' + t.uid + '"] .dot')
-  if (dot) dot.className = 'dot ' + t.state
+  const button = $('#tabs [data-act=activate][data-id="' + t.uid + '"]')
   const select = $('.tab-picker select')
   const index = tabs.indexOf(t)
+  if (button) {
+    $('.dot', button).className = 'dot ' + t.state
+    button.setAttribute('aria-label', tabLabel(t, index))
+  }
   if (select && index >= 0) select.options[index].text = tabLabel(t, index)
   currentHost(current()?.host.id || '')
   if (current() !== t) return
@@ -176,12 +179,14 @@ export function layout() {
   toggle.setAttribute('aria-label', focus ? '退出专注模式' : '专注模式')
   toggle.setAttribute('aria-pressed', focus)
   $('[data-act=clear]').hidden = !tabs.length
+  const focused = $('button:focus', bar)?.dataset
+  const picking = $('.tab-picker select:focus')
   $('.tabbar > .tab-picker')?.remove()
   bar.innerHTML = tabs
     .map(
-      (t) => `<div class="tab ${chosen === t.uid ? 'active' : ''}">
- <button data-act="activate" aria-pressed="${chosen === t.uid}" data-id="${t.uid}" title="${h(tabTitle(t.host))}">${i(t.host.id === 'cloud' || t.host.workspace ? 'Cloud' : 'SquareTerminal', 16)}<span>${h(t.host.name)}</span><b class="dot ${t.state}"></b></button>
- ${ib('X', '关闭终端 · ' + t.host.name, 'closetab', t.uid)}</div>`,
+      (t, j) => `<div class="tab ${chosen === t.uid ? 'active' : ''}">
+ <button data-act="activate" aria-pressed="${chosen === t.uid}" aria-label="${h(tabLabel(t, j))}" data-id="${t.uid}" title="${h(tabTitle(t.host))}">${i(t.host.id === 'cloud' || t.host.workspace ? 'Cloud' : 'SquareTerminal', 16)}<span>${h(t.host.name)}</span><b class="dot ${t.state}"></b></button>
+ ${ib('X', '关闭终端 ' + (j + 1) + ' · ' + t.host.name, 'closetab', t.uid)}</div>`,
     )
     .join('')
   // A native picker keeps every session reachable on narrow touch screens
@@ -200,6 +205,12 @@ export function layout() {
     $('.tab.active', bar).insertBefore(picker, $('.tab.active .ib', bar))
   }
   revealTab()
+  // A host update in another window should not reset keyboard navigation.
+  if (focused) {
+    const button = $(`button[data-act="${focused.act}"][data-id="${focused.id}"]`, bar)
+    button?.focus({ preventScroll: true })
+  }
+  if (picking) $('.tab-picker select')?.focus({ preventScroll: true })
   $('#no-tab')?.remove()
   if (!tabs.length) {
     const first = !hosts.length
@@ -215,6 +226,28 @@ export function layout() {
   status()
   refreshLatency()
 }
+// A landscape keyboard can leave less room than the PTY's minimum three rows.
+function keepCursorVisible(t) {
+  const el = t.term.element
+  if (!el || !t.node.clientHeight) return
+  const row = el.clientHeight / t.term.rows
+  const top = el.offsetTop + t.term.buffer.active.cursorY * row
+  t.node.scrollTop = Math.max(top + row - t.node.clientHeight, Math.min(top, t.node.scrollTop))
+}
+// Stay inside terminal.go's PTY limits. Out-of-range sizes fall back to 100×28.
+function fitTerminal(t) {
+  const size = t.fit.proposeDimensions()
+  if (!size || !Number.isFinite(size.cols) || !Number.isFinite(size.rows)) return
+  t.term.resize(Math.min(500, Math.max(10, size.cols)), Math.min(200, Math.max(3, size.rows)))
+  if (size.rows < 3) {
+    t.followCursor ??= t.term.onRender(() => keepCursorVisible(t))
+    keepCursorVisible(t)
+  } else if (t.followCursor) {
+    t.followCursor.dispose()
+    t.followCursor = null
+    t.node.scrollTop = 0
+  }
+}
 // Reflow and reconnect notifications are passive. Only an explicit visit to
 // this terminal may move keyboard input into it, even if opening takes time.
 export function fit(focus = false) {
@@ -223,13 +256,14 @@ export function fit(focus = false) {
   if (focus) focusRequest = { tab: t, from: document.activeElement }
   requestAnimationFrame(() => {
     if (t !== current() || page !== 'terminal' || t.node.hidden || !t.node.clientWidth) return
-    t.fit.fit()
-    status()
+    fitTerminal(t)
     if (focusRequest?.tab !== t || t.state === 'connecting') return
     const { from } = focusRequest
     focusRequest = null
-    if (t.state === 'open' && !$('#dialog').open && !$('.shell')?.classList.contains('mobile-open') &&
-        (document.activeElement === from || document.activeElement === document.body)) t.term.focus()
+    if ($('#dialog').open || $('.shell')?.classList.contains('mobile-open') ||
+        (document.activeElement !== from && document.activeElement !== document.body)) return
+    if (t.state === 'open') t.term.focus()
+    else $('#statusbar [data-act=reconnect]')?.focus({ preventScroll: true })
   })
 }
 export function pauseInput() {
@@ -237,6 +271,9 @@ export function pauseInput() {
   current()?.term.blur()
 }
 export function activate(uid) {
+  // Closing Quick Connect restores focus to the old textarea. Hiding it
+  // only blurs it on the next frame, so release input before switching.
+  if (chosen !== uid) pauseInput()
   chosen = uid
   layout()
   fit(true)
@@ -283,11 +320,10 @@ function banner(t) {
   t.term.writeln('')
 }
 function attach(t) {
-  const term = t.term,
-    fitAddon = t.fit
+  const term = t.term
   term.options.disableStdin = true
   term.textarea.tabIndex = -1
-  fitAddon.fit()
+  fitTerminal(t)
   const { cols, rows } = term
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws'
   t.node.insertAdjacentHTML('beforeend', `<div class="connecting-overlay" role="status">
@@ -300,6 +336,7 @@ function attach(t) {
   const disconnected = (message) => {
     if (t.socket !== sock || t.state === 'closed') return
     t.state = 'closed'
+    t.reason = message
     term.options.disableStdin = true
     term.textarea.tabIndex = -1
     term.blur()
@@ -321,7 +358,7 @@ function attach(t) {
       if (msg.state === 'audit') t.tracked = true
       else {
         t.limited = true
-        toast(msg.message)
+        toast(t === current() && page === 'terminal' ? msg.message : `${t.host.name} · #${t.record} · ${msg.message}`)
       }
       if (t === current()) status()
     } else if (msg.state === 'open') {
@@ -344,6 +381,7 @@ export function reconnect(uid) {
   t.socket?.close()
   t.term.write(resetSequence)
   t.state = 'connecting'
+  t.reason = ''
   t.latency = undefined
   t.sampledAt = 0
   t.nextProbe = 0
@@ -362,6 +400,13 @@ export function openTerminal(host) {
   const t = { uid: String(++sequence), host, node, term, fit: addon, state: 'connecting' }
   term.loadAddon(addon)
   term.open(node)
+  // Some IMEs report the real candidate key instead of the usual keyCode 229.
+  // Let the IME commit the composition before xterm sends any input to SSH.
+  term.attachCustomKeyEventHandler((e) => {
+    if (!e.isComposing || e.keyCode === 229) return true
+    if (e.key === 'Enter' || e.key === ' ') e.preventDefault()
+    return false
+  })
   term.onData((data) => {
     if (t.socket?.readyState === 1 && t.state === 'open') {
       const raw = new TextEncoder().encode(data)
@@ -405,6 +450,7 @@ export function closeTab(uid, byUser = false) {
   }
   layout()
   fit(byUser)
+  if (byUser && !chosen && page === 'terminal') $('#no-tab button')?.focus({ preventScroll: true })
 }
 export function disposeAll() {
   focusRequest = null
@@ -419,6 +465,7 @@ export function disposeAll() {
 export function disposeReplay() {
   if (player) {
     clearTimeout(player.timer)
+    clearTimeout(player.refit)
     player.resize.disconnect()
     player.term?.dispose()
     player = null
@@ -461,7 +508,22 @@ export async function playRecording(id) {
     fit = new FitAddon.FitAddon()
   const surface = $('.replay', root)
   const resize = new ResizeObserver(() => {
-    if (player === p && surface.clientWidth) fit.fit()
+    if (player !== p || !surface.clientWidth) return
+    const { cols, rows } = term
+    fit.fit()
+    if (term.cols === cols && term.rows === rows) return
+    // xterm truncates the cursor line and alternate buffer when shrinking.
+    // Rebuild once at the current position after the resize settles.
+    clearTimeout(p.refit)
+    p.refit = setTimeout(() => {
+      if (player !== p) return
+      const { baseY, viewportY } = term.buffer.active
+      draw(position, true)
+      // Keep readers in scrollback instead of jumping to the latest output.
+      if (viewportY < baseY) term.write('', () => {
+        if (player === p) term.scrollToLine(viewportY)
+      })
+    }, 120)
   })
   const p = (player = { term, resize })
   term.loadAddon(fit)
@@ -484,8 +546,8 @@ export async function playRecording(id) {
     ? (ms / 1000).toFixed(2) + 's'
     : Math.floor(ms / 60000) + ':' + String(Math.floor(ms / 1000) % 60).padStart(2, '0')
   let next = 0, position = 0, started = 0, playing = false, seeking = false
-  function draw(ms) {
-    if (ms < position) {
+  function draw(ms, rebuild = false) {
+    if (rebuild || ms < position) {
       term.write(resetSequence)
       next = 0
     }
