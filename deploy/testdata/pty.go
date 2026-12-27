@@ -33,6 +33,7 @@ func check(err error) {
 func main() {
 	port := flag.Uint("port", 8443, "HTTPS origin port inside the standalone fixture")
 	user := flag.String("username", "", "optional fixture administrator")
+	outputOnly := flag.Bool("output-only", false, "expect playback without Bash command tracking")
 	flag.Parse()
 	addr, err := netip.ParseAddrPort(flag.Arg(0))
 	if err != nil || addr.Addr().String() != "127.0.0.1" || addr.Port() == 0 || flag.NArg() > 2 {
@@ -86,7 +87,7 @@ func main() {
 		&websocket.DialOptions{HTTPClient: client, HTTPHeader: http.Header{"Origin": {origin}}})
 	check(err)
 	defer conn.CloseNow()
-	id := exercise(ctx, conn)
+	id := exercise(ctx, conn, *outputOnly)
 
 	var events []struct {
 		ID, Parent          int64
@@ -109,6 +110,19 @@ func main() {
 			log.Fatalf("%s event %d did not exit successfully", e.Kind, e.ID)
 		}
 	}
+	if *outputOnly {
+		var frames []struct{ Data []byte }
+		api("GET", "recordings/"+strconv.FormatInt(id, 10), nil, &frames)
+		var recording bytes.Buffer
+		for _, frame := range frames {
+			recording.Write(frame.Data)
+		}
+		if !terminal || len(commands) != 0 || !bytes.Contains(recording.Bytes(), []byte("playback-ok")) {
+			log.Fatal("expected only a playable terminal recording")
+		}
+		fmt.Println("Output-only terminal status and recording passed.")
+		return
+	}
 	// The API returns newest first. In particular, q must not become a command.
 	if !terminal || !slices.Equal(commands, []string{"exit", "top", probe}) {
 		log.Fatalf("unexpected audit for terminal %d (%d commands)", id, len(commands))
@@ -119,7 +133,7 @@ func main() {
 // The echoed command cannot contain the output marker. printf omits the LF.
 const probe = "declare -p BASH_COMPLETION_VERSINFO >/dev/null && stty size && printf %s%s pty -ok"
 
-func exercise(ctx context.Context, conn *websocket.Conn) int64 {
+func exercise(ctx context.Context, conn *websocket.Conn, outputOnly bool) int64 {
 	var pending []byte
 	var id int64
 	var audited, closed bool
@@ -160,8 +174,16 @@ func exercise(ctx context.Context, conn *websocket.Conn) int64 {
 	}
 	send := func(s string) { check(conn.Write(ctx, websocket.MessageBinary, []byte(s))) }
 	expect("$ ")
-	if id <= 0 || !audited {
-		log.Fatal("missing terminal ID or Bash audit")
+	if id <= 0 || audited == outputOnly {
+		log.Fatal("missing terminal ID or unexpected Bash audit state")
+	}
+	if outputOnly {
+		send("printf '%s%s\\n' playback -ok\r")
+		expect("playback-ok\r\n")
+		expect("$ ")
+		send("exit\r")
+		expect("")
+		return id
 	}
 	send(probe + "\r")
 	expect("22 108\r\npty-ok\r\n")

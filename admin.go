@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"log"
@@ -19,6 +20,30 @@ type initialAdmin struct {
 }
 
 var adminUsername = regexp.MustCompile(`^[\p{L}\p{N}_][\p{L}\p{N}_.@-]{0,63}$`)
+var setupCodeFormat = regexp.MustCompile(`^[A-Za-z0-9_-]{32}$`)
+var errSetupCodeIncomplete = errors.New("初始化码文件不完整，请重启 AiSSH 后重新获取")
+
+func readSetupCode(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("初始化码路径必须是普通文件")
+	}
+	if info.Size() < 32 || info.Size() > 34 {
+		return "", errSetupCodeIncomplete
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	code := strings.TrimSpace(string(b))
+	if !setupCodeFormat.MatchString(code) {
+		return "", errSetupCodeIncomplete
+	}
+	return code, nil
+}
 
 func validNewPassword(s string) bool {
 	// HTML password fields strip line breaks, so a password containing
@@ -49,7 +74,7 @@ func dockerAdmin() *initialAdmin {
 // was changed in the UI or a previous deployment used only a setup code.
 func (a *App) initAdmin(preset *initialAdmin) error {
 	path := filepath.Join(a.dir, "setup-code")
-	pw, err := a.password()
+	pw, err := a.password(context.Background())
 	if err != nil {
 		return err
 	}
@@ -69,7 +94,13 @@ func (a *App) initAdmin(preset *initialAdmin) error {
 			log.Print("已有管理员，已忽略 USER 和 PASSWORD，沿用已保存的登录信息")
 		}
 	case preset == nil:
-		if err = secureFile(path, []byte(randomID(24)+"\n")); err != nil && !os.IsExist(err) {
+		// Keep a complete, unused code across restarts. Older versions could
+		// leave a short file if first boot was interrupted during the write.
+		_, err = readSetupCode(path)
+		if os.IsNotExist(err) || errors.Is(err, errSetupCodeIncomplete) {
+			err = replacePrivateFile(path, []byte(randomID(24)+"\n"))
+		}
+		if err != nil {
 			return err
 		}
 		log.Print("首次使用，请在本机执行 aissh setup-code 获取一次性初始化码")

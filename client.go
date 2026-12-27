@@ -193,12 +193,7 @@ func login(url string) error {
 	if e = os.MkdirAll(filepath.Dir(path), 0700); e != nil {
 		return e
 	}
-	tmp := path + "." + randomID(8)
-	if e = secureFile(tmp, jsonBytes(p)); e != nil {
-		return e
-	}
-	defer os.Remove(tmp)
-	if e = os.Rename(tmp, path); e != nil {
+	if e = replacePrivateFile(path, jsonBytes(p)); e != nil {
 		return e
 	}
 	fmt.Fprintln(os.Stderr, "已验证并保存至", path)

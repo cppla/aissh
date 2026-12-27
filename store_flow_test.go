@@ -39,12 +39,12 @@ func TestRetryPreservesFirstExitAndBoundsOutput(t *testing.T) {
 	must(t, err)
 	must(t, s.retryEnds())
 	must(t, s.retryEnds())
-	finished, err := s.getEvent(u, first, true)
+	finished, err := s.getEvent(t.Context(), u, first, true)
 	must(t, err)
 	if finished.Updated != at || finished.State != "success" || finished.Code == nil || *finished.Code != 0 {
 		t.Fatalf("terminal teardown overwrote known exit: %+v", finished)
 	}
-	job, err := s.getEvent(u, second, true)
+	job, err := s.getEvent(t.Context(), u, second, true)
 	must(t, err)
 	if job.State != "failed" || job.Output != "partial output" || !strings.Contains(job.Msg, "未能保存完整输出") {
 		t.Fatal("did not preserve last available output with an explicit warning")
@@ -67,7 +67,7 @@ func TestStorePagesAfterWorkspaceRemoval(t *testing.T) {
 	for range 50 {
 		must(t, a.record(u, "task", Host{ID: "removed"}, "echo test", "success", 0))
 	}
-	first, err := a.events(u, "task", "", "", "", 0)
+	first, err := a.events(t.Context(), u, "task", "", "", "", 0)
 	must(t, err)
 	if len(first) != 50 {
 		t.Fatalf("first page has %d visible tasks, want 50", len(first))
@@ -77,7 +77,7 @@ func TestStorePagesAfterWorkspaceRemoval(t *testing.T) {
 			t.Fatalf("unexpected task at index %d: %+v", i, v)
 		}
 	}
-	second, err := a.events(u, "task", "", "", "", first[49].ID)
+	second, err := a.events(t.Context(), u, "task", "", "", "", first[49].ID)
 	must(t, err)
 	if len(second) != 1 || second[0].ID != visible[0] {
 		t.Fatalf("unexpected second page: %+v", second)

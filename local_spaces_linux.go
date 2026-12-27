@@ -58,9 +58,6 @@ func (s *localSpace) saveState(dir string, active, deleting bool) error {
 	path := filepath.Join(dir, "state.json")
 	temp := path + "." + randomID(8)
 	if err := secureFile(temp, jsonBytes(next)); err != nil {
-		if !os.IsExist(err) {
-			_ = os.Remove(temp)
-		}
 		return err
 	}
 	if err := os.Rename(temp, path); err != nil {

@@ -21,12 +21,14 @@ import (
 // Bash supplies whole accepted command lines. No keylogger: password prompts,
 // editing keystrokes and interactive applications are not treated as commands.
 func bashCommand(tag string) string {
+	// Probe assignments in a subshell. A read-only PROMPT_COMMAND must not
+	// leave a live PS0 hook after we have fallen back to output-only mode.
 	rc := `if [ -r "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
-if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0]==4 && BASH_VERSINFO[1]>=4) )) && command -v base64 >/dev/null; then
-  printf '\033]777;TAG;ready;bash\007'
-  set -o history
-  HISTCONTROL=
-  unset HISTIGNORE
+if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0]==4 && BASH_VERSINFO[1]>=4) )) &&
+   [[ -o history ]] && shopt -q promptvars &&
+   command -v base64 >/dev/null && command -v tr >/dev/null &&
+   ( [[ ! ${HISTSIZE-} =~ ^[[:space:]]*[-+]?0+[[:space:]]*$ ]] &&
+     HISTCONTROL= && unset HISTIGNORE && PS0= && PROMPT_COMMAND= ) 2>/dev/null; then
   __aissh_pre() {
     local line
     line=$(HISTTIMEFORMAT= builtin history 1)
@@ -37,8 +39,10 @@ if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0]==4 && BASH_VERSINFO[1]>=4) )) &&
     printf '\033]777;TAG;end;%s\007' "$rc"
     return "$rc"
   }
-  PS0='$(__aissh_pre)'$PS0
-  PROMPT_COMMAND="__aissh_post;$PROMPT_COMMAND"
+  if HISTCONTROL= && unset HISTIGNORE &&
+     PS0='$(__aissh_pre)'${PS0-} && PROMPT_COMMAND="__aissh_post;${PROMPT_COMMAND-}"; then
+    printf '\033]777;TAG;ready;bash\007'
+  fi
 fi
 `
 	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
@@ -270,8 +274,8 @@ func (s *streamAudit) flush() error {
 	}
 	return e
 }
-func (a *App) recording(w http.ResponseWriter, id int64) error {
-	rows, e := a.db.Query("SELECT ms,data FROM frames WHERE session=? ORDER BY id", id)
+func (a *App) recording(ctx context.Context, w http.ResponseWriter, id int64) error {
+	rows, e := a.db.QueryContext(ctx, "SELECT ms,data FROM frames WHERE session=? ORDER BY id", id)
 	if e != nil {
 		return e
 	}

@@ -263,7 +263,17 @@ def run(tmp):
     assert command(remote, "echo ssh-persist") == "ssh-persist"
     print("HTTPS, initialization, private host login and pinned SSH passed.", flush=True)
     check_tools()
-    t.check_terminal(docker("port", NAME, "8443"), tmp / "server.pem")
+    if os.environ.get("AISSH_TEST_PTY"):
+        address = docker("port", NAME, "8443")
+        t.check_terminal(address, tmp / "server.pem")
+        command("cloud", "cp ~/.bashrc ~/.bashrc.fixture")
+        try:
+            command("cloud", "printf '\\nunset PS0 PROMPT_COMMAND; set -u\\n' >> ~/.bashrc")
+            t.check_terminal(address, tmp / "server.pem")
+            command("cloud", "printf '\\nHISTSIZE=0\\n' >> ~/.bashrc")
+            t.check_terminal(address, tmp / "server.pem", output_only=True)
+        finally:
+            command("cloud", "mv ~/.bashrc.fixture ~/.bashrc")
 
     default = next(h for h in api("hosts") if h["id"] == "cloud")
     assert command("cloud", "echo default > ~/proof; id -u") == "20000"

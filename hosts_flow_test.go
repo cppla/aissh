@@ -66,7 +66,7 @@ func TestHostRenameAndCredentials(t *testing.T) {
 	if other != second || first.ID == second.ID {
 		t.Fatal("renaming affected another host")
 	}
-	events, err := s.events(Actor{Admin: true}, "host", "", "", first.ID, 0)
+	events, err := s.events(t.Context(), Actor{Admin: true}, "host", "", "", first.ID, 0)
 	must(t, err)
 	if len(events) != 2 || !strings.Contains(events[0].Detail, first.Fingerprint) ||
 		!strings.Contains(events[1].Detail, first.Fingerprint) {
@@ -99,7 +99,7 @@ func TestHostEditDuringSSHLoginKeepsNewerCredential(t *testing.T) {
 	if got.Name != h.Name || got.secret != newer {
 		t.Error("a slow SSH check overwrote the newer save")
 	}
-	events, err := s.events(Actor{Admin: true}, "host", "", "", edit.ID, 0)
+	events, err := s.events(t.Context(), Actor{Admin: true}, "host", "", "", edit.ID, 0)
 	must(t, err)
 	if len(events) != 1 {
 		t.Error("a rejected edit was recorded as successful")
@@ -119,7 +119,7 @@ func TestHostChangeAuditRollback(t *testing.T) {
 	restore := block()
 	s.call("POST", "hosts", input, "", 500)
 	restore()
-	hosts, err := s.hosts(Actor{Admin: true})
+	hosts, err := s.hosts(t.Context(), Actor{Admin: true})
 	must(t, err)
 	if len(hosts) != 0 {
 		t.Fatal("host was saved despite missing audit")
@@ -173,7 +173,7 @@ func TestWebRemovalUpdatesOnlySelectedTarget(t *testing.T) {
 	s.call("GET", "hosts", nil, only.Token, 401)
 	s.call("GET", event, nil, both.Token, 404)
 	s.call("GET", event, nil, "", 200)
-	u, err := s.tokenActor("id", both.ID)
+	u, err := s.tokenActor(t.Context(), "id", both.ID)
 	must(t, err)
 	if len(u.Hosts) != 1 || u.Hosts[0] != "cloud" {
 		t.Fatalf("unexpected targets after removing one host: %v", u.Hosts)

@@ -34,9 +34,9 @@ func newPassword(pass string) []byte {
 	salt := []byte(randomID(12))
 	return append(salt, passwordKey(pass, salt)...)
 }
-func (a *App) password() ([]byte, error) {
+func (a *App) password(ctx context.Context) ([]byte, error) {
 	var b []byte
-	err := a.db.QueryRow("SELECT v FROM settings WHERE k='password'").Scan(&b)
+	err := a.db.QueryRowContext(ctx, "SELECT v FROM settings WHERE k='password'").Scan(&b)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -141,14 +141,14 @@ func (a *App) signIn(w http.ResponseWriter, r *http.Request) error {
 	if len(in.Password) > 256 {
 		return reject()
 	}
-	pw, err := a.password()
+	pw, err := a.password(r.Context())
 	if err != nil {
 		return err
 	}
 	if pw == nil {
 		path := filepath.Join(a.dir, "setup-code")
-		b, e := os.ReadFile(path)
-		if e != nil || len(b) < 32 || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(string(b))), []byte(in.Setup)) != 1 {
+		code, e := readSetupCode(path)
+		if e != nil || subtle.ConstantTimeCompare([]byte(code), []byte(in.Setup)) != 1 {
 			return reject()
 		}
 		if !validNewPassword(in.Password) {
@@ -216,7 +216,7 @@ func (a *App) changePassword(w http.ResponseWriter, r *http.Request, u Actor) er
 	if len(a.failures[u.IP]) >= 6 {
 		return fail(429, "请一分钟后重试")
 	}
-	pw, e := a.password()
+	pw, e := a.password(r.Context())
 	if e != nil {
 		return e
 	}
@@ -244,7 +244,7 @@ func (a *App) authenticate(r *http.Request) (Actor, error) {
 		if !strings.HasPrefix(header, "Bearer ais_") {
 			return Actor{}, fail(401, "访问令牌格式错误")
 		}
-		u, err := a.tokenActor("hash", digest(strings.TrimPrefix(header, "Bearer ")))
+		u, err := a.tokenActor(r.Context(), "hash", digest(strings.TrimPrefix(header, "Bearer ")))
 		if err != nil {
 			return Actor{}, err
 		}
@@ -253,7 +253,7 @@ func (a *App) authenticate(r *http.Request) (Actor, error) {
 		if src := r.Header.Get("X-AiSSH-Client"); src == "CLI" || src == "MCP" {
 			u.Source = src
 		}
-		if _, err = a.db.Exec("UPDATE tokens SET used=? WHERE id=? AND used<?", now(), u.ID, now()-30000); err != nil {
+		if _, err = a.db.ExecContext(r.Context(), "UPDATE tokens SET used=? WHERE id=? AND used<?", now(), u.ID, now()-30000); err != nil {
 			return Actor{}, err
 		}
 		return u, nil
@@ -274,10 +274,10 @@ func (a *App) authenticate(r *http.Request) (Actor, error) {
 }
 
 // col is selected by the server only. Token names are display labels, never identities.
-func (a *App) tokenActor(col, s string) (Actor, error) {
+func (a *App) tokenActor(ctx context.Context, col, s string) (Actor, error) {
 	var u Actor
 	var hosts string
-	err := a.db.QueryRow("SELECT id,name,hosts,auto FROM tokens WHERE "+col+"=? AND expires>? AND revoked=0", s, now()).Scan(&u.ID, &u.Name, &hosts, &u.Auto)
+	err := a.db.QueryRowContext(ctx, "SELECT id,name,hosts,auto FROM tokens WHERE "+col+"=? AND expires>? AND revoked=0", s, now()).Scan(&u.ID, &u.Name, &hosts, &u.Auto)
 	if errors.Is(err, sql.ErrNoRows) {
 		return u, fail(401, "令牌无效、已过期或已撤销")
 	}
@@ -389,7 +389,7 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 		return reply(w, map[string]bool{"ok": true})
 	default:
 		list := []tokenInfo{}
-		rows, e := a.db.Query("SELECT id,name,hosts,auto,created,expires,used,revoked FROM tokens ORDER BY created DESC")
+		rows, e := a.db.QueryContext(r.Context(), "SELECT id,name,hosts,auto,created,expires,used,revoked FROM tokens ORDER BY created DESC")
 		if e != nil {
 			return e
 		}

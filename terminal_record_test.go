@@ -29,12 +29,12 @@ func TestTerminalCommandAuditSequence(t *testing.T) {
 	if len(out) != 0 || !a.tracked || a.current != 0 {
 		t.Fatalf("unexpected stream state: output %q, tracked %v, active %d", out, a.tracked, a.current)
 	}
-	session, err := s.getEvent(u, id, false)
+	session, err := s.getEvent(t.Context(), u, id, false)
 	must(t, err)
 	if strings.Count(session.Detail, "Bash") != 1 {
 		t.Fatalf("duplicate or missing shell annotation: %q", session.Detail)
 	}
-	commands, err := s.events(u, "command", "", "", "", 0)
+	commands, err := s.events(t.Context(), u, "command", "", "", "", 0)
 	must(t, err)
 	if len(commands) != 2 {
 		t.Fatalf("expected two commands, got %+v", commands)
@@ -76,7 +76,7 @@ func TestLongBashHistoryAcrossPackets(t *testing.T) {
 			if live.String() != "okonetwo" || string(a.frame) != live.String() {
 				t.Fatalf("marker appeared in terminal or replay, command %d, chunk %d, output %d", size, split, live.Len())
 			}
-			events, err := s.events(u, "command", "", "", "", 0)
+			events, err := s.events(t.Context(), u, "command", "", "", "", 0)
 			must(t, err)
 			if len(events) != 2 || events[0].Detail != "pwd" || events[0].State != "success" ||
 				events[1].Code == nil || *events[1].Code != 7 || events[1].Parent != 42 {

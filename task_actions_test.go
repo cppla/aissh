@@ -67,7 +67,7 @@ func TestTaskDecisionRollback(t *testing.T) {
 		s.jobs.Wait()
 		checkPending := func() {
 			t.Helper()
-			got, err := s.getEvent(Actor{Admin: true}, task.ID, false)
+			got, err := s.getEvent(t.Context(), Actor{Admin: true}, task.ID, false)
 			must(t, err)
 			if got.State != "pending" || calls.Load() != 0 || count() != previous {
 				t.Errorf("%s left state=%s, logins=%d, decisions=%d after rollback", action, got.State, calls.Load(), count()-previous)
@@ -112,7 +112,7 @@ func TestQueuedCancelRollback(t *testing.T) {
 		restore()
 	}()
 	s.jobs.Wait()
-	got, err := s.getEvent(Actor{Admin: true}, task.ID, true)
+	got, err := s.getEvent(t.Context(), Actor{Admin: true}, task.ID, true)
 	must(t, err)
 	if calls.Load() != 1 || got.Output != "fixture-output\n" {
 		t.Fatalf("failed cancellation stopped a queued task: state=%s, logins=%d", got.State, calls.Load())

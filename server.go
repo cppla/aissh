@@ -72,6 +72,13 @@ func writeError(w http.ResponseWriter, e error) {
 	_ = reply(w, map[string]string{"error": ae.msg})
 }
 
+func requestError(w http.ResponseWriter, r *http.Request, err error) {
+	// A canceled database read has no client waiting for an error response.
+	if err != nil && !errors.Is(err, r.Context().Err()) {
+		writeError(w, err)
+	}
+}
+
 type endpoint func(http.ResponseWriter, *http.Request, Actor) error
 
 func (a *App) wrap(admin bool, fn endpoint) http.HandlerFunc {
@@ -83,17 +90,15 @@ func (a *App) wrap(admin bool, fn endpoint) http.HandlerFunc {
 		if e == nil {
 			e = fn(w, r, u)
 		}
-		if e != nil {
-			writeError(w, e)
-		}
+		requestError(w, r, e)
 	}
 }
 func (a *App) router() http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("GET /api/session", func(w http.ResponseWriter, r *http.Request) {
-		p, e := a.password()
+		p, e := a.password(r.Context())
 		if e != nil {
-			writeError(w, e)
+			requestError(w, r, e)
 			return
 		}
 		u, _ := a.authenticate(r)
@@ -104,9 +109,7 @@ func (a *App) router() http.Handler {
 		_ = reply(w, result)
 	})
 	m.HandleFunc("POST /api/login", func(w http.ResponseWriter, r *http.Request) {
-		if e := a.signIn(w, r); e != nil {
-			writeError(w, e)
-		}
+		requestError(w, r, a.signIn(w, r))
 	})
 	admin := func(path string, fn endpoint) { m.HandleFunc(path, a.wrap(true, fn)) }
 	authenticated := func(path string, fn endpoint) { m.HandleFunc(path, a.wrap(false, fn)) }
@@ -116,7 +119,7 @@ func (a *App) router() http.Handler {
 	admin("POST /api/tokens", a.tokens)
 	admin("DELETE /api/tokens/{id}", a.tokens)
 	authenticated("GET /api/hosts", func(w http.ResponseWriter, r *http.Request, u Actor) error {
-		h, e := a.hosts(u)
+		h, e := a.hosts(r.Context(), u)
 		if e != nil {
 			return e
 		}
@@ -146,7 +149,7 @@ func (a *App) router() http.Handler {
 				return fail(400, "无效的分页位置")
 			}
 		}
-		events, e := a.events(u, kind, q.Get("q"), q.Get("state"), q.Get("target"), before)
+		events, e := a.events(r.Context(), u, kind, q.Get("q"), q.Get("state"), q.Get("target"), before)
 		if e != nil {
 			return e
 		}
@@ -160,7 +163,7 @@ func (a *App) router() http.Handler {
 		if err != nil {
 			return err
 		}
-		v, e := a.getEvent(u, id, true)
+		v, e := a.getEvent(r.Context(), u, id, true)
 		if e != nil {
 			return e
 		}
@@ -179,13 +182,13 @@ func (a *App) router() http.Handler {
 		if err != nil {
 			return err
 		}
-		return a.recording(w, id)
+		return a.recording(r.Context(), w, id)
 	})
 	admin("GET /api/counts", func(w http.ResponseWriter, r *http.Request, u Actor) error {
 		var pending, running int
 		// Restrict the index range before aggregating. Every open browser
 		// polls this endpoint, even when all historical tasks are complete.
-		e := a.db.QueryRow(`SELECT count(*) FILTER(WHERE state='pending'), count(*) FILTER(WHERE state!='pending')
+		e := a.db.QueryRowContext(r.Context(), `SELECT count(*) FILTER(WHERE state='pending'), count(*) FILTER(WHERE state!='pending')
 			FROM events WHERE kind='task' AND state IN ('pending','queued','running','canceling')`).Scan(&pending, &running)
 		if e != nil {
 			return e
@@ -203,7 +206,7 @@ func (a *App) router() http.Handler {
 					return fail(400, "无效的记录编号")
 				}
 			}
-			rows, err := a.db.Query("SELECT id,updated,state,code FROM events WHERE id IN (SELECT value FROM json_each(?))", string(jsonBytes(ids)))
+			rows, err := a.db.QueryContext(r.Context(), "SELECT id,updated,state,code FROM events WHERE id IN (SELECT value FROM json_each(?))", string(jsonBytes(ids)))
 			if err != nil {
 				return err
 			}
@@ -445,10 +448,10 @@ func main() {
 		if _, err := os.Stat("/run/aissh/standalone"); err == nil {
 			dir = "/config/data"
 		}
-		var b []byte
-		if b, e = os.ReadFile(filepath.Join(dir, "setup-code")); e == nil {
-			fmt.Print(string(b))
-		} else {
+		var code string
+		if code, e = readSetupCode(filepath.Join(dir, "setup-code")); e == nil {
+			fmt.Println(code)
+		} else if os.IsNotExist(e) {
 			e = errors.New("尚未启动服务或初始化已完成")
 		}
 	default:
@@ -463,6 +466,7 @@ func main() {
 // Export matching events in bounded pages so slow downloads do not lock SQLite.
 // Credentials, pending command bodies and binary recordings are excluded.
 func (a *App) exportLogs(w http.ResponseWriter, r *http.Request, u Actor) error {
+	ctx := r.Context()
 	q := r.URL.Query()
 	// Record the request before sending any bytes. Its ID also bounds the
 	// snapshot so the download never includes its own audit entry.
@@ -471,12 +475,21 @@ func (a *App) exportLogs(w http.ResponseWriter, r *http.Request, u Actor) error 
 		return err
 	}
 	state := "failed"
-	defer func() { a.finish(id, state, "", nil, nil) }()
+	defer func() {
+		// The audit write must survive a disconnected downloader.
+		if state != "success" && ctx.Err() != nil {
+			state = "interrupted"
+		}
+		a.finish(id, state, "", nil, nil)
+	}()
 	before := id
 	enc := json.NewEncoder(w)
 	for {
-		rows, e := a.events(u, q.Get("kind"), q.Get("q"), q.Get("state"), q.Get("target"), before)
+		rows, e := a.events(ctx, u, q.Get("kind"), q.Get("q"), q.Get("state"), q.Get("target"), before)
 		if e != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if before == id {
 				return e
 			}
@@ -489,7 +502,11 @@ func (a *App) exportLogs(w http.ResponseWriter, r *http.Request, u Actor) error 
 			w.Header().Set("Content-Disposition", "attachment; filename=aissh-"+time.Now().UTC().Format("20060102-150405")+".jsonl")
 		}
 		for _, v := range rows {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if e = enc.Encode(v); e != nil {
+				state = "interrupted"
 				panic(http.ErrAbortHandler)
 			}
 		}
@@ -497,6 +514,14 @@ func (a *App) exportLogs(w http.ResponseWriter, r *http.Request, u Actor) error 
 			break
 		}
 		before = rows[len(rows)-1].ID
+	}
+	// The final lines may still be in net/http's buffer.
+	if err := http.NewResponseController(w).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		state = "interrupted"
+		panic(http.ErrAbortHandler)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	state = "success"
 	return nil

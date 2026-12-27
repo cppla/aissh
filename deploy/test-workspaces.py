@@ -67,12 +67,13 @@ def command(target, script, token=None):
     raise TimeoutError("SSH task did not finish")
 
 
-def check_terminal(address, *certificate):
+def check_terminal(address, *certificate, output_only=False):
     # Optional for Docker hosts without a Go toolchain. The test client
     # requires a loopback fixture and never uses a saved login profile.
     program = os.environ.get("AISSH_TEST_PTY")
     if program:
-        subprocess.run([program, address, *certificate], input=PASSWORD, text=True,
+        options = ["-output-only"] if output_only else []
+        subprocess.run([program, *options, address, *certificate], input=PASSWORD, text=True,
                        check=True, timeout=35)
 
 

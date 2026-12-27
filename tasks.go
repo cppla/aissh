@@ -67,7 +67,7 @@ func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
 	unlock := lockUntilReply(&a.tasksMu)
 	defer unlock()
 	if !u.Admin {
-		grant, e := a.tokenActor("id", u.ID)
+		grant, e := a.tokenActor(r.Context(), "id", u.ID)
 		if e != nil {
 			return e
 		}
@@ -84,7 +84,7 @@ func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
 		var id int64
 		e := a.db.QueryRow("SELECT id FROM events WHERE owner=? AND nonce=?", u.ID, nonce).Scan(&id)
 		if e == nil {
-			v, err := a.getEvent(u, id, false)
+			v, err := a.getEvent(r.Context(), u, id, false)
 			if err != nil {
 				return err
 			}
@@ -224,7 +224,7 @@ func (a *App) taskAction(w http.ResponseWriter, r *http.Request, u Actor) error 
 	action := r.PathValue("action")
 	unlock := lockUntilReply(&a.tasksMu)
 	defer unlock()
-	v, e := a.getEvent(u, id, false)
+	v, e := a.getEvent(r.Context(), u, id, false)
 	if e != nil {
 		return e
 	}
@@ -245,7 +245,7 @@ func (a *App) taskAction(w http.ResponseWriter, r *http.Request, u Actor) error 
 		if v.State != "pending" {
 			return fail(409, "此任务已处理")
 		}
-		agent, err := a.tokenActor("id", v.Owner)
+		agent, err := a.tokenActor(r.Context(), "id", v.Owner)
 		if err != nil || !agent.allows(v.Target) {
 			return fail(409, "原令牌已失效，请拒绝该任务")
 		}
@@ -300,7 +300,7 @@ func (a *App) taskAction(w http.ResponseWriter, r *http.Request, u Actor) error 
 	} else if stop != nil {
 		stop()
 	}
-	v, e = a.getEvent(u, id, false)
+	v, e = a.getEvent(r.Context(), u, id, false)
 	if e != nil {
 		return e
 	}
@@ -390,7 +390,7 @@ func (a *App) run(parent context.Context, v Event) {
 	}
 	u := Actor{ID: v.Owner, Name: v.Actor, Source: v.Source, IP: v.IP, Admin: v.Owner == "admin"}
 	if !u.Admin {
-		token, e := a.tokenActor("id", u.ID)
+		token, e := a.tokenActor(ctx, "id", u.ID)
 		if e != nil || !token.allows(v.Target) {
 			result(fail(403, "授权失效"))
 			return
@@ -442,7 +442,7 @@ func (a *App) run(parent context.Context, v Event) {
 	}
 	// Recheck after dialing: a grant can be revoked while connecting.
 	if !u.Admin {
-		token, err := a.tokenActor("id", u.ID)
+		token, err := a.tokenActor(ctx, "id", u.ID)
 		if err != nil || !token.allows(v.Target) {
 			result(fail(403, "授权已失效"))
 			return

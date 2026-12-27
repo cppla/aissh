@@ -10,6 +10,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -18,6 +21,62 @@ import (
 	"github.com/coder/websocket"
 	"golang.org/x/crypto/ssh"
 )
+
+func TestBashAuditStartup(t *testing.T) {
+	if err := exec.Command("bash", "-c", "(( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) ))").Run(); err != nil {
+		t.Skip("requires a Bash with PS0, also tested in the Debian image")
+	}
+	for _, tc := range []struct {
+		name, rc string
+		tracked  bool
+	}{
+		{"default", "", true},
+		{"nounset", "unset PS0 PROMPT_COMMAND; set -u", true},
+		{"prompt-array", "PROMPT_COMMAND=('true' 'true')", true},
+		{"empty-history", "HISTSIZE=0", false},
+		{"zero-padded-history", "HISTSIZE=00", false},
+		{"readonly-command", "readonly PROMPT_COMMAND=true", false},
+		{"readonly-ps0", "readonly PS0=''", false},
+		{"readonly-controls", "readonly HISTCONTROL=ignoreboth", false},
+		{"history-off", "set +o history", false},
+		{"literal-prompt", "shopt -u promptvars", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			must(t, os.WriteFile(filepath.Join(home, ".bashrc"), []byte("unset HISTFILE\n"+tc.rc+"\n"), 0600))
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "bash", "-c", bashCommand("fixture"))
+			cmd.Env = []string{"HOME=" + home, "SHELL=/bin/bash", "TERM=dumb", "PATH=" + os.Getenv("PATH"), "LC_ALL=C"}
+			cmd.Stdin = strings.NewReader("printf '%s%s' ready ok\nfalse\nexit 0\n")
+			out, err := cmd.CombinedOutput()
+			must(t, err)
+			data := string(out)
+			const prefix = "\x1b]777;fixture;"
+			ready := strings.Contains(data, prefix+"ready;bash\a")
+			if !strings.Contains(data, "readyok") || strings.Contains(data, "unbound variable") || strings.Contains(data, "readonly variable") {
+				t.Fatalf("shell startup failed: %q", data)
+			}
+			if !tc.tracked {
+				if strings.Contains(data, prefix) {
+					t.Fatalf("output-only shell emitted audit markers: %q", data)
+				}
+				return
+			}
+			markers := regexp.MustCompile(regexp.QuoteMeta(prefix)+"start;([^\a]*)\a").FindAllStringSubmatch(data, -1)
+			if !ready || len(markers) != 3 || !strings.Contains(data, prefix+"end;1\a") {
+				t.Fatalf("missing audit status, commands or exit code: %q", data)
+			}
+			for i, want := range []string{"printf '%s%s' ready ok", "false", "exit 0"} {
+				line, err := base64.StdEncoding.DecodeString(markers[i][1])
+				must(t, err)
+				if got := historyLine.ReplaceAllString(string(line), ""); got != want {
+					t.Errorf("command %d: got %q, want %q", i, got, want)
+				}
+			}
+		})
+	}
+}
 
 func TestCloudShellPromptBoundary(t *testing.T) {
 	s := testServer(t)
@@ -131,7 +190,7 @@ func TestTerminalSSHExitAudit(t *testing.T) {
 				t.Fatalf("unexpected PTY content %q", output)
 			}
 			for _, kind := range []string{"command", "terminal"} {
-				events, err := s.events(Actor{Admin: true}, kind, "", "", "", 0)
+				events, err := s.events(t.Context(), Actor{Admin: true}, kind, "", "", "", 0)
 				must(t, err)
 				if len(events) != 1 {
 					t.Fatalf("expected one %s event, got %d", kind, len(events))
@@ -202,7 +261,7 @@ func TestBrowserDisconnectDuringSSHHandshake(t *testing.T) {
 				want = "canceled"
 			}
 			for _, kind := range []string{"ssh", "terminal"} {
-				rows, err := s.events(Actor{Admin: true}, kind, "", "", "", 0)
+				rows, err := s.events(t.Context(), Actor{Admin: true}, kind, "", "", "", 0)
 				must(t, err)
 				if len(rows) != 1 || rows[0].State != want || rows[0].Code != nil {
 					t.Fatalf("%s during connect, want %s, got %+v", kind, want, rows)
@@ -247,7 +306,7 @@ func TestBrowserDisconnectAudit(t *testing.T) {
 				must(t, conn.CloseNow())
 			}
 			s.jobs.Wait()
-			events, err := s.events(Actor{Admin: true}, "terminal", "", "", "", 0)
+			events, err := s.events(t.Context(), Actor{Admin: true}, "terminal", "", "", "", 0)
 			must(t, err)
 			if len(events) != 1 || events[0].State != expected {
 				t.Fatalf("expected %s for normal=%t, got %+v", expected, deliberate, events)

@@ -346,7 +346,7 @@ func TestRecordingMarkersAndExport(t *testing.T) {
 	if string(output) != "ABC" {
 		t.Fatal("unexpected marker in PTY")
 	}
-	commands, e := s.events(u, "command", "", "", "", 0)
+	commands, e := s.events(t.Context(), u, "command", "", "", "", 0)
 	must(t, e)
 	if len(commands) != 1 || commands[0].Detail != "echo audit" || commands[0].Code == nil || *commands[0].Code != 0 {
 		t.Fatal("command tracking")
@@ -370,7 +370,7 @@ func TestRestartDoesNotRepeat(t *testing.T) {
 	a, e = newApp(dir, "")
 	must(t, e)
 	defer a.db.Close()
-	v, e := a.getEvent(Actor{Admin: true}, id, false)
+	v, e := a.getEvent(t.Context(), Actor{Admin: true}, id, false)
 	must(t, e)
 	if v.State != "interrupted" {
 		t.Fatal("unsafe restart behavior")

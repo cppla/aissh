@@ -178,12 +178,12 @@ func (a *App) hostSnapshot(id string) (Host, []byte, error) {
 	e = json.Unmarshal(plain, &h.secret)
 	return h, sec, e
 }
-func (a *App) hosts(u Actor) ([]Host, error) {
+func (a *App) hosts(ctx context.Context, u Actor) ([]Host, error) {
 	list := []Host{}
 	if a.cloud != nil && u.allows("cloud") {
 		list = append(list, *a.cloud)
 	}
-	rows, e := a.db.Query("SELECT public FROM hosts ORDER BY name")
+	rows, e := a.db.QueryContext(ctx, "SELECT public FROM hosts ORDER BY name")
 	if e != nil {
 		return nil, e
 	}

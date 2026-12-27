@@ -155,7 +155,7 @@ func TestWorkspaceLifecycleAndGrants(t *testing.T) {
 	if len(allowed) != 1 || allowed[0].ID != j.ID {
 		t.Fatal("incorrect scope after target deletion")
 	}
-	events, err := s.events(Actor{Admin: true}, "workspace", "", "success", h.ID, 0)
+	events, err := s.events(t.Context(), Actor{Admin: true}, "workspace", "", "success", h.ID, 0)
 	must(t, err)
 	if len(events) != 6 || !strings.Contains(events[0].Detail, "删除") {
 		t.Fatal("lifecycle audit missing")
@@ -203,7 +203,7 @@ func TestExpiredCloudCleanupRetry(t *testing.T) {
 	if _, err = s.workspaceHost(h.ID); err == nil {
 		t.Fatal("expired workspace remains")
 	}
-	events, err := s.events(Actor{Admin: true}, "workspace", "", "success", h.ID, 0)
+	events, err := s.events(t.Context(), Actor{Admin: true}, "workspace", "", "success", h.ID, 0)
 	must(t, err)
 	if len(events) != 2 || events[0].Owner != "system" || !strings.Contains(events[0].Detail, "到期") {
 		t.Fatal("missing automatic expiry audit")
@@ -235,7 +235,7 @@ func TestAutoCleanupSurvivesMissingAuditWrite(t *testing.T) {
 	if saved.Workspace.State != "deleting" {
 		t.Fatal("failed audit lost the deletion intent")
 	}
-	u, err := s.tokenActor("id", g.ID)
+	u, err := s.tokenActor(t.Context(), "id", g.ID)
 	must(t, err)
 	if !slices.Equal(u.Hosts, []string{keep.ID}) {
 		t.Fatalf("expired grant persisted or other grant removed: %v", u.Hosts)
@@ -245,7 +245,7 @@ func TestAutoCleanupSurvivesMissingAuditWrite(t *testing.T) {
 	restarted.manager, restarted.channels = f, f.root
 	must(t, restarted.reconcile(t.Context()))
 	must(t, restarted.reconcile(t.Context()))
-	spaces, err := restarted.workspaceHosts()
+	spaces, err := restarted.workspaceHosts(t.Context())
 	must(t, err)
 	if len(spaces) != 1 || spaces[0].ID != keep.ID {
 		t.Fatal("cleanup was not completed after restart")
@@ -289,7 +289,7 @@ func TestWorkspaceExpiresWhileManagerBusy(t *testing.T) {
 				} else {
 					must(t, s.reconcile(t.Context()))
 				}
-				list, err := s.workspaceHosts()
+				list, err := s.workspaceHosts(t.Context())
 				must(t, err)
 				if len(list) != 0 || f.states[h.ID] != "" {
 					t.Fatal("workspace expired during manager call but stayed active")
@@ -397,7 +397,7 @@ func TestWorkspaceValidationAndRollback(t *testing.T) {
 	s.call("POST", "workspaces", in, "", 503)
 	f.offline = false
 	must(t, s.reconcile(context.Background()))
-	list, err := s.workspaceHosts()
+	list, err := s.workspaceHosts(t.Context())
 	must(t, err)
 	if len(list) != 0 {
 		t.Fatal("failed creation left orphan record")

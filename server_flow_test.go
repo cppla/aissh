@@ -181,6 +181,101 @@ func TestServerExportInterrupted(t *testing.T) {
 	_ = s.exportLogs(w, httptest.NewRequest("GET", "/api/export", nil), u)
 }
 
+func TestAbandonedBrowserReadsReleaseDatabaseQueue(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	s.cloud = &Host{ID: "cloud", Name: "CloudShell"}
+	g := s.grant("cloud", false)
+	// Hold SQLite's only connection. Canceled requests must finish without
+	// waiting for that connection or executing another stale search later.
+	conn, err := s.db.Conn(t.Context())
+	must(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	paths := []string{"session", "tasks/1", "events?q=old", "tasks?q=old", "counts", "recordings/1", "events/1", "hosts", "tokens", "workspaces"}
+	waiting := s.db.Stats().WaitCount
+	done := make(chan struct{}, len(paths))
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		conn.Close()
+		wg.Wait()
+	}()
+	for _, path := range paths {
+		r := httptest.NewRequestWithContext(ctx, "GET", "http://localhost/api/"+path, nil)
+		if path == "tasks/1" {
+			r.Header.Set("Authorization", "Bearer "+g.Token)
+		} else {
+			r.AddCookie(s.cookie)
+		}
+		wg.Go(func() {
+			w := httptest.NewRecorder()
+			s.handler.ServeHTTP(w, r)
+			if w.Body.Len() != 0 {
+				t.Errorf("abandoned %s wrote a response", path)
+			}
+			done <- struct{}{}
+		})
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for s.db.Stats().WaitCount-waiting < int64(len(paths)) {
+		if time.Now().After(deadline) {
+			t.Fatal("browser requests did not enter the database queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	for range paths {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("an abandoned read still waits for the database")
+		}
+	}
+}
+
+func TestBrowserStopsExport(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	for range 51 {
+		must(t, s.record(Actor{Admin: true}, "login", Host{}, "fixture", "success", 0))
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, "GET", "http://localhost/api/export", nil)
+	req.AddCookie(s.cookie)
+	w := httptest.NewRecorder()
+	s.handler.ServeHTTP(checkingResponseWriter{w, cancel}, req)
+	if n := bytes.Count(w.Body.Bytes(), []byte("\n")); n != 1 {
+		t.Errorf("export kept streaming after browser disconnected (%d lines)", n)
+	}
+	var state string
+	must(t, s.db.QueryRow("SELECT state FROM events WHERE kind='access' AND detail='导出审计记录'").Scan(&state))
+	if state != "interrupted" {
+		t.Fatalf("abandoned download recorded as %s", state)
+	}
+}
+
+type disconnectedExport struct{ http.ResponseWriter }
+
+func (disconnectedExport) FlushError() error { return io.ErrClosedPipe }
+
+func TestServerExportFlushError(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	w := httptest.NewRecorder()
+	defer func() {
+		if recover() != http.ErrAbortHandler {
+			t.Fatal("expected the download to be aborted on a flush error")
+		}
+		var state string
+		must(t, s.db.QueryRow("SELECT state FROM events WHERE kind='access'").Scan(&state))
+		if state != "interrupted" {
+			t.Fatalf("interrupted export recorded as %s", state)
+		}
+	}()
+	_ = s.exportLogs(disconnectedExport{w}, httptest.NewRequest("GET", "/api/export", nil), Actor{Admin: true})
+}
+
 func TestServerEmbeddedWeb(t *testing.T) {
 	handler := (&App{}).router()
 	for _, name := range []string{"index.html", "app.js", "term.js", "style.css", "vendor/icons.js", "vendor/xterm.js"} {

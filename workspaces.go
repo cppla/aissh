@@ -86,9 +86,9 @@ func (h *Host) workspaceIdentity(root string) error {
 	return h.readIdentity(dir)
 }
 
-func (a *App) workspaceHosts() ([]Host, error) {
+func (a *App) workspaceHosts(ctx context.Context) ([]Host, error) {
 	list := []Host{}
-	rows, err := a.db.Query("SELECT public FROM hosts WHERE id GLOB 'cs-*' AND length(id)=27 ORDER BY name")
+	rows, err := a.db.QueryContext(ctx, "SELECT public FROM hosts WHERE id GLOB 'cs-*' AND length(id)=27 ORDER BY name")
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +137,7 @@ func (a *App) state(h Host, state string) error {
 }
 
 func (a *App) listWorkspaces(w http.ResponseWriter, r *http.Request, u Actor) error {
-	list, err := a.workspaceHosts()
+	list, err := a.workspaceHosts(r.Context())
 	if err != nil {
 		return err
 	}
@@ -157,7 +157,7 @@ func (a *App) createWorkspace(w http.ResponseWriter, r *http.Request, u Actor) e
 	if err := r.Context().Err(); err != nil {
 		return err
 	}
-	list, err := a.workspaceHosts()
+	list, err := a.workspaceHosts(r.Context())
 	if err != nil {
 		return err
 	}
@@ -446,7 +446,7 @@ func (a *App) cleanupIfDue(ctx context.Context, h Host) bool {
 func (a *App) reconcile(ctx context.Context) error {
 	a.workspaceMu.Lock()
 	defer a.workspaceMu.Unlock()
-	list, err := a.workspaceHosts()
+	list, err := a.workspaceHosts(ctx)
 	if err != nil || len(list) == 0 {
 		return err
 	}

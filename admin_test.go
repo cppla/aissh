@@ -70,7 +70,7 @@ func TestDockerAdminAuthentication(t *testing.T) {
 			s.call("POST", "login", object{"username": "root", "password": password}, "", 401)
 			s.call("POST", "login", object{"username": "root", "password": changed}, "", 200)
 		}
-		pw, err := s.password()
+		pw, err := s.password(t.Context())
 		must(t, err)
 		if !validPassword(pw, changed) {
 			t.Fatal("replaced saved password")
@@ -127,6 +127,56 @@ func TestDockerAdminEnvironmentPresence(t *testing.T) {
 	}
 	restarted := testAdminServer(t, dir, dockerAdmin())
 	restarted.call("POST", "login", object{"setup": strings.TrimSpace(string(code)), "password": randomID(18)}, "", 200)
+}
+
+func TestInterruptedSetupCodeWriteCanRecover(t *testing.T) {
+	for name, interrupted := range map[string]string{"empty": "", "partial": "partial", "invalid": strings.Repeat("!", 32)} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "setup-code")
+			first := testAdminServer(t, dir, nil)
+			must(t, first.db.Close())
+			must(t, os.WriteFile(path, []byte(interrupted), 0600))
+			recovered := testAdminServer(t, dir, nil)
+			b, err := os.ReadFile(path)
+			must(t, err)
+			if len(strings.TrimSpace(string(b))) != 32 {
+				t.Fatal("restart left the incomplete setup code in place")
+			}
+			info, err := os.Stat(path)
+			must(t, err)
+			if info.Mode().Perm() != 0600 {
+				t.Fatal("wrong setup file mode")
+			}
+			must(t, recovered.db.Close())
+			// A complete code must survive another restart until it is used.
+			next := testAdminServer(t, dir, nil)
+			pass := randomID(18)
+			next.call("POST", "login", object{"setup": strings.TrimSpace(string(b)), "password": pass}, "", 200)
+			must(t, next.db.Close())
+			must(t, os.WriteFile(path, []byte(interrupted), 0600))
+			claimed := testAdminServer(t, dir, nil)
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatal("claimed instance unexpectedly has a setup code")
+			}
+			claimed.call("POST", "login", object{"password": pass}, "", 200)
+		})
+	}
+}
+
+func TestSetupPathIsNotOverwrittenOnReadError(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "setup-code")
+	must(t, os.Mkdir(path, 0700))
+	if app, err := newApp(dir, ""); err == nil {
+		app.db.Close()
+		t.Fatal("unexpectedly accepted directory as setup code")
+	}
+	if info, err := os.Stat(path); err != nil || !info.IsDir() {
+		t.Fatal("unexpectedly replaced the setup directory")
+	}
+	must(t, os.Remove(path))
+	testAdminServer(t, dir, nil).setup()
 }
 
 func TestDockerAdminSetupCompatibility(t *testing.T) {

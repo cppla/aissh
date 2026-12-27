@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -114,7 +115,25 @@ func secureFile(path string, data []byte) error {
 	if e := f.Close(); err == nil {
 		err = e
 	}
+	if err != nil {
+		// O_EXCL succeeded, so this is our incomplete file.
+		_ = os.Remove(path)
+	}
 	return err
+}
+
+// Publish only after the complete file has reached storage. The temporary
+// file shares its parent's filesystem so the rename is atomic.
+func replacePrivateFile(path string, data []byte) error {
+	tmp := path + "." + randomID(8)
+	if err := secureFile(tmp, data); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return syncDir(filepath.Dir(path))
 }
 
 func newApp(dir, origin string) (app *App, err error) {
@@ -364,18 +383,18 @@ func (a *App) retryEnds() error {
 	return first
 }
 
-func (a *App) getEvent(u Actor, id int64, output bool) (Event, error) {
+func (a *App) getEvent(ctx context.Context, u Actor, id int64, output bool) (Event, error) {
 	// Read state and content from the same snapshot. A concurrent decision
 	// can clear the pending command or replace partial output at any time.
 	var v Event
 	var err error
 	var result, pending []byte
 	if output {
-		v, err = readEvent(a.db.QueryRow("SELECT "+fields+`,result,
+		v, err = readEvent(a.db.QueryRowContext(ctx, "SELECT "+fields+`,result,
 			CASE WHEN ? AND kind='task' AND state='pending' THEN secret END
 			FROM events WHERE id=?`, u.Admin, id), &result, &pending)
 	} else {
-		v, err = readEvent(a.db.QueryRow("SELECT "+fields+" FROM events WHERE id=?", id))
+		v, err = readEvent(a.db.QueryRowContext(ctx, "SELECT "+fields+" FROM events WHERE id=?", id))
 	}
 	if err == sql.ErrNoRows || err == nil && !u.Admin && (v.Owner != u.ID || v.Kind != "task" || !u.allows(v.Target)) {
 		return Event{}, fail(404, "找不到记录")
@@ -402,7 +421,7 @@ func (a *App) getEvent(u Actor, id int64, output bool) (Event, error) {
 	}
 	return v, nil
 }
-func (a *App) events(u Actor, kind, q, state, target string, before int64) ([]Event, error) {
+func (a *App) events(ctx context.Context, u Actor, kind, q, state, target string, before int64) ([]Event, error) {
 	query := "SELECT " + fields + " FROM events WHERE 1=1"
 	args := []any{}
 	add := func(s string, x any) { query += " AND " + s; args = append(args, x) }
@@ -437,7 +456,7 @@ func (a *App) events(u Actor, kind, q, state, target string, before int64) ([]Ev
 			add("instr(lower("+text+"),lower(?))>0", q)
 		}
 	}
-	rows, err := a.db.Query(query+" ORDER BY id DESC LIMIT 50", args...)
+	rows, err := a.db.QueryContext(ctx, query+" ORDER BY id DESC LIMIT 50", args...)
 	if err != nil {
 		return nil, err
 	}

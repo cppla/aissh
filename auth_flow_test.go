@@ -29,7 +29,7 @@ func TestAuthFlowSetupRetry(t *testing.T) {
 	restore := blockAuthAudit(t, s)
 	s.call("POST", "login", input, "", 500)
 	restore()
-	pw, err := s.password()
+	pw, err := s.password(t.Context())
 	must(t, err)
 	if pw != nil || s.cookie != nil {
 		t.Fatal("failed setup persisted a password or created a session")

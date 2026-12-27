@@ -128,7 +128,7 @@ func TestWithdrawnGrantReleasesQueueButKeepsRunningJob(t *testing.T) {
 			resume()
 			s.jobs.Wait()
 			read := func(id int64) Event {
-				v, err := s.getEvent(Actor{Admin: true}, id, true)
+				v, err := s.getEvent(t.Context(), Actor{Admin: true}, id, true)
 				must(t, err)
 				return v
 			}
@@ -173,7 +173,7 @@ func TestRunningWorkerRetriesProgressWithoutStoppingSSH(t *testing.T) {
 	must(t, json.Unmarshal(s.call("POST", "tasks", TaskSpec{Target: "cloud", Command: "stream", Timeout: 30}, "", 200), &task))
 	read := func() Event {
 		t.Helper()
-		v, err := s.getEvent(Actor{Admin: true}, task.ID, true)
+		v, err := s.getEvent(t.Context(), Actor{Admin: true}, task.ID, true)
 		must(t, err)
 		return v
 	}
@@ -223,7 +223,7 @@ func TestCompletedWorkerRetriesStorageWithoutRerunningSSH(t *testing.T) {
 	s.jobs.Wait()
 	read := func() Event {
 		t.Helper()
-		row, err := s.getEvent(Actor{Admin: true}, v.ID, true)
+		row, err := s.getEvent(t.Context(), Actor{Admin: true}, v.ID, true)
 		must(t, err)
 		return row
 	}
@@ -258,7 +258,7 @@ func TestWorkerCancelBeforeFinalWrite(t *testing.T) {
 	must(t, err)
 	_, err = s.db.Exec("UPDATE events SET timeout=30, secret=? WHERE id=?", s.seal(fmt.Sprint("task:", id), []byte("fixture")), id)
 	must(t, err)
-	v, err := s.getEvent(admin, id, false)
+	v, err := s.getEvent(t.Context(), admin, id, false)
 	must(t, err)
 	func() {
 		s.tasksMu.Lock()
@@ -282,7 +282,7 @@ func TestWorkerCancelBeforeFinalWrite(t *testing.T) {
 		s.running[id]()
 	}()
 	s.jobs.Wait()
-	got, err := s.getEvent(admin, id, false)
+	got, err := s.getEvent(t.Context(), admin, id, false)
 	must(t, err)
 	if got.State != "canceled" || got.Code != nil {
 		t.Fatalf("accepted cancellation overwritten by %s, code %v", got.State, got.Code)
