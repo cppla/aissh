@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -139,21 +140,24 @@ func (a *App) router() http.Handler {
 	authenticated("POST /api/tasks/{id}/{action}", a.taskAction)
 	list := func(w http.ResponseWriter, r *http.Request, u Actor) error {
 		q := r.URL.Query()
-		kind := q.Get("kind")
 		if r.URL.Path == "/api/tasks" {
-			kind = "task"
+			q.Set("kind", "task")
+			q.Del("initiator")
+		}
+		filter, err := parseEventFilter(q)
+		if err != nil {
+			return err
 		}
 		var before int64
 		if cursor := q.Get("before"); cursor != "" {
-			var err error
 			before, err = strconv.ParseInt(cursor, 10, 64)
 			if err != nil || before < 0 {
 				return fail(400, "无效的分页位置")
 			}
 		}
-		events, e := a.events(r.Context(), u, kind, q.Get("q"), q.Get("state"), q.Get("target"), before)
-		if e != nil {
-			return e
+		events, err := a.listEvents(r.Context(), u, filter, before)
+		if err != nil {
+			return err
 		}
 		return reply(w, events)
 	}
@@ -511,11 +515,28 @@ func main() {
 	}
 }
 
+func parseEventFilter(q url.Values) (eventFilter, error) {
+	f := eventFilter{
+		kind: q.Get("kind"), text: q.Get("q"), state: q.Get("state"),
+		target: q.Get("target"), initiator: q.Get("initiator"),
+	}
+	if len(q["initiator"]) <= 1 {
+		switch f.initiator {
+		case "", "human", "ai", "system":
+			return f, nil
+		}
+	}
+	return eventFilter{}, fail(400, "无效的发起方筛选")
+}
+
 // Stream one read-only SELECT. An ID cutoff alone would let tasks that
 // finish mid-download enter or leave later pages of a filtered export.
 func (a *App) exportLogs(w http.ResponseWriter, r *http.Request, u Actor) error {
 	ctx := r.Context()
-	q := r.URL.Query()
+	filter, err := parseEventFilter(r.URL.Query())
+	if err != nil {
+		return err
+	}
 	// Record the request before sending any bytes. Its ID also bounds the
 	// snapshot so the download never includes its own audit entry.
 	id, err := a.event(u, "access", Host{}, "导出审计记录", "running", 0)
@@ -530,7 +551,7 @@ func (a *App) exportLogs(w http.ResponseWriter, r *http.Request, u Actor) error 
 		}
 		a.finish(id, state, "", nil, nil)
 	}()
-	query, args := eventQuery(u, q.Get("kind"), q.Get("q"), q.Get("state"), q.Get("target"), id)
+	query, args := filter.query(ctx, a.db.exports, u, id)
 	rows, err := a.db.exports.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err

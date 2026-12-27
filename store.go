@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS masked_requests (
  event_id INTEGER PRIMARY KEY, sealed_digest BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS by_kind ON events(kind,id);
+CREATE INDEX IF NOT EXISTS by_target ON events(target);
 CREATE INDEX IF NOT EXISTS by_owner ON events(owner,kind,id);
 CREATE INDEX IF NOT EXISTS task_state ON events(kind,state,id);
 CREATE TABLE IF NOT EXISTS frames (
@@ -580,29 +581,66 @@ func (a *App) getEvent(ctx context.Context, u Actor, id int64, output bool) (Eve
 	return v, nil
 }
 
-func eventQuery(u Actor, kind, q, state, target string, before int64) (string, []any) {
-	query := "SELECT " + fields + " FROM events WHERE 1=1"
+type eventFilter struct {
+	kind, text, state, target, initiator string
+}
+
+// A global kind/state or owner/kind index can scan millions of unrelated
+// events to find a handful of matches on a quiet host. Probe only the target
+// index, stopping after 4097 keys. The answer affects the plan, never the
+// result. Leave active states, exact IDs and busy hosts to SQLite.
+func (f eventFilter) preferTarget(ctx context.Context, db *sql.DB) bool {
+	if f.target == "" || f.kind == "" || strings.HasPrefix(strings.TrimSpace(f.text), "#") {
+		return false
+	}
+	if f.state != "success" && f.state != "failed" && !(f.state == "" && f.initiator == "human") {
+		return false
+	}
+	var one int
+	err := db.QueryRowContext(ctx, "SELECT 1 FROM events WHERE target=? LIMIT 1 OFFSET 4096", f.target).Scan(&one)
+	return errors.Is(err, sql.ErrNoRows)
+}
+
+// Apply the same historical filters before pagination and export. Never
+// join current names or grants, which may have changed or been removed.
+func (f eventFilter) query(ctx context.Context, db *sql.DB, u Actor, before int64) (string, []any) {
+	query := "SELECT " + fields + " FROM events"
+	if u.Admin && f.preferTarget(ctx, db) {
+		query += " INDEXED BY by_target"
+	}
+	query += " WHERE 1=1"
 	args := []any{}
 	add := func(s string, x any) { query += " AND " + s; args = append(args, x) }
 	if !u.Admin {
-		kind = "task"
+		f.kind = "task"
 		add("owner=?", u.ID)
 		// Removed workspaces must not consume slots in the 50-row page.
 		add("target IN (SELECT value FROM json_each(?))", string(jsonBytes(u.Hosts)))
 	}
-	if kind != "" {
-		add("kind=?", kind)
+	if f.kind == "commands" {
+		query += " AND kind IN ('task','command')"
+	} else if f.kind != "" {
+		add("kind=?", f.kind)
 	}
-	if state != "" {
-		add("state=?", state)
+	switch f.initiator {
+	case "human":
+		add("owner=?", "admin")
+	case "system":
+		add("owner=?", "system")
+	case "ai":
+		// A nonempty, non-reserved owner is the original token ID.
+		query += " AND owner NOT IN ('','admin','system')"
 	}
-	if target != "" {
-		add("target=?", target)
+	if f.state != "" {
+		add("state=?", f.state)
+	}
+	if f.target != "" {
+		add("target=?", f.target)
 	}
 	if before > 0 {
 		add("id<?", before)
 	}
-	if q = strings.TrimSpace(q); q != "" {
+	if q := strings.TrimSpace(f.text); q != "" {
 		// The UI prints #123. Look up that exact event, even if other
 		// commands or approval messages happen to mention its number.
 		if n, err := strconv.ParseInt(strings.TrimPrefix(q, "#"), 10, 64); strings.HasPrefix(q, "#") && err == nil && n > 0 {
@@ -618,8 +656,8 @@ func eventQuery(u Actor, kind, q, state, target string, before int64) (string, [
 	return query + " ORDER BY id DESC", args
 }
 
-func (a *App) events(ctx context.Context, u Actor, kind, q, state, target string, before int64) ([]Event, error) {
-	query, args := eventQuery(u, kind, q, state, target, before)
+func (a *App) listEvents(ctx context.Context, u Actor, filter eventFilter, before int64) ([]Event, error) {
+	query, args := filter.query(ctx, a.db.history, u, before)
 	rows, err := a.db.history.QueryContext(ctx, query+" LIMIT 50", args...)
 	if err != nil {
 		return nil, err

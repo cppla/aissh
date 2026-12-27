@@ -1,3 +1,4 @@
+import { historyEntry, historyIdentity, historyPage } from './history.js'
 import { logo } from './brand.js'
 import icons from './vendor/icons.js'
 import {
@@ -32,6 +33,7 @@ export const ib = (name, label, action, id = '', cls = '') =>
   `<button type="button" class="ib ${cls}" title="${h(label)}" aria-label="${h(label)}" data-act="${action}" data-id="${h(id)}">${i(name)}</button>`
 const btn = (name, label, action, id = '', cls = '') =>
   `<button type="button" class="btn ${cls}" data-act="${action}" data-id="${h(id)}">${name ? i(name, 16) : ''}${h(label)}</button>`
+export { btn, date, kindIcons, kinds, options, search, states, status }
 const jumpKey = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'
 const prefersDark = matchMedia('(prefers-color-scheme: dark)')
 function appearanceTitle() {
@@ -76,9 +78,12 @@ let toastTimer,
   session = new AbortController(),
   dialogVersion = 0,
   dialogOrigin,
+  historyView,
+  visitNumber = Date.now(),
   taskFragment = '',
-  queuedTaskLink = '',
+  queuedViewLink = '',
   tokenRequest = 0,
+  returnPosition,
   filterKey = '',
   nextCursor = null,
   paginated = false,
@@ -86,6 +91,7 @@ let toastTimer,
   records = [],
   filterTimer,
   requestNumber = 0,
+  rowController,
   rowButton,
   recordRevision = 0,
   countRequest = 0,
@@ -138,7 +144,10 @@ const stateIcons = {
   timeout: 'Clock3', failed: 'CircleX', success: 'CircleCheck',
 }
 const status = (s) => `<span class="status ${h(s)}">${i(stateIcons[s] || 'CircleHelp', 14)}${h(states[s] || s)}</span>`
-const date = (t) => (t ? new Date(t).toLocaleString('sv-SE', { hour12: false }) : '—')
+const dateTime = new Intl.DateTimeFormat('sv-SE', {
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+})
+const date = (t) => (t ? dateTime.format(t) : '—')
 const compact = (t) => date(t).slice(5, 16)
 const seconds = (ms) =>
   ms < 1000
@@ -182,8 +191,7 @@ export function toast(text) {
   clearTimeout(toastTimer)
   toastTimer = setTimeout(() => el.classList.remove('visible'), 3200)
 }
-export async function api(path, body, method = body ? 'POST' : 'GET') {
-  const { signal } = session
+export async function api(path, body, method = body ? 'POST' : 'GET', signal = session.signal) {
   let res, data
   try {
     res = await fetch('/api/' + path, {
@@ -289,13 +297,13 @@ function dismiss() {
   if (loggedIn && document.activeElement === document.body) focusRecord(dialogOrigin)
   dialogOrigin = null
   if (page === 'terminal' && loggedIn) fit()
-  if (queuedTaskLink) {
-    const link = queuedTaskLink
-    queuedTaskLink = ''
-    if (loggedIn && !location.hash) {
-      history.replaceState(null, '', link)
+  if (queuedViewLink) {
+    const link = queuedViewLink
+    queuedViewLink = ''
+    if (loggedIn && (!location.hash || location.hash === historyView?.fragment || location.href === link)) {
+      if (location.href !== link) history.replaceState(null, '', link)
       // Let the action closing the dialog finish its own navigation first.
-      queueMicrotask(openLinkedTask)
+      queueMicrotask(openLinkedView)
     }
   }
 }
@@ -423,6 +431,9 @@ function logoutUI() {
   spaceRefreshPending = false
   spaceLimit = 0
   records = []
+  historyView = null
+  historyVisits.clear()
+  returnPosition = null
   page = 'terminal'
   oldCounts = {}
   root.className = ''
@@ -457,7 +468,7 @@ async function workspace() {
    <div class="side-head hosts-label">SSH 主机 <span id="total"></span></div>
    <div id="hostlist"></div>
    <div class="side-foot">${btn('Plus', '添加主机', 'addhost', '', 'outline')}</div></aside>
-   <div class="backdrop" data-act="sidebar"></div>
+   <button type="button" class="backdrop" data-act="sidebar" aria-label="收起主机栏"></button>
    <main class="console"><div class="tabbar">
     <button class="ib side-toggle" data-act="sidebar" aria-controls="sidebar"></button>
     <div id="tabs" role="group" aria-label="终端标签"></div>${ib('Plus', '新建终端', 'palette')}<div class="tools">
@@ -466,7 +477,7 @@ async function workspace() {
    </div></div><div id="screens"></div><div id="statusbar"></div></main></div>
   <main id="content" hidden></main></div>`
   renderHosts()
-  if (!openLinkedTask()) {
+  if (!openLinkedView()) {
     const initial = findHost('cloud')
     if (initial) connect(initial.id)
     else go('terminal')
@@ -480,25 +491,111 @@ function resetTaskLink() {
     history.replaceState(null, '', location.pathname + location.search)
   taskFragment = ''
 }
-// Read the fragment only after login. A link can inspect a task, never act on it.
-function openLinkedTask() {
+// Keep host identity separate from the editable filters. Opening a history
+// is read-only, including on a direct link before any terminal is connected.
+function historyHost() {
+  const { id, label } = historyView
+  const host = findHost(id)
+  if (host) return host
+  const at = label.lastIndexOf(' · ')
+  return { id, removed: true, name: at > 0 ? label.slice(0, at) : label || id }
+}
+function refreshHistoryIdentity() {
+  const identity = $('.history-identity')
+  if (!historyView || !identity) return
+  const host = historyHost()
+  if (!host.removed) {
+    const detail = host.workspace ? host.id : host.id === 'cloud' ? host.user : sshLabel(host)
+    historyView.label = host.name + ' · ' + detail
+  }
+  document.title = host.name + ' · 操作历史 · AiSSH'
+  identity.innerHTML = historyIdentity(host)
+}
+function hydrateHistoryLabel(label) {
+  if (historyView && !historyView.label && label) {
+    historyView.label = label
+    refreshHistoryIdentity()
+  }
+}
+// Keep only recent navigation state in memory. The browser receives a
+// visit number, never the search text or the records themselves.
+const historyVisits = new Map()
+function listPosition() {
+  const content = $('#content')
+  const focus = dialogOrigin || focusedRecord()
+  const row = focus && $('.record[data-id="' + focus.id + '"]', content)
+  const offset = row ? row.getBoundingClientRect().top - content.getBoundingClientRect().top : null
+  return { filters: listFilters(), scroll: content.scrollTop, focus, offset }
+}
+function saveHistoryVisit() {
+  if (!historyView?.visit) return
+  const selection = listPosition()
+  historyVisits.set(historyView.visit, { ...historyView, selection })
+  if (historyVisits.size > 20) historyVisits.delete(historyVisits.keys().next().value)
+}
+function showHistory(id, label = '', push = false) {
+  if (!id) return
+  const fragment = '#hosts/' + id + '/history'
+  // Save the caller before closing a linked task, which otherwise clears its URL.
+  if (push) history.pushState({ hostHistory: ++visitNumber }, '', fragment)
+  const visit = history.state?.hostHistory
+  const saved = historyVisits.get(visit)
+  const resume = saved?.id === id ? saved : null
+  const origin = resume?.origin || historyView?.origin || page
+  const source = resume?.source || historyView?.source || ($('#rows') ? listPosition() : null)
+  if (dialog.open) dismiss()
+  saveHistoryVisit()
+  historyView = { visit, id, label: label || resume?.label || '', origin, fragment, source }
+  selectPage('history')
+  const back = '返回' + pages[origin][1]
+  listPage('history', '', historyPage(historyHost(), back), resume?.selection)
+  refreshHistoryIdentity()
+  if (push || resume) $('[data-act=historyBack]').focus({ preventScroll: true })
+}
+function returnFromHistory() {
+  const { origin, source } = historyView
+  go(origin, '', source)
+}
+function historyBack() {
+  if (history.state?.hostHistory) history.back()
+  else returnFromHistory()
+}
+// Read fragments only after login. Links can inspect a task or a host,
+// but cannot execute a command or open an SSH connection.
+function openLinkedView() {
   if (!loggedIn) return false
   const fragment = location.hash
-  const linked = fragment.startsWith('#tasks/')
-  if (!linked && !taskFragment) return false
-  if (fragment === taskFragment) return true
-  // Replace a record opened from the table too. Keep drafts and one-time
-  // credentials visible until dismissed.
-  queuedTaskLink = ''
+  const hostLink = fragment.startsWith('#hosts/')
+  const linked = hostLink || fragment.startsWith('#tasks/')
+  if (!linked && !taskFragment && !historyView) return false
+  if ((taskFragment && fragment === taskFragment) || fragment === historyView?.fragment) return true
+  // Keep drafts and one-time credentials visible until dismissed.
+  queuedViewLink = ''
   if (dialog.open && !$('#cmdview', dialog)) {
     if (linked) {
-      queuedTaskLink = fragment
-      history.replaceState(null, '', location.pathname + location.search)
+      queuedViewLink = fragment
+      history.replaceState(null, '', historyView?.fragment || location.pathname + location.search)
+    } else if (historyView) {
+      // Back has already changed the URL. Defer leaving until the draft closes.
+      queuedViewLink = location.href
     }
     return false
   }
   if (dialog.open || taskFragment) dismiss()
-  if (!linked) return false
+  if (!linked) {
+    if (historyView) returnFromHistory()
+    return false
+  }
+  if (hostLink) {
+    const id = /^#hosts\/([A-Za-z0-9_-]{1,128})\/history$/.exec(fragment)?.[1]
+    if (id) showHistory(id)
+    else {
+      history.replaceState(null, '', location.pathname + location.search)
+      go('terminal')
+      toast('无效的主机历史链接')
+    }
+    return true
+  }
   go('tasks')
   taskFragment = fragment
   const id = /^#tasks\/([1-9]\d*)$/.exec(fragment)?.[1]
@@ -515,8 +612,8 @@ function openLinkedTask() {
   return true
 }
 // Back can leave a deferred link even when both entries have the same URL.
-window.addEventListener('popstate', () => { queuedTaskLink = '' })
-window.addEventListener('hashchange', openLinkedTask)
+window.addEventListener('popstate', () => { queuedViewLink = '' })
+window.addEventListener('hashchange', openLinkedView)
 function refreshWorkspace() {
   if (document.hidden || !loggedIn) return
   if (!countRefreshPending) updateCounts()
@@ -560,7 +657,7 @@ async function updateCounts() {
     const listRequest = requestNumber
     const paged = page === 'tasks' && paginated && (records.length > 0 || nextCursor != null)
     let query = ''
-    if ((paged || page === 'events') && !dialog.open && !loadingRows) {
+    if ((paged || page === 'events' || page === 'history') && !dialog.open && !loadingRows) {
       const ids = records.filter((v) => active(v) || v.state === 'pending').map((v) => v.id)
       if (watchOffset >= ids.length) watchOffset = 0
       const watch = ids.slice(watchOffset, watchOffset + 200)
@@ -588,27 +685,35 @@ async function updateCounts() {
     if (page === 'tasks' && !paged) await refreshRows(true)
   } catch {}
 }
-function go(id, state = '') {
+function go(id, state = '', source) {
   if (!pages[id]) return
   selectPage(id)
   if (id === 'terminal') {
     layout()
     fit(true)
   } else if (id === 'tokens') refreshTokens()
-  else listPage(id, state)
+  else listPage(id, state, '', source)
 }
 function selectPage(id) {
   if (page === 'terminal' && id !== 'terminal') pauseInput()
   resetTaskLink()
+  if (historyView && id !== 'history') {
+    if (location.hash === historyView.fragment) {
+      history.replaceState(null, '', location.pathname + location.search)
+    } else saveHistoryVisit()
+    historyView = null
+  }
   dialogVersion++
   page = id
+  returnPosition = null
   beginRowRequest()
   clearTimeout(filterTimer)
   $('.shell').classList.remove('mobile-open', 'focus')
-  document.title = pages[id][1] + ' · AiSSH'
+  const section = id === 'history' ? 'events' : id
+  document.title = pages[section][1] + ' · AiSSH'
   syncSidebar()
   for (const b of all('nav [data-act=page]')) {
-    if (b.dataset.id === id) b.setAttribute('aria-current', 'page')
+    if (b.dataset.id === section) b.setAttribute('aria-current', 'page')
     else b.removeAttribute('aria-current')
   }
   $('.terminal-page').hidden = id !== 'terminal'
@@ -637,18 +742,20 @@ export function currentHost(id) {
 }
 function hostRow(x) {
   const cloud = x.id === 'cloud'
+  const identity = x.name + ' · ' + (x.workspace ? x.id : cloud ? '默认空间' : sshLabel(x))
+  const historyAction = ib('History', '操作历史 · ' + identity, 'history', x.id, 'host-history-link')
   if (x.workspace) {
     const label = spaceLabel(x.workspace)
     return `<div data-host="${h(x.id)}" class="host cloud managed ${x.id === activeTarget ? 'current' : ''}">
       <button class="host-main" data-act="connect" data-id="${h(x.id)}" title="${h(x.name + ' · ' + label)}">
       <span class="cloud-glyph ${ready(x) ? 'online' : ''}">${i(x.workspace.expires ? 'Clock3' : 'Layers', 18)}<b></b></span>
       <span>${h(x.name)}<small>${h(label)}</small></span></button>
-      ${ib('Ellipsis', '管理 ' + x.name, 'managespace', x.id)}</div>`
+      ${historyAction}${ib('Ellipsis', '管理 ' + x.name, 'managespace', x.id)}</div>`
   }
   return `<div data-host="${h(x.id)}" class="host ${cloud ? 'cloud' : ''} ${x.id === activeTarget ? 'current' : ''}">
  <button class="host-main" data-act="connect" data-id="${h(x.id)}" title="${cloud ? 'CloudShell · 默认空间' : h(x.name + ' · ' + sshLabel(x))}">
  <span class="cloud-glyph">${i(cloud ? 'Cloud' : 'Server', 18)}</span><span>${h(x.name)}${cloud ? '<small>默认空间</small>' : `<small>${h(sshLabel(x, false))}</small>`}</span></button>
- ${cloud ? '' : ib('Ellipsis', '编辑主机 ' + x.name, 'edithost', x.id)}</div>`
+ ${historyAction}${cloud ? '' : ib('Ellipsis', '编辑主机 ' + x.name, 'edithost', x.id)}</div>`
 }
 function renderSpaces() {
   const cloud = findHost('cloud')
@@ -697,6 +804,7 @@ function renderHosts() {
   currentHost(activeTarget)
 }
 function refreshTargets() {
+  if (historyView) refreshHistoryIdentity()
   $('#jump-search')?.dispatchEvent(new Event('targetschange'))
   $('.checks', dialog)?.dispatchEvent(new Event('targetschange'))
   if (page === 'tokens') refreshTokens()
@@ -1067,7 +1175,7 @@ async function spaceAction(id, op) {
   }
   const label = { stop: '停止', restart: '重启', rebuild: '重建', delete: '删除' }[op]
   const note = remove
-    ? '将永久删除空间和所有工作文件，撤销该空间的 AI 授权。此操作无法撤销，历史审计记录会保留。'
+    ? '将永久删除空间和所有工作文件，撤销该空间的 AI 授权。此操作无法撤销。操作历史会保留，可在「审计」搜索原空间名，从记录详情进入。'
     : op === 'rebuild'
       ? '将重置运行环境。工作目录中的文件、空间 ID 和 AI 授权会保留。'
       : '工作目录会保留。' + (x.workspace.expires ? '临时空间的到期时间不变。' : '')
@@ -1199,7 +1307,7 @@ function removeHost(id, button) {
   const scroll = dialog.scrollTop
   confirmAction(
     '删除主机',
-    '确定移除「' + name + '」、保存的凭据和该主机的 AI 授权吗？只授权此主机的令牌将失效。历史执行记录会保留。',
+    '确定移除「' + name + '」、保存的凭据和该主机的 AI 授权吗？只授权此主机的令牌将失效。操作历史会保留，可在「审计」搜索原主机名，从记录详情进入。',
     '删除',
     async () => {
       current()
@@ -1298,7 +1406,8 @@ function taskTargets(value) {
 function pageTitle(title, desc, actions = '') {
   return `<div class="page-title"><div><h1>${h(title)}</h1><p>${h(desc)}</p></div><div class="actions">${actions}</div></div>`
 }
-function listPage(id, state) {
+function listPage(id, state, markup = '', restore) {
+  const savedFilters = restore?.filters
   const jobs = id === 'tasks'
   records = []
   watchOffset = 0
@@ -1306,7 +1415,7 @@ function listPage(id, state) {
   paginated = false
   loadingRows = false
   filterKey = ''
-  $('#content').innerHTML = `<section class="wrap">
+  $('#content').innerHTML = markup || `<section class="wrap">
  ${pageTitle(jobs ? '后台任务' : '操作审计', jobs ? '审批 AI 请求，查看独立于浏览器运行的任务。' : '查找登录、终端、命令和授权记录，查看会话回放。', ib('RefreshCw', '刷新', 'refresh') + (jobs ? btn('Plus', '新建任务', 'newtask', '', 'primary') : btn('Download', '导出记录', 'exportLogs')))}
  <div class="filters"><div class="filter-search">
  ${search('query', jobs ? '任务、主机、发起方或 #编号' : '命令、主机、来源 IP 或 #编号')}
@@ -1316,6 +1425,17 @@ function listPage(id, state) {
  <select id="state" aria-label="状态"><option value="">全部状态</option>${options(states, state)}</select></div>
  <div class="table"><div class="thead row"><span>${jobs ? '任务 / 命令' : '操作记录'}</span><span>目标</span><span>发起方</span><span>状态</span><span>开始时间</span><span></span></div><div id="rows"></div></div>
  <div class="more" hidden>${btn('ChevronDown', '加载更多', 'more')}</div></section>`
+  if (savedFilters) {
+    $('#query').value = savedFilters.get('q') || ''
+    for (const select of all('.filters select')) {
+      const value = savedFilters.get(select.id)
+      if (value == null) continue
+      select.value = value
+      if (select.id === 'target' && value && !select.value)
+        select.add(new Option('已移除的目标', value, true, true))
+    }
+    if (id === 'history') setInitiator(savedFilters.get('initiator') || '')
+  }
   for (const b of all('.filters select')) b.onchange = () => refreshRows()
   $('#query').oninput = () => {
     clearTimeout(filterTimer)
@@ -1330,34 +1450,80 @@ function listPage(id, state) {
       } else refreshRows()
     }, 220)
   }
+  returnPosition = restore
   refreshRows()
+}
+// Never pull extra pages just to restore focus. If the original record is
+// older, follow the user as they request more pages with the keyboard.
+function restoreListPosition(rows, keyboard = false) {
+  const saved = returnPosition
+  returnPosition = null
+  if (!saved || dialog.open) return false
+  const active = document.activeElement
+  if (!keyboard && active !== document.body && !active?.matches('[data-act=historyBack]')) return false
+  const record = saved.focus && $('.record[data-id="' + saved.focus.id + '"]', rows)
+  if (saved.focus && !record) {
+    if (nextCursor && nextCursor > saved.focus.id) {
+      returnPosition = saved
+      const more = $('.more [data-act=more]')
+      more.focus()
+      more.scrollIntoView({ block: 'nearest' })
+      return true
+    }
+    if (!keyboard) focusRecord(saved.focus)
+    return false
+  }
+  const content = $('#content')
+  if (record && saved.offset != null) {
+    // Newer events may have moved this row while the history was open.
+    content.scrollTop += record.getBoundingClientRect().top - content.getBoundingClientRect().top - saved.offset
+  } else content.scrollTop = saved.scroll
+  if (record) {
+    record.focus({ preventScroll: true })
+    record.scrollIntoView({ block: 'nearest' })
+  }
+  return true
 }
 // List controls belong to the latest request. A slower previous filter must
 // neither keep the new view locked nor unlock a newer click when it settles.
 function beginRowRequest(button) {
+  // Cancel an obsolete search immediately, including on input, navigation and logout.
+  rowController?.abort()
+  rowController = null
   rowButton?.removeAttribute('aria-disabled')
   rowButton = button
   rowButton?.setAttribute('aria-disabled', 'true')
   return ++requestNumber
 }
+function setInitiator(id) {
+  for (const b of all('#initiator [data-act=pickInitiator]')) b.setAttribute('aria-pressed', b.dataset.id === id)
+}
 function listFilters() {
-  return new URLSearchParams({
+  const q = new URLSearchParams({
     kind: $('#kind')?.value || '',
     q: $('#query').value,
-    target: $('#target').value,
+    target: page === 'history' ? historyView.id : $('#target').value,
     state: $('#state').value,
   })
+  if (page === 'history') q.set('initiator', $('#initiator [aria-pressed=true]').dataset.id)
+  return q
 }
-async function refreshRows(quiet = false, button) {
+function hasListFilters(q) {
+  return q.get('kind') || q.get('state') || q.get(page === 'history' ? 'initiator' : 'target')
+}
+async function refreshRows(quiet = false, button, keyActivation = false) {
   const jobs = page === 'tasks'
   const rows = $('#rows')
   const more = button?.dataset.act === 'more'
   // Don't supersede a slow poll with the next poll. Manual actions still take priority.
   if (!rows || (quiet && loadingRows) || (more && loadingRows === 'manual')) return
-  if (!quiet && !more) clearTimeout(filterTimer)
+  if (!quiet && !more) {
+    clearTimeout(filterTimer)
+    if (filterKey) returnPosition = null
+  }
   const q = listFilters()
   const key = q.toString()
-  $('.filters [data-act=resetfilters]').hidden = !q.get('kind') && !q.get('target') && !q.get('state')
+  $('.filters [data-act=resetfilters]').hidden = !hasListFilters(q)
   if (more && (!nextCursor || key !== filterKey)) return
   if (more) q.set('before', nextCursor)
   const seq = beginRowRequest(button)
@@ -1374,27 +1540,41 @@ async function refreshRows(quiet = false, button) {
   // append older rows, but a refresh must not undo that change.
   const snapshot = records
   const revision = recordRevision
+  const scroll = more && $('#content').scrollTop
   const stale = () => seq !== requestNumber || !rows.isConnected || (!more && records !== snapshot)
   try {
-    const list = await api((jobs ? 'tasks?' : 'events?') + q)
+    rowController = new AbortController()
+    const list = await api((jobs ? 'tasks?' : 'events?') + q, null, 'GET', rowController.signal)
     if (stale()) return
     // A direct approval link can finish before its row has ever rendered.
     if (revision !== recordRevision && records === snapshot) {
       loadingRows = false
-      return refreshRows(quiet, button)
+      return refreshRows(quiet, button, keyActivation)
     }
+    if (page === 'history' && !more) hydrateHistoryLabel(list[0]?.label)
     // An empty probe after exactly 50 rows is still the live first page.
     // Keep a confirmed end hidden while the first page has the same tail.
     const tail = list.length >= 50 ? list.at(-1).id : null
     if (!quiet || nextCursor || tail !== records.at(-1)?.id) nextCursor = tail
     paginated = more && (paginated || list.length > 0)
-    const lastPage = more && !nextCursor && button.matches(':focus-visible')
+    // Firefox can keep a restored button focused without matching
+    // :focus-visible, even when the next click comes from Enter.
+    // Scrolling away during a slow request takes precedence over refocusing.
+    const keyboard = more && Math.abs($('#content').scrollTop - scroll) < 2 &&
+      (button.matches(':focus-visible') || (keyActivation && document.activeElement === button))
+    const lastPage = keyboard && !nextCursor
+    if (more && !keyboard) returnPosition = null
     const previous = records.length
     $('.more').hidden = !nextCursor
     if (more && previous) {
       records = records.concat(list)
-      rows.insertAdjacentHTML('beforeend', list.map(recordHTML).join(''))
-      if (lastPage) (rows.children[previous] || rows.lastElementChild).focus()
+      rows.insertAdjacentHTML('beforeend', listHTML(list, previous))
+      if (keyboard && restoreListPosition(rows, true)) return
+      if (lastPage) {
+        const el = rows.children[previous] || rows.lastElementChild
+        const record = $('.record', el) || el
+        record.focus()
+      }
       return
     }
     // Streaming output advances updated without changing any visible column.
@@ -1406,6 +1586,7 @@ async function refreshRows(quiet = false, button) {
     if (same || (quiet && !list.length && rows.querySelector('.no-records'))) return
     const restore = lastPage || rows.contains(document.activeElement) && !previous
     renderRows(quiet)
+    if (!quiet && restoreListPosition(rows, keyboard)) return
     if (restore) ($('.record', rows) || $('#query')).focus()
   } catch (e) {
     if (!stale() && !quiet) {
@@ -1418,6 +1599,7 @@ async function refreshRows(quiet = false, button) {
     }
   } finally {
     if (seq === requestNumber) {
+      rowController = null
       loadingRows = false
       rowButton?.removeAttribute('aria-disabled')
       rowButton = null
@@ -1441,15 +1623,22 @@ function focusRecord(saved) {
   const el = rows.find((b) => Number(b.dataset.id) <= saved.id) || rows.at(-1) || $('#query')
   el?.focus({ preventScroll: true })
 }
+function listHTML(list, start = 0) {
+  return page === 'history'
+    ? list.map((row, index) => historyEntry(row, records[start + index - 1])).join('')
+    : list.map(recordHTML).join('')
+}
 function renderRows(quiet = false) {
   const jobs = page === 'tasks'
   const q = new URLSearchParams(filterKey)
   const rows = $('#rows')
   const focused = focusedRecord()
   if (!records.length) {
-    const filtered = [...q.values()].some(Boolean)
-    const heading = nextCursor ? '本页记录的状态已更新' : filtered ? '没有匹配的记录' : jobs ? '暂无后台任务' : '暂无审计记录'
+    const filtered = q.get('q') || hasListFilters(q)
+    const heading = nextCursor ? '本页记录的状态已更新' : filtered ? '没有匹配的记录'
+      : page === 'history' ? '暂无操作记录' : jobs ? '暂无后台任务' : '暂无审计记录'
     const message = nextCursor ? '可继续加载更早的记录。' : filtered ? '请尝试其他关键词或筛选条件。'
+      : page === 'history' ? (findHost(historyView.id) ? '这里会显示你和 AI 的操作。' : '当前审计记录中未找到这个目标的操作。')
       : jobs ? '你和 AI 提交的后台任务会出现在这里。' : '登录、连接和执行命令后，可在这里查看记录。'
     rows.innerHTML = `<div class="no-records">${empty(jobs ? 'ListChecks' : 'History', heading, message,
       filtered && !nextCursor ? btn('RotateCcw', '清除筛选', 'resetfilters') : '')}</div>`
@@ -1465,7 +1654,7 @@ function renderRows(quiet = false) {
       anchor = all('.record', rows).find((el) => el.getBoundingClientRect().bottom > top)
   }
   const y = anchor?.getBoundingClientRect().top
-  rows.innerHTML = records.map(recordHTML).join('')
+  rows.innerHTML = listHTML(records)
   if (anchor) {
     const el = $('[data-id="' + anchor.dataset.id + '"]', rows)
     if (el) content.scrollTop += el.getBoundingClientRect().top - y
@@ -1494,7 +1683,13 @@ function recordHTML(v) {
       </span>
       ${status(v.state)}<span class="date" title="${stamp}">${stamp.slice(5, 16)}</span>${i('ChevronRight', 15)}</button>`
 }
-const dl = (items) => `<dl>${items.map(([k, v]) => `<dt>${h(k)}</dt><dd>${h(v)}</dd>`).join('')}</dl>`
+const dl = (items) => `<dl>${items.map(([k, v, target]) => {
+  if (!target) return `<dt>${h(k)}</dt><dd>${h(v)}</dd>`
+  const title = h('操作历史 · ' + v)
+  return `<dt>${h(k)}</dt><dd class="detail-target"><span>${h(v)}</span>
+    <button type="button" data-act="history" data-id="${h(target)}" data-label="${h(v)}"
+      title="${title}" aria-label="${title}">${i('History', 15)}操作历史</button></dd>`
+}).join('')}</dl>`
 function olderTask(v, known) {
   return known?.kind === 'task' && advancesRecord(v, known)
 }
@@ -1548,7 +1743,7 @@ async function displayDetail(v, previousOutput) {
     kinds[v.kind] + '  #' + v.id,
     `<div class="body">
  <div class="detail-line">${status(v.state)}<time>${date(v.at)}</time>${!active(v) && !pending && v.updated > v.at ? `<span>${i('Clock3', 14)}${job ? '总耗时 ' : ''}${seconds(v.updated - v.at)}</span>` : ''}</div>
- ${dl([['目标', v.label || '工作台'], ['发起方', v.actor + ' · ' + v.source], ...(v.owner && v.owner !== 'admin' ? [['令牌 ID', v.owner]] : []), ['来源 IP', v.ip || '—'], ...(v.timeout ? [['执行超时', v.timeout + ' 秒']] : []), ...(v.code != null ? [['退出码', v.code]] : [])])}
+ ${dl([['目标', v.label || v.target || '工作台', page !== 'history' && v.target], ['发起方', v.actor + ' · ' + v.source], ...(v.owner && v.owner !== 'admin' && v.owner !== 'system' ? [['令牌 ID', v.owner]] : []), ['来源 IP', v.ip || '—'], ...(v.timeout ? [['执行超时', v.timeout + ' 秒']] : []), ...(v.code != null ? [['退出码', v.code]] : [])])}
  ${pending ? info('请核对目标和完整命令。批准后将立即提交执行。', 'TriangleAlert') : ''}
  ${command ? `<div class="log-panel">
    <div class="log-section">
@@ -1646,20 +1841,24 @@ function updateRecords(changes) {
   const byID = new Map(changes.map((v) => [v.id, v]))
   const state = $('#state').value
   const changed = []
-  const next = records.filter((row, index) => {
+  const next = []
+  for (const [index, row] of records.entries()) {
     const v = byID.get(row.id)
-    if (!v || !advancesRecord(row, v)) return true
-    const keep = !state || v.state === state
-    changed.push([rows.children[index], keep ? row : null])
-    if (keep) Object.assign(row, { state: v.state, updated: v.updated, code: v.code })
-    return keep
-  })
+    const update = v && advancesRecord(row, v)
+    const keep = !update || !state || v.state === state
+    // A removed record may pass its day heading on to its successor.
+    if (update || (page === 'history' && next.at(-1) !== records[index - 1]))
+      changed.push([rows.children[index], keep ? row : null, next.at(-1)])
+    if (!keep) continue
+    if (update) Object.assign(row, { state: v.state, updated: v.updated, code: v.code })
+    next.push(row)
+  }
   if (!changed.length) return
   records = next
   if (!records.length) return renderRows()
   const focused = focusedRecord()
-  for (const [el, row] of changed) {
-    if (row) el.outerHTML = recordHTML(row)
+  for (const [el, row, previous] of changed) {
+    if (row) el.outerHTML = page === 'history' ? historyEntry(row, previous) : recordHTML(row)
     else el.remove()
   }
   focusRecord(focused)
@@ -1669,7 +1868,8 @@ function lockTaskActions() {
 }
 async function taskAction(action, id) {
   // A hash change can precede its event. Never act on the previous task.
-  if (location.hash.startsWith('#tasks/') && location.hash !== '#tasks/' + id) return openLinkedTask()
+  if ((location.hash.startsWith('#tasks/') && location.hash !== '#tasks/' + id) ||
+      (location.hash.startsWith('#hosts/') && location.hash !== historyView?.fragment)) return openLinkedView()
   const output = $('#output', dialog)
   const version = ++dialogVersion
   clearTimeout(modalTimer)
@@ -1979,12 +2179,7 @@ function changePassword() {
   $('#form').dataset.wait = '正在保存…'
 }
 function exportLogs() {
-  const params = new URLSearchParams({
-    kind: $('#kind').value,
-    q: $('#query').value,
-    target: $('#target').value,
-    state: $('#state').value,
-  })
+  const params = listFilters()
   const a = document.createElement('a')
   a.href = '/api/export?' + params
   a.download = 'aissh-audit.jsonl'
@@ -1996,6 +2191,8 @@ const actions = {
   refreshTokens,
   chooseTool,
   page: (id) => go(id),
+  history: (id, button) => showHistory(id, button.dataset.label, true),
+  historyBack,
   counts: () => go('tasks', oldCounts.pending ? 'pending' : ''),
   close: closeDialog,
   settings,
@@ -2062,12 +2259,18 @@ const actions = {
   },
   detail: (id) => showDetail(id),
   refresh: (_, button) => void refreshRows(false, button),
+  pickInitiator: (id, button) => {
+    if (button.getAttribute('aria-pressed') === 'true') return
+    setInitiator(id)
+    refreshRows()
+  },
   resetfilters: (_, button) => {
     for (const el of all('.filters input, .filters select')) el.value = ''
+    if (page === 'history') setInitiator('')
     $('#query').focus()
     refreshRows(false, button)
   },
-  more: (_, button) => void refreshRows(false, button),
+  more: (_, button, event) => void refreshRows(false, button, event.detail === 0),
   approve: (id) => taskAction('approve', id),
   reject: (id) => taskAction('reject', id),
   cancel: (id) => taskAction('cancel', id),
@@ -2095,7 +2298,7 @@ document.addEventListener('click', async (e) => {
   try {
     // Keep keyboard focus for local actions and let <dialog> remember
     // which control opened it. Only lock buttons during async work.
-    const result = action(b.dataset.id || '', b)
+    const result = action(b.dataset.id || '', b, e)
     if (result instanceof Promise) {
       b.setAttribute('aria-disabled', 'true')
       try {

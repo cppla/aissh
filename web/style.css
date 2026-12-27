@@ -724,7 +724,7 @@ select option { background: var(--panel); color: var(--text); }
 }
 .shell.focus { padding-top: env(safe-area-inset-top); }
 #sidebar, .console { display: flex; flex-direction: column; }
-.top, .identity, .user, .top nav, .side-head, .host, .tabbar, .tools, .quick-bar,
+.top, .identity, .user, .top nav, .side-head, .tabbar, .tools, .quick-bar,
 .tab, #tabs, .connection, #statusbar {
   display: flex;
   align-items: center;
@@ -927,11 +927,16 @@ button.avatar:hover > span { color: var(--accent); }
 #hostlist { min-height: 0; flex: 1; }
 .without-hosts #hostlist { flex: 0 1 auto; }
 .host {
+  --host-action: 30px;
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) repeat(2, var(--host-action));
+  padding-right: 3px;
   position: relative;
   border-radius: 9px;
   border: 1px solid transparent;
   margin-bottom: 2px;
-  gap: 2px;
+  gap: 1px;
   transition: background-color .15s, border-color .15s;
 }
 .host:hover { background: var(--hover); }
@@ -943,10 +948,9 @@ button.avatar:hover > span { color: var(--accent); }
 .host.current:hover { background: var(--active-hover); }
 .host.current .host-main { font-weight: 610; }
 .host-main {
-  flex: 1;
   min-width: 0;
-  gap: 9px;
-  padding: 6px 4px 6px 8px;
+  gap: 6px;
+  padding: 6px 1px 6px 6px;
   line-height: 1.4;
   font-weight: 550;
   justify-content: flex-start;
@@ -961,11 +965,11 @@ button.avatar:hover > span { color: var(--accent); }
 }
 .host-main small {
   margin-top: 1px;
-  font: 11.5px/1.5 var(--mono);
+  font: 11px/1.5 var(--mono);
   color: var(--muted);
 }
 /* Keep identifying suffixes visible on hosts with a shared name prefix. */
-#hostlist .host-main > span:last-child,
+.host-main > span:last-child,
 #hostlist summary span {
   min-width: 0;
   white-space: normal;
@@ -983,6 +987,7 @@ button.avatar:hover > span { color: var(--accent); }
   height: 30px;
   color: var(--muted);
 }
+#hostlist .cloud-glyph { width: 22px; }
 .cloud .cloud-glyph {
   border: 1px solid var(--line);
   border-radius: 9px;
@@ -1005,16 +1010,14 @@ button.avatar:hover > span { color: var(--accent); }
 .current .cloud-glyph b, .connected.current .cloud-glyph::after { box-shadow: 0 0 0 1.5px var(--active); }
 .cloud-glyph.online b, .connected:not(.managed) .cloud-glyph::after { background: var(--led); }
 .host .ib {
-  width: 30px;
-  height: 30px;
+  width: var(--host-action);
+  height: var(--host-action);
   color: var(--dim);
-  margin-right: 4px;
   border-radius: 7px;
 }
-.host .ib:hover { background: var(--panel); color: var(--ink); }
-@media (hover: hover) and (not (any-pointer: coarse)) {
-  .host:not(.current, :hover, :focus-within) .ib { opacity: 0; }
-}
+.host .ib:hover, .host .ib:focus-visible { background: var(--panel); color: var(--ink); }
+.host .host-history-link .icon { width: 16px; height: 16px; }
+.host .host-history-link:is(:hover, :focus-visible) { color: var(--accent); }
 summary {
   display: flex;
   align-items: center;
@@ -1261,8 +1264,8 @@ summary small { flex: none; font-weight: 400; font-size: 11px; padding: 0 2px; m
   :root { --side: 222px; }
   .top { width: 69px; }
   #sidebar { padding-inline: 10px; }
-  .host-main { gap: 7px; padding-left: 6px; }
-  .host-main small { font-size: 11px; }
+  .host-main { padding-left: 5px; }
+  .cloud .cloud-glyph { width: 26px; height: 26px; }
   #statusbar { gap: 13px; padding-inline: 16px; }
 }
 @media (max-width: 1060px) {
@@ -1283,15 +1286,15 @@ summary small { flex: none; font-weight: 400; font-size: 11px; padding: 0 2px; m
   .shell { flex-direction: column; }
   .top {
     width: 100%;
-    height: calc(var(--top) + env(safe-area-inset-top));
+    min-height: calc(var(--top) + env(safe-area-inset-top));
     padding: env(safe-area-inset-top) 15px 0;
     justify-content: space-between;
     gap: 10px;
     border: 0;
     border-bottom: 1px solid var(--line);
   }
-  .top nav { flex: 1; height: 100%; justify-content: center; }
-  .top nav button { padding-inline: 10px; height: 100%; }
+  .top nav { flex: 1; flex-wrap: wrap; align-self: stretch; align-items: stretch; justify-content: center; }
+  .top nav button { padding-inline: 10px; min-height: 32px; }
   .top nav [aria-current]::after {
     content: '';
     position: absolute;
@@ -1309,11 +1312,12 @@ summary small { flex: none; font-weight: 400; font-size: 11px; padding: 0 2px; m
   #sidebar { display: none; }
   .jump kbd { display: none; }
   .jump { justify-content: flex-start; }
+  .mobile-open .terminal-page { position: relative; }
   .mobile-open #sidebar, .mobile-open .backdrop {
     display: flex;
     z-index: 11;
-    position: fixed;
-    inset: calc(var(--top) + env(safe-area-inset-top)) 0 0;
+    position: absolute;
+    inset: 0 calc(0px - env(safe-area-inset-right)) 0 calc(0px - env(safe-area-inset-left));
   }
   .mobile-open .backdrop { background: var(--shade); backdrop-filter: blur(3px); }
   .mobile-open #sidebar {
@@ -1391,17 +1395,21 @@ summary small { flex: none; font-weight: 400; font-size: 11px; padding: 0 2px; m
   .tab > button:first-child .icon { display: none; }
 }
 @media (max-width: 359px) {
-  .top { padding-inline: 9px; }
+  .top { padding-inline: 8px; }
   .top nav button { font-size: 12px; padding-inline: 7px; }
   .tab > button:first-child { gap: 5px; padding-inline: 7px; }
   .tab-picker { font-size: 12px; gap: 4px; padding-inline: 7px 2px; }
   #statusbar { gap: 6px; padding-inline: 9px; }
   #statusbar:has(.connection.open) button .icon { display: none; }
 }
+@media (max-width: 319px) {
+  .top { padding-inline: 6px; }
+  .top .identity { display: none; }
+}
 @media (pointer: coarse) {
   #hostlist summary { min-height: 36px; }
   .side-head button, .close-side { min-height: 36px; }
-  .host .ib { width: 36px; height: 36px; }
+  .host { --host-action: 36px; }
   .host-main { padding-block: 8px; }
 }
 @media (max-height: 540px), (max-width: 820px) and (max-height: 620px) {

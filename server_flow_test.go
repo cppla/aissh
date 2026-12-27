@@ -283,21 +283,35 @@ func TestServerExportFlushError(t *testing.T) {
 
 func TestServerEmbeddedWeb(t *testing.T) {
 	handler := (&App{}).router()
-	for _, name := range []string{"index.html", "app.js", "term.js", "style.css", "vendor/icons.js", "vendor/xterm.js"} {
+	for _, name := range []string{
+		"index.html", "app.js", "term.js", "history.js",
+		"style.css", "panels.css", "history.css",
+		"vendor/icons.js", "vendor/xterm.js",
+	} {
 		path := "/" + name
 		if name == "index.html" {
 			path = "/"
 		}
 		want, err := web.ReadFile("web/" + name)
-		must(t, err)
+		if err != nil {
+			t.Errorf("read embedded %s: %v", name, err)
+			continue
+		}
+		if len(want) == 0 {
+			t.Errorf("empty embedded asset %s", name)
+		}
 		r := httptest.NewRequest("GET", "http://localhost"+path, nil)
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || !bytes.Equal(w.Body.Bytes(), want) {
 			t.Errorf("missing or stale asset %s", name)
 		}
-		if strings.HasSuffix(name, ".js") && !strings.Contains(w.Header().Get("Content-Type"), "javascript") {
-			t.Errorf("invalid module content type for %s", name)
+		mediaType, _, _ := strings.Cut(w.Header().Get("Content-Type"), ";")
+		if strings.HasSuffix(name, ".js") && !strings.Contains(mediaType, "javascript") {
+			t.Errorf("invalid module content type %q for %s", mediaType, name)
+		}
+		if strings.HasSuffix(name, ".css") && mediaType != "text/css" {
+			t.Errorf("invalid stylesheet content type %q for %s", mediaType, name)
 		}
 	}
 }

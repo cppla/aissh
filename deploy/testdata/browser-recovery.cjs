@@ -63,6 +63,91 @@ test('approval survives a lost acknowledgment and one failed status read', { tim
   assert.equal(await p.locator('dialog [data-act=approve]:visible, dialog [data-act=reject]:visible').count(), 0)
 })
 
+test('host history keeps terminal and token activity scoped to the same host', async (t) => {
+  const sockets = []
+  const p = await login(t, {
+    direct: false,
+    prepare: (page) => page.on('websocket', (ws) => sockets.push(ws)),
+  })
+  const session = p.locator('#statusbar [data-act=detail]')
+  const terminal = await session.getAttribute('data-id')
+  const row = (n) => p.locator('.host-history #rows .record[data-id="' + n + '"]')
+  const pick = (who) => p.locator('#initiator [data-act=pickInitiator][data-id="' + who + '"]')
+  // Match the requested filter rather than a background poll for the old one.
+  const change = async (action, who = '', kind = '') => {
+    const [response] = await Promise.all([
+      p.waitForResponse((r) => {
+        const { pathname, searchParams: q } = new URL(r.url())
+        return pathname === '/api/events' && (q.get('initiator') || '') === who && (q.get('kind') || '') === kind
+      }),
+      action(),
+    ])
+    assert.equal(new URL(response.url()).searchParams.get('target'), 'cloud')
+    const rows = await response.json()
+    assert.ok(rows.length && rows.every((v) => v.target === 'cloud'))
+    if (who) assert.equal(await pick(who).getAttribute('aria-pressed'), 'true')
+  }
+  await change(() => p.locator('#sidebar [data-act=history][data-id=cloud]').click())
+  assert.equal(new URL(p.url()).hash, '#hosts/cloud/history')
+  await row(terminal).locator('.history-actor.human').waitFor()
+  await row(id).locator('.history-actor.ai').waitFor()
+  await change(() => pick('human').click(), 'human')
+  await row(id).waitFor({ state: 'detached' })
+  await row(terminal).waitFor()
+  await change(() => pick('ai').click(), 'ai')
+  await row(terminal).waitFor({ state: 'detached' })
+  await row(id).waitFor()
+  await change(() => p.locator('#kind').selectOption('commands'), 'ai', 'commands')
+  await row(id).click()
+  assert.equal(await p.locator('dialog #cmdview').textContent(), 'review-demo')
+  await p.keyboard.press('Escape')
+  await p.locator('[data-act=historyBack]').click()
+  await p.locator('.connection.open').waitFor()
+  assert.equal(await session.getAttribute('data-id'), terminal)
+  assert.equal(sockets.length, 1)
+  assert.ok(!sockets[0].isClosed())
+})
+
+test('a task deep link survives a round trip through filtered host history', async (t) => {
+  const p = await login(t)
+  const task = p.locator('.host-history .record[data-id="' + id + '"]')
+  const ai = p.locator('#initiator [data-id=ai]')
+  await p.locator('dialog [data-act=history][data-id=cloud]').click()
+  await ai.click()
+  await p.locator('#kind').selectOption('commands')
+  await task.waitFor()
+  await p.locator('[data-act=historyBack]').click()
+  assert.equal(await p.locator('dialog #cmdview').textContent(), 'review-demo')
+  assert.equal(new URL(p.url()).hash, '#tasks/' + id)
+  await p.goForward()
+  await task.waitFor()
+  assert.equal(await ai.getAttribute('aria-pressed'), 'true')
+  assert.equal(await p.locator('#kind').inputValue(), 'commands')
+})
+
+test('Back keeps a command draft open until Cancel returns to the task list', async (t) => {
+  const p = await login(t, { direct: false })
+  const submitted = []
+  p.on('request', (r) => {
+    if (r.method() === 'POST' && r.url() === url + '/api/tasks') submitted.push(r.postDataJSON().command)
+  })
+  const command = p.locator('dialog [name=command]')
+  await p.locator('.tools [data-act=newtask]').click()
+  await command.fill('history-seed')
+  await p.locator('#form [type=submit]').click()
+  await p.locator('dialog .status.success').waitFor()
+  await p.locator('dialog [data-act=history][data-id=cloud]').click()
+  await p.locator('.host-history .record').filter({ hasText: 'history-seed' }).click()
+  await p.locator('dialog [data-act=repeat]').click()
+  await command.fill('unsent draft')
+  await p.goBack()
+  assert.equal(await command.inputValue(), 'unsent draft')
+  await p.locator('dialog footer [data-act=close]').click()
+  await p.locator('.table .record').filter({ hasText: 'history-seed' }).waitFor()
+  assert.equal(await p.locator('nav [aria-current=page]').getAttribute('data-id'), 'tasks')
+  assert.deepEqual(submitted, ['history-seed'])
+})
+
 test('resubmitting a draft after a lost response returns exactly the original task', async (t) => {
   const p = await login(t)
   await p.keyboard.press('Escape')
@@ -214,6 +299,25 @@ test('a short error keeps the phone sign-in button in place', async (t) => {
   assert.ok(Math.abs(after.y - before.y) < 1)
   assert.ok(message.y >= after.y + after.height - 1)
   assert.ok(message.y + message.height <= phone.viewport.height + 1)
+})
+
+test('a phone can dismiss the host list and open history without starting another terminal', async (t) => {
+  const sockets = []
+  const p = await login(t, {
+    ...phone, direct: false,
+    prepare: (page) => page.on('websocket', (ws) => sockets.push(ws)),
+  })
+  const toggle = p.locator('.side-toggle')
+  const entry = p.locator('#sidebar [data-act=history][data-id=cloud]')
+  await toggle.tap()
+  await entry.waitFor()
+  await p.locator('.backdrop').tap({ position: { x: phone.viewport.width - 15, y: 100 } })
+  await entry.waitFor({ state: 'hidden' })
+  await toggle.tap()
+  await entry.tap()
+  await p.locator('.host-history .record').first().waitFor()
+  assert.equal(sockets.length, 1)
+  assert.equal(new URL(p.url()).hash, '#hosts/cloud/history')
 })
 
 test('touch users can review the target and submit a multiline command', async (t) => {
