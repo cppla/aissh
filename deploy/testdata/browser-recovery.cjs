@@ -121,6 +121,34 @@ test('a failed refresh must not offer to create a confirmed workspace again', as
   assert.equal(await p.locator('#cloud .managed').count(), 1)
 })
 
+test('one theme switch follows the active view and keeps the terminal connected', async (t) => {
+  let sockets = 0
+  const p = await login(t, {
+    direct: false, colorScheme: 'light',
+    prepare: (page) => page.on('websocket', () => { sockets++ }),
+  })
+  const toggle = p.locator('[data-appearance]:visible')
+  const root = p.locator('html')
+  await p.locator('.screen textarea:focus').waitFor({ state: 'attached' })
+  assert.equal(await root.getAttribute('data-mode'), 'system')
+  assert.equal(await toggle.count(), 1)
+  await toggle.click()
+  assert.equal(await root.getAttribute('data-theme'), 'dark')
+  assert.equal(await p.locator('.screen textarea:focus').count(), 1)
+  await p.locator('[data-act=settings]').click()
+  assert.equal(await toggle.count(), 1)
+  await p.locator('dialog [data-appearance]').click()
+  assert.equal(await root.getAttribute('data-theme'), 'light')
+  assert.equal(await root.getAttribute('data-mode'), 'system')
+  await p.keyboard.press('Escape')
+  await p.locator('dialog').waitFor({ state: 'hidden' })
+  assert.equal(await toggle.count(), 1)
+  await p.locator('[data-act=connect][data-id=cloud]').click()
+  await p.locator('.screen textarea:focus').waitFor({ state: 'attached' })
+  assert.equal(await p.locator('#tabs .tab').count(), 1)
+  assert.equal(sockets, 1)
+})
+
 const phone = {
   viewport: { width: 390, height: 844 },
   hasTouch: true,

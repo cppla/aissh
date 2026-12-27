@@ -450,8 +450,8 @@ async function workspace() {
   renderHosts()
   if (!openLinkedTask()) {
     const initial = findHost('cloud')
-    if (initial) openTerminal(initial)
-    go('terminal')
+    if (initial) connect(initial.id)
+    else go('terminal')
   }
   updateCounts()
   clearInterval(poll)
@@ -568,6 +568,14 @@ async function updateCounts() {
 }
 function go(id, state = '') {
   if (!pages[id]) return
+  selectPage(id)
+  if (id === 'terminal') {
+    layout()
+    fit(true)
+  } else if (id === 'tokens') refreshTokens()
+  else listPage(id, state)
+}
+function selectPage(id) {
   resetTaskLink()
   dialogVersion++
   page = id
@@ -583,14 +591,7 @@ function go(id, state = '') {
   $('.terminal-page').hidden = id !== 'terminal'
   $('#content').hidden = id === 'terminal'
   $('#content').scrollTop = 0
-  if (id === 'terminal') {
-    $('#content').replaceChildren()
-    layout()
-    fit(true)
-  } else if (id === 'tokens') {
-    $('#content').replaceChildren()
-    refreshTokens()
-  } else listPage(id, state)
+  if (id === 'terminal' || id === 'tokens') $('#content').replaceChildren()
 }
 function revealHost() {
   const row = $('#sidebar .host.current')
@@ -744,7 +745,8 @@ function connect(id, fresh = false, saved = '') {
     return
   }
   if (dialog.open) dismiss()
-  go('terminal')
+  // Both paths lay out and focus the chosen terminal. Do not render the old one first.
+  selectPage('terminal')
   if (old) activate(old.uid)
   else openTerminal(host)
   if (saved) toast(saved)

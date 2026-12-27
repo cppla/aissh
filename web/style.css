@@ -321,7 +321,8 @@ select option { background: var(--panel); color: var(--text); }
   color: var(--muted);
 }
 .user .appearance:hover { color: var(--ink); background: var(--hover); }
-body:has(dialog[open] .appearance-setting) #app .appearance { visibility: hidden; }
+/* Check the adjacent dialog only. A body-wide :has() slows terminal font measurement. */
+#app:has(+ dialog[open] .appearance-setting) .appearance { visibility: hidden; }
 .field:has(> .appearance-setting) {
   flex-direction: row;
   align-items: center;
