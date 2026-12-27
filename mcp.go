@@ -10,14 +10,19 @@ import (
 )
 
 type hostQuery struct {
-	Offset int `json:"offset,omitempty" jsonschema:"Start at zero or pass next_offset from list_hosts."`
+	Query  string `json:"query,omitempty" jsonschema:"Case-insensitive text in a name, address, SSH user, group or ID. A search never selects a command target."`
+	Group  string `json:"group,omitempty" jsonschema:"Exact group name, case-insensitive."`
+	Offset int    `json:"offset,omitempty" jsonschema:"Start at zero or pass next_offset from list_hosts."`
 }
 type hostResult struct {
 	Hosts      []Host `json:"hosts"`
 	NextOffset int    `json:"next_offset,omitempty"`
 }
 type taskQuery struct {
-	Before int64 `json:"before,omitempty" jsonschema:"For older tasks pass next_before from list_tasks. Exclusive task ID."`
+	Target string `json:"target,omitempty" jsonschema:"Exact authorized ID returned by list_hosts."`
+	State  string `json:"state,omitempty" jsonschema:"One of pending, queued, running, canceling, canceled, rejected, interrupted, timeout, failed, success."`
+	Query  string `json:"query,omitempty" jsonschema:"Search command summaries and task metadata, or #123 for an exact task ID. Never pass secrets."`
+	Before int64  `json:"before,omitempty" jsonschema:"For older tasks pass next_before from list_tasks. Exclusive task ID."`
 }
 type taskResult struct {
 	Tasks      []Event `json:"tasks"`
@@ -87,7 +92,7 @@ func (p profile) mcpHosts(ctx context.Context, in hostQuery) (hostResult, error)
 	if in.Offset < 0 {
 		return hostResult{}, errors.New("无效的目标列表位置")
 	}
-	list, err := p.hosts(ctx)
+	list, err := p.findHosts(ctx, in)
 	if err != nil {
 		return hostResult{}, err
 	}
@@ -102,7 +107,7 @@ func (p profile) mcpHosts(ctx context.Context, in hostQuery) (hostResult, error)
 }
 
 func (p profile) mcpTasks(ctx context.Context, in taskQuery) (taskResult, error) {
-	list, err := p.tasks(ctx, in.Before)
+	list, err := p.tasks(ctx, in)
 	if err != nil {
 		return taskResult{}, err
 	}
@@ -165,10 +170,10 @@ func (p profile) readOutput(ctx context.Context, in outputQuery) (taskPage, erro
 }
 
 func (p profile) mcp(ctx context.Context) error {
-	s := mcp.NewServer(&mcp.Implementation{Name: "aissh", Version: "1.0.0"}, nil)
+	s := mcp.NewServer(&mcp.Implementation{Name: "aissh", Version: appVersion}, nil)
 	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true}
 	changes := &mcp.ToolAnnotations{DestructiveHint: new(true)}
-	mcp.AddTool(s, &mcp.Tool{Name: "list_hosts", Annotations: readOnly, Description: "List authorized SSH hosts and CloudShell targets. If next_offset is returned, pass it as offset to see more."},
+	mcp.AddTool(s, &mcp.Tool{Name: "list_hosts", Annotations: readOnly, Description: "Find authorized SSH and CloudShell targets by query or group. Use the exact ID for commands. Keep filters when passing next_offset as offset."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in hostQuery) (*mcp.CallToolResult, hostResult, error) {
 			list, e := p.mcpHosts(ctx, in)
 			return nil, list, e
@@ -179,7 +184,7 @@ func (p profile) mcp(ctx context.Context) error {
 			page.Event = commandPreview(page.Event)
 			return nil, page, err
 		})
-	mcp.AddTool(s, &mcp.Tool{Name: "list_tasks", Annotations: readOnly, Description: "List this token's tasks, newest first. Commands are previews. Pass next_before as before to continue."},
+	mcp.AddTool(s, &mcp.Tool{Name: "list_tasks", Annotations: readOnly, Description: "Find this token's tasks by target ID, state or query, newest first. Commands are previews. Keep filters when passing next_before as before."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in taskQuery) (*mcp.CallToolResult, taskResult, error) {
 			list, e := p.mcpTasks(ctx, in)
 			return nil, list, e

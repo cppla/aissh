@@ -60,6 +60,9 @@ func TestMCPContract(t *testing.T) {
 	must(t, err)
 	defer func() { must(t, session.Close()) }()
 
+	if info := session.InitializeResult().ServerInfo; info == nil || info.Version != appVersion || info.Name != "aissh" {
+		t.Fatal("MCP server identity must match the CLI")
+	}
 	tools, err := session.ListTools(ctx, nil)
 	must(t, err)
 	checkMCPToolSchemas(t, tools.Tools)
@@ -101,6 +104,10 @@ func TestMCPContract(t *testing.T) {
 		t.Fatal("incorrect host offset")
 	}
 	call("list_hosts", object{"offset": -1}, nil)
+	call("list_hosts", object{"query": "coDeX"}, &hosts)
+	if len(hosts.Hosts) != 1 || hosts.Hosts[0].ID != space.ID {
+		t.Fatal("search did not find just the requested workspace")
+	}
 	var list struct{ Tasks []Event }
 	call("list_tasks", object{}, &list)
 	if list.Tasks == nil || len(list.Tasks) != 0 {
@@ -123,6 +130,15 @@ func TestMCPContract(t *testing.T) {
 	if pending.ReviewURL != link || retry.ReviewURL != link || review.ReviewURL != link || len(list.Tasks) != 1 || list.Tasks[0].ReviewURL != link {
 		t.Fatal("missing direct approval URL")
 	}
+	call("list_tasks", object{"target": space.ID, "state": "pending", "query": "pwd"}, &list)
+	if len(list.Tasks) != 1 || list.Tasks[0].ID != pending.ID || list.Tasks[0].ReviewURL != link {
+		t.Fatal("filtered results lost the task or approval link")
+	}
+	call("list_tasks", object{"state": "failed"}, &list)
+	if list.Tasks == nil || len(list.Tasks) != 0 {
+		t.Fatal("nonmatching task filter must return an empty list")
+	}
+	call("list_tasks", object{"state": "unknown"}, nil)
 	args["command"] = "date"
 	var conflict struct{ Error string }
 	must(t, json.Unmarshal(s.call("POST", "tasks", args, g.Token, 409), &conflict))
@@ -219,6 +235,9 @@ func TestMCPContract(t *testing.T) {
 
 func checkMCPToolSchemas(t *testing.T, tools []*mcp.Tool) {
 	t.Helper()
+	if len(tools) != 5 {
+		t.Fatalf("expected five tools, got %d", len(tools))
+	}
 	byName := map[string]*mcp.Tool{}
 	for _, tool := range tools {
 		byName[tool.Name] = tool
@@ -254,11 +273,11 @@ func checkMCPToolSchemas(t *testing.T, tools []*mcp.Tool) {
 		case "run_command":
 			fields = append(fields, "timeout", "request_id", "no_wait")
 		case "list_tasks":
-			fields = append(fields, "before")
+			fields = append(fields, "before", "state", "query", "target")
 		case "get_task":
 			fields = append(fields, "offset", "tail", "before")
 		case "list_hosts":
-			fields = append(fields, "offset")
+			fields = append(fields, "offset", "query", "group")
 		}
 		for _, field := range fields {
 			want := "string"

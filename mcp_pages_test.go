@@ -152,10 +152,10 @@ func TestMCPStopOnInvalidLists(t *testing.T) {
 		v := Event{ID: 4, Kind: "task", Target: "cloud", State: "pending"}
 		_ = reply(w, []Event{v, v})
 	})
-	if _, err := p.tasks(t.Context(), 0); err == nil {
+	if _, err := p.tasks(t.Context(), taskQuery{}); err == nil {
 		t.Fatal("duplicate task")
 	}
-	if _, err := p.tasks(t.Context(), 3); err == nil {
+	if _, err := p.tasks(t.Context(), taskQuery{Before: 3}); err == nil {
 		t.Fatal("cursor moved backwards")
 	}
 	if _, err := p.hosts(t.Context()); err == nil {

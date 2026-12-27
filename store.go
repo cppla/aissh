@@ -211,6 +211,7 @@ func newAppWithAdmin(dir, origin string, preset *initialAdmin) (app *App, err er
 type Actor struct {
 	ID, Name, Source, IP string
 	Admin, Auto          bool
+	Expires              int64
 	Hosts                []string
 	Session              *session
 }

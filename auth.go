@@ -239,12 +239,18 @@ func (a *App) changePassword(w http.ResponseWriter, r *http.Request, u Actor) er
 	return reply(w, map[string]bool{"ok": true})
 }
 
+// Diagnostics share the token check but do not mark a token as used.
+func (a *App) bearerActor(r *http.Request) (Actor, error) {
+	header := r.Header.Get("Authorization")
+	if !strings.HasPrefix(header, "Bearer ais_") {
+		return Actor{}, fail(401, "访问令牌格式错误")
+	}
+	return a.tokenActor(r.Context(), "hash", digest(strings.TrimPrefix(header, "Bearer ")))
+}
+
 func (a *App) authenticate(r *http.Request) (Actor, error) {
-	if header := r.Header.Get("Authorization"); header != "" {
-		if !strings.HasPrefix(header, "Bearer ais_") {
-			return Actor{}, fail(401, "访问令牌格式错误")
-		}
-		u, err := a.tokenActor(r.Context(), "hash", digest(strings.TrimPrefix(header, "Bearer ")))
+	if r.Header.Get("Authorization") != "" {
+		u, err := a.bearerActor(r)
 		if err != nil {
 			return Actor{}, err
 		}
@@ -277,7 +283,7 @@ func (a *App) authenticate(r *http.Request) (Actor, error) {
 func (a *App) tokenActor(ctx context.Context, col, s string) (Actor, error) {
 	var u Actor
 	var hosts string
-	err := a.db.QueryRowContext(ctx, "SELECT id,name,hosts,auto FROM tokens WHERE "+col+"=? AND expires>? AND revoked=0", s, now()).Scan(&u.ID, &u.Name, &hosts, &u.Auto)
+	err := a.db.QueryRowContext(ctx, "SELECT id,name,hosts,auto,expires FROM tokens WHERE "+col+"=? AND expires>? AND revoked=0", s, now()).Scan(&u.ID, &u.Name, &hosts, &u.Auto, &u.Expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return u, fail(401, "令牌无效、已过期或已撤销")
 	}
