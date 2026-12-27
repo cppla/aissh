@@ -190,6 +190,8 @@ aissh cancel 123
 
 **断线后先查任务**　提交结果不明确时，先用 `aissh tasks` 或 MCP 的 `list_tasks` 核对。若需要重试，保持令牌、目标、命令和超时不变，沿用原来的 `-key` 或 `request_id`。未指定标识时，客户端会在提交结果不明的错误提示中给出自动生成的值。已有任务将返回原编号。要重新执行，请换一个新值。
 
+**取消任务**　`aissh cancel 123` 和 `cancel_task` 可对同一编号重复请求。返回 `canceling` 时，请用 `aissh task 123` 或 `get_task` 查看最终状态。返回 `canceled` 后仍需核实远端子进程是否退出。若 SSH 在确认执行请求前断线，任务会标为 `interrupted`，命令可能已执行，请先核实再重试。
+
 用本地 stdio 接入 MCP，适合在 Mac 调用远程 AiSSH。按需执行对应的一行。若 AI 应用无法继承终端的 PATH，请把 `aissh` 换成绝对路径，例如 `/Users/you/aissh/bin/aissh`。
 
 ```sh
