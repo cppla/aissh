@@ -120,6 +120,12 @@ func (p profile) hosts(ctx context.Context) ([]Host, error) {
 	}
 	return v, nil
 }
+
+func requestRejected(err error) bool {
+	var api apiError
+	return errors.As(err, &api) && api.status >= 400 && api.status < 500 && api.status != http.StatusRequestTimeout
+}
+
 func (p profile) run(ctx context.Context, input TaskSpec) (taskPage, error) {
 	if err := input.validate(); err != nil {
 		return taskPage{}, err
@@ -144,8 +150,7 @@ func (p profile) run(ctx context.Context, input TaskSpec) (taskPage, error) {
 		}
 		err = errors.New("AiSSH 返回的任务信息不完整或目标不符")
 	}
-	var api apiError
-	if errors.As(err, &api) && api.status >= 400 && api.status < 500 && api.status != http.StatusRequestTimeout {
+	if requestRejected(err) {
 		return taskPage{}, err
 	}
 	// The server may already have executed the command. Never replay it
@@ -221,12 +226,25 @@ func (p profile) requestTask(ctx context.Context, id int64, suffix string, in an
 }
 
 func (p profile) task(ctx context.Context, id int64, cancel bool) (Event, error) {
-	if cancel {
-		v, err := p.requestTask(ctx, id, "/cancel", struct{}{})
+	if !cancel {
+		v, err := p.requestTask(ctx, id, "", nil)
 		return v.Event, err
 	}
-	v, err := p.requestTask(ctx, id, "", nil)
-	return v.Event, err
+	v, err := p.requestTask(ctx, id, "/cancel", struct{}{})
+	if err == nil {
+		if v.State == "canceling" || v.State == "canceled" {
+			return v.Event, nil
+		}
+		err = errors.New("AiSSH 返回的任务状态与取消请求不符")
+	}
+	if id <= 0 || requestRejected(err) {
+		return Event{}, err
+	}
+	check := fmt.Sprintf("aissh task %d", id)
+	if p.via == "MCP" {
+		check = fmt.Sprintf("get_task({\"id\":%d})", id)
+	}
+	return Event{}, fmt.Errorf("无法确认任务 #%d 的取消结果（%w）。请用 %s 核对状态", id, err, check)
 }
 
 func profilePath() (string, error) {

@@ -39,7 +39,7 @@ func TestMCPContract(t *testing.T) {
 	}, "", 200), &g))
 	var loseNext atomic.Bool
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "POST" && r.URL.Path == "/api/tasks" && loseNext.Swap(false) {
+		if r.Method == "POST" && loseNext.Swap(false) {
 			s.handler.ServeHTTP(httptest.NewRecorder(), r)
 			// A successful HTTP status with an interrupted JSON response.
 			fmt.Fprint(w, `{"id":`)
@@ -128,6 +128,11 @@ func TestMCPContract(t *testing.T) {
 	must(t, json.Unmarshal(s.call("POST", "tasks", args, g.Token, 409), &conflict))
 	if msg := call("run_command", args, nil); conflict.Error == "" || !strings.Contains(msg, conflict.Error) {
 		t.Fatalf("missing API conflict detail: %s", msg)
+	}
+	loseNext.Store(true)
+	msg := call("cancel_task", object{"id": pending.ID}, nil)
+	if !strings.Contains(msg, fmt.Sprintf(`get_task({"id":%d})`, pending.ID)) {
+		t.Fatalf("missing cancellation recovery instructions: %s", msg)
 	}
 	call("cancel_task", object{"id": pending.ID}, &canceled)
 	if canceled.ID != pending.ID || canceled.State != "canceled" || canceled.ReviewURL != "" {
@@ -224,6 +229,9 @@ func checkMCPToolSchemas(t *testing.T, tools []*mcp.Tool) {
 		if tool.Annotations == nil || tool.Annotations.ReadOnlyHint != readOnly ||
 			!readOnly && (tool.Annotations.DestructiveHint == nil || !*tool.Annotations.DestructiveHint) {
 			t.Fatalf("incorrect tool annotations for %s", name)
+		}
+		if !readOnly && tool.Annotations.IdempotentHint != (name == "cancel_task") {
+			t.Fatalf("incorrect retry hint for %s", name)
 		}
 		var schema struct {
 			Type       string

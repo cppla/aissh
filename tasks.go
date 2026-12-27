@@ -289,6 +289,12 @@ func (a *App) taskAction(w http.ResponseWriter, r *http.Request, u Actor) error 
 	if action != "cancel" && !u.Admin {
 		return fail(403, "需要管理员审批")
 	}
+	// A retry after a lost response observes the original decision. Don't
+	// signal the worker or record a second cancellation.
+	if action == "cancel" && (v.State == "canceling" || v.State == "canceled") {
+		unlock()
+		return reply(w, v)
+	}
 	h := Host{ID: v.Target, Name: v.Label}
 	var next, detail string
 	var stop func()
@@ -394,7 +400,7 @@ func (a *App) run(parent context.Context, v Event) {
 	ctx, cancel := context.WithTimeout(parent, time.Duration(v.Timeout)*time.Second)
 	defer cancel()
 	output := &limitedOutput{}
-	started := false
+	var attempted, started bool
 	result := func(e error) {
 		cause := ctx.Err()
 		data, _ := output.snapshot(-1)
@@ -416,11 +422,13 @@ func (a *App) run(parent context.Context, v Event) {
 			msg = "已停止等待并请求中断。已派生的远端进程可能继续运行，请核实。"
 		} else if started {
 			state, msg, code = sshExit(e)
+		} else if attempted {
+			state, msg = sshStartFailure(e)
 		} else {
 			state = "failed"
 			msg = message(e)
 			if msg == "服务内部错误" {
-				msg = "无法确认 SSH 执行请求，请核实远端状态"
+				msg = "SSH 任务启动失败"
 			}
 		}
 		a.finish(v.ID, state, msg, code, data)
@@ -485,6 +493,7 @@ func (a *App) run(parent context.Context, v Event) {
 			return
 		}
 	}
+	attempted = true
 	if e = s.Start(cmd); e != nil {
 		result(e)
 		return

@@ -158,7 +158,8 @@ func (p profile) mcp(ctx context.Context) error {
 			v, e := p.mcpOutput(ctx, in)
 			return nil, v, e
 		})
-	mcp.AddTool(s, &mcp.Tool{Name: "cancel_task", Annotations: changes, Description: "Cancel this token's pending or active job. Remote child processes may survive."},
+	cancel := &mcp.ToolAnnotations{DestructiveHint: new(true), IdempotentHint: true}
+	mcp.AddTool(s, &mcp.Tool{Name: "cancel_task", Annotations: cancel, Description: "Cancel this token's pending or active job. Repeating the same cancellation returns its current state. If canceling, check get_task. Remote child processes may survive."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in taskRef) (*mcp.CallToolResult, Event, error) {
 			v, e := p.task(ctx, in.ID, true)
 			return nil, commandPreview(v), e

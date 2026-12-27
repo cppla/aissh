@@ -191,6 +191,10 @@ func sshFixtureWithPTY(t *testing.T, shell func(ssh.Channel, string)) (Host, *at
 }
 
 func sshFixtureWithHandlers(t *testing.T, shell, command func(ssh.Channel, string)) (Host, *atomic.Int32) {
+	return sshFixtureWithExecReply(t, shell, command, nil)
+}
+
+func sshFixtureWithExecReply(t *testing.T, shell, command func(ssh.Channel, string), reply func(*ssh.Request, string)) (Host, *atomic.Int32) {
 	t.Helper()
 	_, key, e := ed25519.GenerateKey(rand.Reader)
 	must(t, e)
@@ -243,6 +247,10 @@ func sshFixtureWithHandlers(t *testing.T, shell, command func(ssh.Channel, strin
 							}
 							var v struct{ Command string }
 							if ssh.Unmarshal(req.Payload, &v) != nil {
+								return
+							}
+							if reply != nil {
+								reply(req, v.Command)
 								return
 							}
 							req.Reply(true, nil)

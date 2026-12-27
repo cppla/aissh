@@ -238,9 +238,21 @@ def check_mcp(token, target):
             assert page["next_offset"] == len(output)
         assert output.decode() == "中" * 17201 + "\n"
         assert call("list_tasks", before=number)["tasks"][0]["id"] == job["id"]
+        active = call("run_command", target=target, command="exec sleep 15")["id"]
+        for _ in range(2):
+            response = call("cancel_task", id=active)
+            assert response["id"] == active and response["state"] in ("canceling", "canceled")
+        for _ in range(60):
+            state = call("get_task", id=active)["state"]
+            if state == "canceled":
+                break
+            assert state == "canceling"
+            time.sleep(.1)
+        assert state == "canceled"
         proc.stdin.close()
         assert proc.wait(timeout=10) == 0
-        print("MCP task retries, UTF-8 output pages and history cursor passed.", flush=True)
+        print("MCP task and cancel retries, UTF-8 output pages and history cursor passed.", flush=True)
+        return active
 
 
 def check_tools():
@@ -349,7 +361,7 @@ done; echo isolated""") == "isolated"
     assert [x["id"] for x in json.loads(client(token, "hosts"))] == [a]
     ran = json.loads(client(token, "run", a, "printf cli-ok"))
     assert ran["source"] == "CLI"
-    check_mcp(token, a)
+    canceled = check_mcp(token, a)
     api("workspaces", token=token, expected=403)
     api("tasks", {"target": remote, "command": "pwd"}, token=token, expected=403)
     pending = api("tasks", {"target": b, "command": "pwd"}, token=limited)
@@ -363,6 +375,8 @@ done; echo isolated""") == "isolated"
         assert h["fingerprint"] == hosts[h["id"]]["fingerprint"]
     assert command("cloud", "cat ~/proof") == "default"
     assert command(a, "cat ~/proof", token=token) == "dev"
+    retry = json.loads(client(token, "cancel", str(canceled)))
+    assert retry["id"] == canceled and retry["state"] == "canceled"
     assert command(remote, "echo ssh-after-recreate") == "ssh-after-recreate"
     assert api("tasks/" + str(ran["id"]), token=token)["output"] == "cli-ok"
     query = "?q=%23" + str(ran["id"])
@@ -409,6 +423,8 @@ done; echo isolated""") == "isolated"
                   and v["state"] == "success"]
         assert task["ip"] and login["ip"] == task["ip"] and login["source"] == source
         assert login["target"] == task["target"] == a and login["owner"] == task["owner"]
+    decision, = [v for v in lines if v.get("parent") == canceled and v["kind"] == "access"]
+    assert decision["source"] == "MCP" and decision["state"] == "success"
     assert any(v["id"] == once["id"] and v["state"] == "interrupted" for v in lines)
     assert [v["seq"] for v in lines] == list(range(1, len(lines) + 1))
     assert any(v.get("target") == b and v["owner"] == "system" for v in lines)

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -256,6 +257,17 @@ func connectSSH(ctx context.Context, h Host, enroll bool) (*ssh.Client, string, 
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return ssh.NewClient(c, ch, req), "", nil
+}
+
+// The server can start a command before the exec acknowledgment reaches
+// us. Never expose the raw Start error: it can contain the full command.
+func sshStartFailure(err error) (state, msg string) {
+	var networkErr net.Error
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) || errors.As(err, &networkErr) {
+		return "interrupted", "未收到 SSH 执行确认，命令可能已执行，请先核实远端状态"
+	}
+	return "failed", "SSH 服务未接受执行请求"
 }
 
 // SSH reports process signals separately from exit statuses. The client
