@@ -187,31 +187,60 @@ def client(token, *args):
 
 
 def check_mcp(token, target):
-    requests = [
-        {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18",
-            "capabilities": {}, "clientInfo": {"name": "smoke", "version": "1"}}},
-        {"method": "notifications/initialized"},
-        {"id": 2, "method": "tools/call", "params": {"name": "list_hosts", "arguments": {}}},
-        {"id": 3, "method": "tools/call", "params": {"name": "run_command", "arguments": {
-            "target": target, "command": "printf mcp-ok"}}},
-    ]
     with subprocess.Popen(client_args("mcp"), text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         proc.stdin.write(token + "\n")
-        for req in requests:
-            proc.stdin.write(json.dumps(dict(req, jsonrpc="2.0")) + "\n")
+        seq = 0
+
+        def request(method, params):
+            nonlocal seq
+            seq += 1
+            req = dict(jsonrpc="2.0", method=method, params=params)
+            if method != "notifications/initialized":
+                req["id"] = seq
+            proc.stdin.write(json.dumps(req) + "\n")
             proc.stdin.flush()
             if "id" in req:
                 assert select.select([proc.stdout], [], [], 15)[0], "MCP timeout"
                 response = json.loads(proc.stdout.readline())
-                assert response.get("id") == req["id"] and "result" in response
-                assert not response["result"].get("isError")
-                if req["id"] == 2:
-                    assert target in json.dumps(response["result"])
-                if req["id"] == 3:
-                    job = response["result"]["structuredContent"]
-                    assert job["source"] == "MCP" and job["target"] == target
+                assert response.get("id") == seq and "result" in response
+                return response["result"]
+
+        def call(name, **args):
+            result = request("tools/call", dict(name=name, arguments=args))
+            assert not result.get("isError"), name
+            text = result["content"][0]["text"]
+            assert json.loads(text) == result["structuredContent"]
+            assert len(text.encode()) < 18000
+            return result["structuredContent"]
+
+        request("initialize", dict(protocolVersion="2025-06-18", capabilities={},
+                                   clientInfo=dict(name="smoke", version="1")))
+        request("notifications/initialized", {})
+        assert [h["id"] for h in call("list_hosts")["hosts"]] == [target]
+        job = call("run_command", target=target, command="printf mcp-ok")
+        assert job["source"] == "MCP" and job["target"] == target
+
+        # Read every output page over the real stdio and HTTPS transports.
+        args = dict(target=target, command='python3 -c "print(chr(0x4e2d)*17201)"',
+                    request_id="fixture-" + secrets.token_hex(12))
+        number = call("run_command", **args)["id"]
+        assert call("run_command", **args)["id"] == number
+        output = bytearray()
+        for _ in range(100):
+            page = call("get_task", id=number, offset=len(output))
+            if page["state"] in ("queued", "running"):
+                time.sleep(.1)
+                continue
+            assert page["state"] == "success" and page["code"] == 0
+            output.extend(page["output"].encode())
+            if "next_offset" not in page:
+                break
+            assert page["next_offset"] == len(output)
+        assert output.decode() == "中" * 17201 + "\n"
+        assert call("list_tasks", before=number)["tasks"][0]["id"] == job["id"]
         proc.stdin.close()
         assert proc.wait(timeout=10) == 0
+        print("MCP task retries, UTF-8 output pages and history cursor passed.", flush=True)
 
 
 def check_tools():

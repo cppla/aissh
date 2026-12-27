@@ -167,8 +167,21 @@ func (a *App) router() http.Handler {
 		if e != nil {
 			return e
 		}
-		if strings.HasPrefix(r.URL.Path, "/api/tasks/") && v.Kind != "task" {
-			return fail(404, "找不到任务")
+		if strings.HasPrefix(r.URL.Path, "/api/tasks/") {
+			if v.Kind != "task" {
+				return fail(404, "找不到任务")
+			}
+			if values, ok := r.URL.Query()["offset"]; ok {
+				offset, err := strconv.Atoi(values[0])
+				if err != nil || len(values) != 1 {
+					return fail(400, "无效的输出位置，请使用上页的 next_offset")
+				}
+				page, err := outputPage(v, offset)
+				if err != nil {
+					return err
+				}
+				return reply(w, page)
+			}
 		}
 		return reply(w, struct {
 			Event

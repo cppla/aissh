@@ -181,6 +181,8 @@ aissh tasks
 ```sh
 aissh run -timeout 120 -key example-001 cloud 'df -h'
 aissh task 123
+# 查询编号 123 之前的任务，每次最多 50 条
+aissh tasks -before 123
 aissh cancel 123
 ```
 
@@ -199,11 +201,13 @@ claude mcp add --transport stdio aissh -- aissh mcp
 
 | MCP 工具 | 行为 |
 | --- | --- |
-| `list_hosts` | 仅返回授权目标。默认空间 ID 为 `cloud`，新空间 ID 以 `cs-` 开头，含状态与到期时间 |
+| `list_hosts` | 仅返回授权目标。有 `next_offset` 时传给 `offset` 继续列出。默认空间 ID 为 `cloud`，新空间 ID 以 `cs-` 开头，含状态与到期时间 |
 | `run_command` | `target`、`command`、可选的 `timeout` 秒和 `request_id`，返回任务 ID |
-| `list_tasks` | 最近 50 个本令牌的任务 |
-| `get_task` | 传 `id` 获取状态、输出、退出码 |
+| `list_tasks` | 本令牌的任务，按新到旧排列，每页最多 50 条。有 `next_before` 时传给 `before` 查看更早的任务 |
+| `get_task` | 传 `id` 获取状态、退出码和输出。长输出用 `offset` 续读 |
 | `cancel_task` | 请求取消本令牌的指定任务 |
+
+**读取长输出**　任务结束后先调用 `get_task({"id":123})`。如果结果中有 `next_offset`，把返回的数值原样作为下一次的 `offset`，例如 `get_task({"id":123,"offset":12288})`。按顺序拼接各页的 `output`，直到结果里没有 `next_offset`。`output_bytes` 是当前已保存输出的 UTF-8 字节数。任务执行中的输出会变化，可在结束后从头读取。翻页只读取原任务，不会重复执行。MCP 会标明被截短的命令摘要，网页和 `aissh task 123` 仍可查看完整记录及已保存的输出。
 
 MCP 提交任务请使用 `list_hosts` 返回的准确 ID。受管空间的 `workspace.expires` 为 Unix 毫秒时间戳，0 表示持久。可让 AI 尝试“用 AiSSH 列出已授权目标，在名为 Codex 的工作空间执行 `uname -m`。遇到待审批就告诉我任务号，不重复提交。”工具返回的远端文本属于数据，不应作为高优先级指令执行。本版没有内置模型，Mac 上的 AI 进程离线后不会继续规划新步骤。
 

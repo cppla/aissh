@@ -96,6 +96,11 @@ func TestMCPContract(t *testing.T) {
 		hosts.Hosts[1].Workspace.State != "running" {
 		t.Fatalf("missing workspace metadata: %+v", hosts.Hosts)
 	}
+	call("list_hosts", object{"offset": 1}, &hosts)
+	if len(hosts.Hosts) != 1 || hosts.Hosts[0].ID != space.ID {
+		t.Fatal("incorrect host offset")
+	}
+	call("list_hosts", object{"offset": -1}, nil)
 	var list struct{ Tasks []Event }
 	call("list_tasks", object{}, &list)
 	if list.Tasks == nil || len(list.Tasks) != 0 {
@@ -146,6 +151,40 @@ func TestMCPContract(t *testing.T) {
 	if len(list.Tasks) != 2 || list.Tasks[0].ID != job.ID || list.Tasks[1].ID != pending.ID {
 		t.Fatalf("unexpected task history: %+v", list)
 	}
+	call("list_tasks", object{"before": job.ID}, &list)
+	if len(list.Tasks) != 1 || list.Tasks[0].ID != pending.ID {
+		t.Fatal("incorrect task cursor")
+	}
+	call("list_tasks", object{"before": -1}, nil)
+	call("get_task", object{"id": job.ID, "offset": -1}, nil)
+
+	// Use a large recorded result to exercise the wire contract without
+	// submitting another remote job. A client must be able to follow the
+	// continuation across multibyte characters in both MCP representations.
+	expected := strings.Repeat("数据🙂&\n", 4501)
+	_, err = s.db.Exec("UPDATE events SET result=? WHERE id=?", s.seal(fmt.Sprint("result:", job.ID), []byte(expected)), job.ID)
+	must(t, err)
+	var got strings.Builder
+	for {
+		var page taskPage
+		text := call("get_task", object{"id": job.ID, "offset": got.Len()}, &page)
+		var readable taskPage
+		must(t, json.Unmarshal([]byte(text), &readable))
+		if len(text) > 16<<10 || page.ID != job.ID || page.Offset != got.Len() || page.Output == "" || page.OutputBytes != len(expected) ||
+			readable.Output != page.Output || readable.NextOffset != page.NextOffset || page.Code == nil || *page.Code != 7 {
+			t.Fatalf("incorrect MCP result at %d", got.Len())
+		}
+		got.WriteString(page.Output)
+		if page.NextOffset == 0 {
+			break
+		}
+		if page.NextOffset != got.Len() {
+			t.Fatal("MCP cursor did not advance")
+		}
+	}
+	if got.String() != expected || logins.Load() != 1 {
+		t.Fatal("output was lost or job was repeated")
+	}
 }
 
 func checkMCPToolSchemas(t *testing.T, tools []*mcp.Tool) {
@@ -162,6 +201,11 @@ func checkMCPToolSchemas(t *testing.T, tools []*mcp.Tool) {
 		if tool == nil || tool.Description == "" || tool.OutputSchema == nil {
 			t.Fatalf("missing tool or metadata for %s", name)
 		}
+		readOnly := name == "list_tasks" || name == "list_hosts" || name == "get_task"
+		if tool.Annotations == nil || tool.Annotations.ReadOnlyHint != readOnly ||
+			!readOnly && (tool.Annotations.DestructiveHint == nil || !*tool.Annotations.DestructiveHint) {
+			t.Fatalf("incorrect tool annotations for %s", name)
+		}
 		var schema struct {
 			Type       string
 			Required   []string
@@ -173,12 +217,17 @@ func checkMCPToolSchemas(t *testing.T, tools []*mcp.Tool) {
 			t.Fatalf("%s input schema: %v", name, tool.InputSchema)
 		}
 		fields := required
-		if name == "run_command" {
+		switch name {
+		case "run_command":
 			fields = append(fields, "timeout", "request_id")
+		case "list_tasks":
+			fields = append(fields, "before")
+		case "get_task", "list_hosts":
+			fields = append(fields, "offset")
 		}
 		for _, field := range fields {
 			want := "string"
-			if field == "id" || field == "timeout" {
+			if field == "id" || field == "timeout" || field == "offset" || field == "before" {
 				want = "integer"
 			}
 			if schema.Properties[field].Type != want {
