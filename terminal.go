@@ -1,0 +1,383 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/coder/websocket"
+	"golang.org/x/crypto/ssh"
+)
+
+// Bash supplies whole accepted command lines. No keylogger: password prompts,
+// editing keystrokes and interactive applications are not treated as commands.
+func bashCommand(tag string) string {
+	rc := `if [ -r "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
+if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0]==4 && BASH_VERSINFO[1]>=4) )) && command -v base64 >/dev/null; then
+  printf '\033]777;TAG;ready;bash\007'
+  set -o history
+  HISTCONTROL=
+  unset HISTIGNORE
+  __aissh_pre() {
+    local line
+    line=$(HISTTIMEFORMAT= builtin history 1)
+    printf '\033]777;TAG;start;%s\007' "$(printf '%s' "$line" | base64 | tr -d '\n')"
+  }
+  __aissh_post() {
+    local rc=$?
+    printf '\033]777;TAG;end;%s\007' "$rc"
+    return "$rc"
+  }
+  PS0='$(__aissh_pre)'$PS0
+  PROMPT_COMMAND="__aissh_post;$PROMPT_COMMAND"
+fi
+`
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
+	cmd := "exec bash --noprofile --rcfile <(printf %s " + quote(strings.ReplaceAll(rc, "TAG", tag)) + ") -i"
+	return `case "$SHELL" in */bash) exec bash -c ` + quote(cmd) + ` ;; *) exec "$SHELL" -l ;; esac`
+}
+
+type streamAudit struct {
+	a                    *App
+	u                    Actor
+	h                    Host
+	id, current          int64
+	start                time.Time
+	prefix, carry, frame []byte
+	total                int
+	truncated, tracked   bool
+}
+
+var historyLine = regexp.MustCompile(`^[ \t]*[0-9]+[ *][ \t]*`)
+
+func (s *streamAudit) mark(data []byte) error {
+	kind, value, ok := strings.Cut(string(data), ";")
+	if !ok {
+		return nil
+	}
+	switch kind {
+	case "ready":
+		if s.tracked || value != "bash" {
+			return nil
+		}
+		if _, err := s.a.db.Exec("UPDATE events SET detail=detail||' · Bash 命令' WHERE id=?", s.id); err != nil {
+			return err
+		}
+		s.tracked = true
+	case "start":
+		b, e := base64.StdEncoding.DecodeString(value)
+		if e != nil {
+			return nil
+		}
+		cmd := strings.TrimSpace(historyLine.ReplaceAllString(string(b), ""))
+		if cmd == "" {
+			return nil
+		}
+		if s.current != 0 {
+			s.a.finish(s.current, "interrupted", "未收到退出码", nil, nil)
+		}
+		id, e := s.a.event(s.u, "command", s.h, cmd, "running", s.id)
+		if e != nil {
+			return e
+		}
+		s.current = id
+	case "end":
+		if s.current == 0 {
+			return nil
+		}
+		code, e := strconv.Atoi(value)
+		if e != nil {
+			return nil
+		}
+		state := "success"
+		if code != 0 {
+			state = "failed"
+		}
+		s.a.finish(s.current, state, "", &code, nil)
+		s.current = 0
+	}
+	return nil
+}
+
+// Extract markers across arbitrary SSH packet boundaries. The rest is binary
+// terminal output (including ANSI sequences), never HTML.
+func (s *streamAudit) feed(data []byte) ([]byte, error) {
+	b := append(s.carry, data...)
+	s.carry = nil
+	var out []byte
+	for len(b) > 0 {
+		i := bytes.Index(b, s.prefix)
+		if i < 0 {
+			keep := 0
+			for n := min(len(s.prefix)-1, len(b)); n > 0; n-- {
+				if bytes.HasSuffix(b, s.prefix[:n]) {
+					keep = n
+					break
+				}
+			}
+			out = append(out, b[:len(b)-keep]...)
+			s.carry = bytes.Clone(b[len(b)-keep:])
+			break
+		}
+		out = append(out, b[:i]...)
+		b = b[i:]
+		j := bytes.IndexByte(b, 7)
+		if j < 0 {
+			if len(b) > 128*1024 {
+				out = append(out, b...)
+			} else {
+				s.carry = b
+			}
+			break
+		}
+		if e := s.mark(b[len(s.prefix):j]); e != nil {
+			return nil, e
+		}
+		b = b[j+1:]
+	}
+	if len(out) > 0 && !s.truncated {
+		n := min(len(out), 8*1024*1024-s.total)
+		s.total += n
+		s.frame = append(s.frame, out[:n]...)
+		s.truncated = n < len(out)
+		if len(s.frame) > 32*1024 {
+			return out, s.flush()
+		}
+	}
+	return out, nil
+}
+func (s *streamAudit) flush() error {
+	if len(s.frame) == 0 {
+		return nil
+	}
+	encrypted := s.a.seal(fmt.Sprint("frame:", s.id), s.frame)
+	_, e := s.a.db.Exec("INSERT INTO frames(session,ms,data) VALUES(?,?,?)", s.id, time.Since(s.start).Milliseconds(), encrypted)
+	if e == nil {
+		s.frame = nil
+	}
+	return e
+}
+func (a *App) recording(w http.ResponseWriter, id int64) error {
+	rows, e := a.db.Query("SELECT ms,data FROM frames WHERE session=? ORDER BY id", id)
+	if e != nil {
+		return e
+	}
+	defer rows.Close()
+	type frame struct {
+		Ms   int64  `json:"ms"`
+		Data []byte `json:"data"`
+	}
+	frames := []frame{}
+	for rows.Next() {
+		var f frame
+		var b []byte
+		if e = rows.Scan(&f.Ms, &b); e != nil {
+			return e
+		}
+		if f.Data, e = a.open(fmt.Sprint("frame:", id), b); e != nil {
+			return e
+		}
+		frames = append(frames, f)
+	}
+	if e = rows.Err(); e != nil {
+		return e
+	}
+	return reply(w, frames)
+}
+func dimensions(c, r int) (int, int) {
+	if c < 10 || c > 500 {
+		c = 100
+	}
+	if r < 3 || r > 200 {
+		r = 28
+	}
+	return c, r
+}
+
+func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
+	a.jobs.Add(1)
+	defer a.jobs.Done()
+	h, e := a.host(r.PathValue("id"))
+	if e != nil {
+		return e
+	}
+	ws, e := websocket.Accept(w, r, nil)
+	if e != nil {
+		return nil
+	}
+	defer ws.Close(websocket.StatusNormalClosure, "session ended")
+	ws.SetReadLimit(256 * 1024)
+	ctx, cancel := context.WithCancel(u.Session.ctx)
+	defer cancel()
+	write := func(t websocket.MessageType, b []byte) error {
+		timeout, stop := context.WithTimeout(ctx, 10*time.Second)
+		defer stop()
+		return ws.Write(timeout, t, b)
+	}
+	status := func(state, msg string) {
+		_ = write(websocket.MessageText, jsonBytes(map[string]string{"state": state, "message": msg}))
+	}
+	cols, _ := strconv.Atoi(r.URL.Query().Get("cols"))
+	rows, _ := strconv.Atoi(r.URL.Query().Get("rows"))
+	cols, rows = dimensions(cols, rows)
+	id, e := a.event(u, "terminal", h, fmt.Sprintf("终端回放 · %d × %d", cols, rows), "running", 0)
+	if e != nil {
+		status("error", "无法创建审计记录")
+		return nil
+	}
+	state, msg := "failed", "无法启动远端终端"
+	tag := randomID(18)
+	audit := streamAudit{a: a, u: u, h: h, id: id, start: time.Now(), prefix: []byte("\x1b]777;" + tag + ";")}
+	defer func() {
+		if audit.current != 0 {
+			a.finish(audit.current, "interrupted", "终端已关闭，未收到退出码", nil, nil)
+		}
+		if audit.truncated {
+			msg += " · 仅保留前 8 MiB 终端输出"
+		}
+		if err := audit.flush(); err != nil {
+			state, msg = "failed", "保存终端输出失败"
+		}
+		a.finish(id, state, msg, nil, nil)
+		if state == "failed" {
+			status("error", msg)
+		} else {
+			status("closed", "终端连接已结束")
+		}
+	}()
+	c, e := a.loginSSH(ctx, u, h, id)
+	if e != nil {
+		msg = message(e)
+		return nil
+	}
+	defer c.Close()
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	defer stop()
+	handshake := time.AfterFunc(20*time.Second, func() { c.Close() })
+	defer handshake.Stop()
+	session, e := c.NewSession()
+	if e != nil {
+		return nil
+	}
+	defer session.Close()
+	input, e := session.StdinPipe()
+	if e != nil {
+		return nil
+	}
+	if e = session.RequestPty("xterm-256color", rows, cols, ssh.TerminalModes{ssh.ECHO: 1}); e != nil {
+		return nil
+	}
+	rd, wr := io.Pipe()
+	defer rd.Close()
+	defer wr.Close()
+	session.Stdout = wr
+	session.Stderr = wr
+	if e = session.Start(bashCommand(tag)); e != nil {
+		return nil
+	}
+	handshake.Stop()
+	status("open", strconv.FormatInt(id, 10))
+	state, msg = "success", "终端已关闭"
+	go func() { _ = session.Wait(); wr.Close() }()
+	go func() {
+		defer cancel()
+		for {
+			typ, data, err := ws.Read(ctx)
+			if err != nil {
+				return
+			}
+			if typ == websocket.MessageBinary {
+				if _, err = input.Write(data); err != nil {
+					return
+				}
+			} else {
+				var size struct {
+					Cols int
+					Rows int
+				}
+				if json.Unmarshal(data, &size) == nil {
+					width, height := dimensions(size.Cols, size.Rows)
+					if session.WindowChange(height, width) != nil {
+						return
+					}
+				}
+			}
+		}
+	}()
+	go func() {
+		tick := time.NewTicker(25 * time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				ping, stop := context.WithTimeout(ctx, 10*time.Second)
+				err := ws.Ping(ping)
+				stop()
+				if err != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	chunks := make(chan []byte)
+	go func() {
+		defer close(chunks)
+		for {
+			b := make([]byte, 32*1024)
+			n, e := rd.Read(b)
+			if n > 0 {
+				select {
+				case chunks <- b[:n]:
+				case <-ctx.Done():
+					return
+				}
+			}
+			if e != nil {
+				return
+			}
+		}
+	}()
+	tick := time.NewTicker(350 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+			if e = audit.flush(); e != nil {
+				state, msg = "failed", "审计存储失败，已断开"
+				return nil
+			}
+		case b, ok := <-chunks:
+			if !ok {
+				return nil
+			}
+			tracked, limited := audit.tracked, audit.truncated
+			out, err := audit.feed(b)
+			if audit.tracked && !tracked {
+				status("audit", "bash")
+			}
+			if audit.truncated && !limited {
+				status("limit", "此会话的输出回放已达 8 MiB 上限")
+			}
+			if err != nil {
+				state, msg = "failed", "审计写入失败，已断开"
+				return nil
+			}
+			if len(out) > 0 && write(websocket.MessageBinary, out) != nil {
+				return nil
+			}
+		}
+	}
+}

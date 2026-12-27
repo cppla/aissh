@@ -1,0 +1,16 @@
+Port 2222
+HostKey /keys/host
+PidFile /run/sshd.pid
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey
+AllowUsers shell
+AuthorizedKeysFile /bridge/id.pub
+DisableForwarding yes
+PermitTunnel no
+PermitUserEnvironment no
+PrintMotd no
+MaxAuthTries 3
+ClientAliveInterval 60
+ClientAliveCountMax 3

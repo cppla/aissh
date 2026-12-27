@@ -1,0 +1,275 @@
+import { $, i, ib, h, page, api, currentHost, toast } from './app.js'
+export const tabs = []
+let sequence = 0,
+  chosen = '',
+  observer,
+  player
+const theme = {
+  background: '#101116',
+  foreground: '#e1e3ed',
+  cursor: '#b2a0ff',
+  cursorAccent: '#101116',
+  selectionBackground: '#594f89aa',
+  black: '#242630',
+  red: '#ff7d86',
+  green: '#5bdfb4',
+  yellow: '#efc778',
+  blue: '#81afff',
+  magenta: '#c099ff',
+  cyan: '#76d8ed',
+  white: '#e1e3ed',
+  brightBlack: '#85899e',
+  brightRed: '#ff9ba1',
+  brightGreen: '#73eac5',
+  brightYellow: '#ffda93',
+  brightBlue: '#98bcff',
+  brightMagenta: '#c7adff',
+  brightCyan: '#a4eeff',
+  brightWhite: '#fff',
+}
+const fontSize = () => Number(localStorage.getItem('font')) || 14
+function terminal(readOnly = false) {
+  return new Terminal({
+    fontFamily: '"SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+    fontSize: readOnly ? 13 : fontSize(),
+    theme,
+    cursorBlink: !readOnly,
+    cursorStyle: 'block',
+    scrollback: 10000,
+    allowProposedApi: false,
+    disableStdin: readOnly,
+    lineHeight: 1.33,
+    macOptionIsMeta: true,
+  })
+}
+const current = () => tabs.find((t) => t.uid === chosen)
+function status() {
+  const t = current(),
+    bar = $('#statusbar')
+  if (!bar) return
+  if (!t) {
+    bar.replaceChildren()
+    return
+  }
+  const online = t.state === 'open',
+    lost = t.state === 'closed'
+  bar.innerHTML = `<span class="connection ${t.state}"><b></b>${online ? '已连接' : lost ? '已断开' : '连接中'}</span>
+ <span class="path">${h(t.host.user)}@${h(t.host.address)}:${t.host.port}</span>
+ ${lost ? `<button data-act="reconnect" data-id="${t.uid}">${i('RefreshCw', 13)}重新连接</button>` : ''}
+ <span class="spacer"></span>${t.record ? `<span class="audit-type" title="${t.tracked ? 'Bash 命令与终端输出' : '当前仅记录终端输出，后台任务始终逐条记录'}">${t.tracked ? 'Bash 命令' : '仅输出'} · ${t.limited ? '回放已满' : '回放'}</span>` : ''}${t.record ? `<button data-act="detail" title="查看终端记录" data-id="${h(t.record)}">${i('FileClock', 14)} 记录 #${h(t.record)}</button>` : ''}
+ <span class="size">${t.term.cols} × ${t.term.rows}</span><span class="encoding">UTF-8</span>`
+}
+export function layout() {
+  const bar = $('#tabs'),
+    screens = $('#screens')
+  if (!bar) return
+  const focus = $('.shell').classList.contains('focus')
+  $('.focus-mode').innerHTML = i(focus ? 'Minimize' : 'Maximize')
+  $('.focus-mode').title = focus ? '退出专注模式 (Esc)' : '专注模式'
+  bar.innerHTML = tabs
+    .map(
+      (t) => `<div class="tab ${chosen === t.uid ? 'active' : ''}">
+ <button data-act="activate" data-id="${t.uid}">${i(t.host.id === 'cloud' ? 'Cloud' : 'SquareTerminal', 16)}<span>${h(t.host.name)}</span><b class="dot ${t.state}"></b></button>
+ ${ib('X', '关闭终端', 'closetab', t.uid)}</div>`,
+    )
+    .join('')
+  $('.tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  $('#no-tab')?.remove()
+  if (!tabs.length)
+    screens.innerHTML = `<div id="no-tab" class="empty"><div class="emptyicon">${i('SquareTerminal', 26)}</div><h3>打开终端</h3><p>连接服务器，或进入 CloudShell 工作空间。</p><button class="btn primary" data-act="palette">${i('Plus')}新建终端</button></div>`
+  for (const t of tabs) t.node.hidden = t.uid !== chosen
+  currentHost(current()?.host.id || '')
+  status()
+}
+export function fit() {
+  requestAnimationFrame(() => {
+    const t = current()
+    if (!t || page !== 'terminal' || t.node.hidden || !t.node.clientWidth) return
+    t.fit.fit()
+    status()
+    if (!$('#dialog').open && !$('.shell')?.classList.contains('mobile-open')) t.term.focus()
+  })
+}
+export function activate(uid) {
+  chosen = uid
+  layout()
+  fit()
+}
+export function full() {
+  $('.shell').classList.toggle('focus')
+  layout()
+  fit()
+}
+export function sendSize() {
+  for (const t of tabs) t.term.options.fontSize = fontSize()
+  fit()
+}
+export function clearTerminal() {
+  const t = current()
+  if (t) {
+    t.term.clear()
+    t.term.focus()
+  }
+}
+function banner(t) {
+  if (t.host.id !== 'cloud') return
+  const lilac = '\x1b[38;2;179;157;255m',
+    muted = '\x1b[38;2;155;161;183m',
+    end = '\x1b[0m'
+  t.term.writeln('')
+  t.term.writeln('  ' + lilac + '❯_   ' + end + '\x1b[1mAiSSH  ' + lilac + 'CloudShell' + end)
+  t.term.writeln('  ' + lilac + '     ' + muted + '/home/shell · 持久化目录' + end)
+  t.term.writeln('')
+}
+function attach(t) {
+  const term = t.term,
+    fitAddon = t.fit
+  fitAddon.fit()
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws'
+  const sock = new WebSocket(
+    `${scheme}://${location.host}/api/terminal/${encodeURIComponent(t.host.id)}?cols=${term.cols}&rows=${term.rows}`,
+  )
+  t.socket = sock
+  sock.binaryType = 'arraybuffer'
+  sock.onmessage = (e) => {
+    if (t.socket !== sock) return
+    if (typeof e.data !== 'string') {
+      term.write(new Uint8Array(e.data))
+      return
+    }
+    const msg = JSON.parse(e.data)
+    if (msg.state === 'audit' || msg.state === 'limit') {
+      if (msg.state === 'audit') t.tracked = true
+      else {
+        t.limited = true
+        toast(msg.message)
+      }
+      status()
+    } else if (msg.state === 'open') {
+      t.state = 'open'
+      t.record = msg.message
+      banner(t)
+      layout()
+      if (t === current()) fit()
+    } else {
+      t.state = 'closed'
+      term.writeln('\r\n\x1b[33m' + msg.message + '\x1b[0m')
+      layout()
+    }
+  }
+  sock.onclose = () => {
+    if (t.socket !== sock) return
+    if (t.state !== 'closed') term.writeln('\r\n\x1b[33m连接已断开，可点击下方重新连接。\x1b[0m')
+    t.state = 'closed'
+    layout()
+  }
+}
+export function reconnect(uid) {
+  const t = tabs.find((t) => t.uid === uid)
+  if (!t) return
+  t.socket?.close()
+  t.term.reset()
+  t.state = 'connecting'
+  t.record = null
+  t.tracked = false
+  t.limited = false
+  activate(uid)
+  attach(t)
+}
+export function openTerminal(host) {
+  if (tabs.length >= 16) {
+    toast('最多同时打开 16 个终端')
+    return
+  }
+  const node = document.createElement('div')
+  node.className = 'screen'
+  $('#screens').append(node)
+  const term = terminal(),
+    addon = new FitAddon.FitAddon()
+  const t = { uid: String(++sequence), host, node, term, fit: addon, state: 'connecting' }
+  term.loadAddon(addon)
+  term.open(node)
+  term.onData((data) => {
+    if (t.socket?.readyState === 1 && t.state === 'open') {
+      const raw = new TextEncoder().encode(data)
+      for (let k = 0; k < raw.length; k += 32768) t.socket.send(raw.subarray(k, k + 32768))
+    }
+  })
+  term.onResize((size) => {
+    if (t.socket?.readyState === 1) t.socket.send(JSON.stringify(size))
+    if (current() === t) status()
+  })
+  tabs.push(t)
+  activate(t.uid)
+  attach(t)
+  if (!observer) {
+    observer = new ResizeObserver(fit)
+    observer.observe($('#screens'))
+  }
+}
+function dispose(t) {
+  const sock = t.socket
+  t.socket = null
+  sock?.close()
+  t.term.dispose()
+  t.node.remove()
+}
+export function closeTab(uid) {
+  const idx = tabs.findIndex((t) => t.uid === uid)
+  if (idx < 0) return
+  const [t] = tabs.splice(idx, 1)
+  dispose(t)
+  if (chosen === uid) chosen = tabs[Math.min(idx, tabs.length - 1)]?.uid || ''
+  layout()
+  fit()
+}
+export function disposeAll() {
+  observer?.disconnect()
+  observer = null
+  disposeReplay()
+  chosen = ''
+  for (const t of tabs) dispose(t)
+  tabs.length = 0
+}
+export function disposeReplay() {
+  if (player) {
+    clearTimeout(player.timer)
+    player.term?.dispose()
+    player = null
+  }
+}
+export async function playRecording(id) {
+  const root = $('#player')
+  root.innerHTML = '<small>正在读取会话输出…</small>'
+  const data = await api('recordings/' + id)
+  if (!root.isConnected) return
+  if (!data.length) {
+    root.innerHTML = '<p class="explain">暂时没有终端输出</p>'
+    return
+  }
+  root.innerHTML = `<div class="replay-actions"><span>终端输出 · 只读</span><button class="btn" id="replay">${i('Play', 15)}回放</button></div><div class="replay"></div>`
+  const term = terminal(true),
+    fit = new FitAddon.FitAddon()
+  const p = (player = { term })
+  term.loadAddon(fit)
+  term.open($('.replay'))
+  fit.fit()
+  const write = (b) => term.write(Uint8Array.from(atob(b.data), (x) => x.charCodeAt(0)))
+  for (const frame of data) write(frame)
+  const b = $('#replay')
+  b.onclick = () => {
+    clearTimeout(p.timer)
+    term.reset()
+    let index = 0
+    b.innerHTML = i('RotateCcw', 15) + '重新回放'
+    function step() {
+      if (player !== p) return
+      write(data[index])
+      index++
+      if (index < data.length)
+        p.timer = setTimeout(step, Math.max(10, Math.min(1200, data[index].ms - data[index - 1].ms)))
+      else b.innerHTML = i('Play', 15) + '回放'
+    }
+    step()
+  }
+}

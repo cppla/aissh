@@ -1,0 +1,327 @@
+package main
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+const schema = `
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=FULL;
+PRAGMA busy_timeout=5000;
+CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS hosts (
+ id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, public BLOB NOT NULL, secret BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tokens (
+ id TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, hosts TEXT NOT NULL,
+ auto INTEGER NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0,
+ revoked INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS events (
+ id INTEGER PRIMARY KEY, at INTEGER NOT NULL, updated INTEGER NOT NULL, kind TEXT NOT NULL,
+ actor TEXT NOT NULL, owner TEXT NOT NULL, source TEXT NOT NULL, ip TEXT NOT NULL,
+ target TEXT NOT NULL, label TEXT NOT NULL, detail TEXT NOT NULL, state TEXT NOT NULL,
+ parent INTEGER DEFAULT 0, code INTEGER, msg TEXT DEFAULT '', timeout INTEGER DEFAULT 0,
+ secret BLOB, result BLOB, nonce TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS dedup ON events(owner,nonce) WHERE nonce IS NOT NULL;
+CREATE INDEX IF NOT EXISTS by_kind ON events(kind,id);
+CREATE INDEX IF NOT EXISTS by_owner ON events(owner,kind,id);
+CREATE INDEX IF NOT EXISTS task_state ON events(kind,state,id);
+CREATE TABLE IF NOT EXISTS frames (
+ id INTEGER PRIMARY KEY, session INTEGER NOT NULL, ms INTEGER NOT NULL, data BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS recordings ON frames(session,id);
+`
+
+type App struct {
+	db          *sql.DB
+	vault       cipher.AEAD
+	dir, origin string
+	cloud       *Host
+
+	authMu   sync.Mutex
+	sessions map[string]*session
+	failures map[string][]time.Time
+
+	tasksMu sync.Mutex
+	running map[int64]func()
+	workers chan struct{}
+	jobs    sync.WaitGroup
+}
+
+func now() int64 { return time.Now().UnixMilli() }
+func randomID(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+func digest(s string) string                      { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
+func (a *App) seal(scope string, b []byte) []byte { return a.vault.Seal(nil, nil, b, []byte(scope)) }
+func (a *App) open(scope string, b []byte) ([]byte, error) {
+	return a.vault.Open(nil, nil, b, []byte(scope))
+}
+
+func secureFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	return err
+}
+
+func newApp(dir, origin string) (app *App, err error) {
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	file := filepath.Join(dir, "aissh.db")
+	keyfile := filepath.Join(dir, "master.key")
+	key, err := os.ReadFile(keyfile)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, e := os.Stat(file); !errors.Is(e, os.ErrNotExist) {
+			return nil, errors.New("缺少原 master.key，请恢复备份")
+		}
+		key = make([]byte, 32)
+		if _, err = rand.Read(key); err != nil {
+			return nil, err
+		}
+		if err = secureFile(keyfile, key); err != nil {
+			return nil, err
+		}
+	} else if err != nil {
+		return nil, err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	vault, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", file)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			db.Close()
+		}
+	}()
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec(schema); err != nil {
+		return nil, err
+	}
+	if err = os.Chmod(file, 0600); err != nil {
+		return nil, err
+	}
+	a := &App{db: db, vault: vault, dir: dir, origin: origin, sessions: make(map[string]*session), failures: make(map[string][]time.Time), running: make(map[int64]func()), workers: make(chan struct{}, 8)}
+	var check []byte
+	err = db.QueryRow("SELECT v FROM settings WHERE k='keycheck'").Scan(&check)
+	if err == sql.ErrNoRows {
+		_, err = db.Exec("INSERT INTO settings(k,v) VALUES('keycheck',?)", a.seal("keycheck", []byte("aissh")))
+	} else if err == nil {
+		_, err = a.open("keycheck", check)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("校验 master.key 失败: %w", err)
+	}
+	var count int
+	if err = db.QueryRow("SELECT count(*) FROM settings WHERE k='password'").Scan(&count); err != nil {
+		return nil, err
+	}
+	if count == 0 {
+		path := filepath.Join(dir, "setup-code")
+		if err = secureFile(path, []byte(randomID(24)+"\n")); err != nil && !os.IsExist(err) {
+			return nil, err
+		}
+		log.Println("首次使用，请在本机执行 aissh setup-code 获取一次性初始化码")
+	}
+	// A crash may have happened after dispatch. Never replay a command on startup.
+	_, err = db.Exec("UPDATE events SET state='interrupted',secret=NULL,msg='服务已重启，请核实远端执行状态',updated=? WHERE state IN ('running','queued','canceling')", now())
+	if err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+type Actor struct {
+	ID, Name, Source, IP string
+	Admin, Auto          bool
+	Hosts                []string
+	Session              *session
+}
+
+func (u Actor) allows(id string) bool {
+	if u.Admin {
+		return true
+	}
+	for _, h := range u.Hosts {
+		if h == id {
+			return true
+		}
+	}
+	return false
+}
+
+type Event struct {
+	ID      int64  `json:"id"`
+	At      int64  `json:"at"`
+	Updated int64  `json:"updated"`
+	Kind    string `json:"kind"`
+	Actor   string `json:"actor"`
+	Owner   string `json:"owner,omitempty"`
+	Source  string `json:"source"`
+	IP      string `json:"ip,omitempty"`
+	Target  string `json:"target"`
+	Label   string `json:"label"`
+	Detail  string `json:"detail"`
+	State   string `json:"state"`
+	Parent  int64  `json:"parent,omitempty"`
+	Code    *int   `json:"code,omitempty"`
+	Msg     string `json:"message,omitempty"`
+	Timeout int    `json:"timeout,omitempty"`
+	Output  string `json:"output,omitempty"`
+}
+
+const fields = "id,at,updated,kind,actor,owner,source,ip,target,label,detail,state,parent,code,msg,timeout"
+
+func readEvent(r interface{ Scan(...any) error }) (v Event, err error) {
+	err = r.Scan(&v.ID, &v.At, &v.Updated, &v.Kind, &v.Actor, &v.Owner, &v.Source, &v.IP, &v.Target, &v.Label, &v.Detail, &v.State, &v.Parent, &v.Code, &v.Msg, &v.Timeout)
+	return
+}
+
+var authHeader = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*)(bearer|basic)\s+[^\s"']+`)
+var secrets = regexp.MustCompile(`(?i)((?:password|passwd|secret|token|api[_-]?key|authorization)\s*[:=]\s*|--(?:password|token|secret|api-key)\s+|bearer\s+)(?:"[^"]*"|'[^']*'|[^\s]+)`)
+var apiKey = regexp.MustCompile(`ais_[A-Za-z0-9_-]{32,}`)
+
+func redact(s string) string {
+	s = authHeader.ReplaceAllString(s, "$1••••••")
+	return apiKey.ReplaceAllString(secrets.ReplaceAllString(s, "$1••••••"), "ais_••••••")
+}
+
+func (a *App) event(u Actor, kind string, h Host, detail, state string, parent int64) (int64, error) {
+	ts := now()
+	r, err := a.db.Exec(`INSERT INTO events(at,updated,kind,actor,owner,source,ip,target,label,detail,state,parent) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		ts, ts, kind, u.Name, u.ID, u.Source, u.IP, h.ID, h.label(), redact(detail), state, parent)
+	if err != nil {
+		return 0, err
+	}
+	return r.LastInsertId()
+}
+func (a *App) record(u Actor, kind string, h Host, detail, state string, parent int64) error {
+	_, err := a.event(u, kind, h, detail, state, parent)
+	return err
+}
+func (a *App) finish(id int64, state, msg string, code *int, result []byte) {
+	var data []byte
+	if result != nil {
+		data = a.seal(fmt.Sprint("result:", id), result)
+	}
+	if _, err := a.db.Exec("UPDATE events SET updated=?,state=?,msg=?,code=?,result=?,secret=NULL WHERE id=?", now(), state, msg, code, data, id); err != nil {
+		log.Printf("审计写入失败 #%d: %v", id, err)
+	}
+}
+
+func (a *App) getEvent(u Actor, id int64, output bool) (Event, error) {
+	v, err := readEvent(a.db.QueryRow("SELECT "+fields+" FROM events WHERE id=?", id))
+	if err == sql.ErrNoRows || err == nil && !u.Admin && (v.Owner != u.ID || v.Kind != "task" || !u.allows(v.Target)) {
+		return Event{}, fail(404, "找不到记录")
+	}
+	if err != nil {
+		return v, err
+	}
+	if !u.Admin {
+		v.IP = ""
+	}
+	if output && v.Kind == "task" {
+		var b []byte
+		if err = a.db.QueryRow("SELECT result FROM events WHERE id=?", id).Scan(&b); err != nil {
+			return v, err
+		}
+		if len(b) > 0 {
+			plain, e := a.open(fmt.Sprint("result:", id), b)
+			if e != nil {
+				return v, e
+			}
+			v.Output = string(plain)
+		}
+	}
+	return v, nil
+}
+func (a *App) events(u Actor, kind, q, state, target string, before int64) ([]Event, error) {
+	query := "SELECT " + fields + " FROM events WHERE 1=1"
+	args := []any{}
+	add := func(s string, x any) { query += " AND " + s; args = append(args, x) }
+	if !u.Admin {
+		kind = "task"
+		add("owner=?", u.ID)
+	}
+	if kind != "" {
+		add("kind=?", kind)
+	}
+	if state != "" {
+		add("state=?", state)
+	}
+	if target != "" {
+		add("target=?", target)
+	}
+	if before > 0 {
+		add("id<?", before)
+	}
+	if q != "" {
+		add("instr(lower(detail||' '||actor||' '||label||' '||ip||' '||source||' '||id),lower(?))>0", strings.TrimSpace(q))
+	}
+	rows, err := a.db.Query(query+" ORDER BY id DESC LIMIT 50", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	list := []Event{}
+	for rows.Next() {
+		v, e := readEvent(rows)
+		if e != nil {
+			return nil, e
+		}
+		if !u.Admin {
+			v.IP = ""
+			if !u.allows(v.Target) {
+				continue
+			}
+		}
+		list = append(list, v)
+	}
+	return list, rows.Err()
+}
+func jsonBytes(x any) []byte {
+	b, err := json.Marshal(x)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}

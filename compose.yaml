@@ -1,0 +1,51 @@
+services:
+  aissh:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      cloud:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${AISSH_PORT:-8022}:8080"
+    environment:
+      AISSH_ORIGIN: "${AISSH_ORIGIN:-}"
+      AISSH_TRUST_PROXY: "${AISSH_TRUST_PROXY:-0}"
+      AISSH_CLOUD_DIR: /bridge
+      AISSH_CLOUD_ADDR: cloud:2222
+    volumes:
+      - data:/data
+      - bridge:/bridge:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      start_period: 5s
+      timeout: 3s
+      retries: 3
+  cloud:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.cloud
+    hostname: cloudshell
+    restart: unless-stopped
+    volumes:
+      - home:/home/shell
+      - bridge:/bridge
+      - keys:/keys
+    pids_limit: 256
+    mem_limit: 768m
+    cpus: 1.5
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /run/sshd.pid && kill -0 $$(cat /run/sshd.pid)"]
+      interval: 5s
+      timeout: 3s
+      retries: 8
+volumes:
+  data:
+  home:
+  bridge:
+  keys:

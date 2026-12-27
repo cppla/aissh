@@ -1,0 +1,12 @@
+*
+!go.mod
+!go.sum
+!*.go
+*_test.go
+!web/
+!web/**
+!deploy/
+deploy/*
+!deploy/cloud-entry.sh
+!deploy/sshd_config
+!LICENSE

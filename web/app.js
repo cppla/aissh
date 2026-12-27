@@ -1,0 +1,818 @@
+import icons from './vendor/icons.js'
+import {
+  openTerminal,
+  tabs,
+  activate,
+  closeTab,
+  fit,
+  sendSize,
+  clearTerminal,
+  full,
+  reconnect,
+  playRecording,
+  disposeReplay,
+  disposeAll,
+  layout,
+} from './term.js'
+
+export const $ = (s, root = document) => root.querySelector(s)
+const all = (s, root = document) => [...root.querySelectorAll(s)]
+export const h = (s = '') =>
+  String(s ?? '').replace(
+    /[&<>"']/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
+  )
+export const i = (name, size = 17) =>
+  `<svg width="${size}" height="${size}" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`
+export const ib = (name, label, action, id = '', cls = '') =>
+  `<button type="button" class="ib ${cls}" title="${h(label)}" aria-label="${h(label)}" data-act="${action}" data-id="${h(id)}">${i(name)}</button>`
+const btn = (name, label, action, id = '', cls = '') =>
+  `<button type="button" class="btn ${cls}" data-act="${action}" data-id="${h(id)}">${name ? i(name, 16) : ''}${h(label)}</button>`
+const logo = `<div class="logo"><img src="/mark.svg" width="30" height="30" alt="">AiSSH</div>`
+const root = $('#app'),
+  dialog = $('#dialog')
+export let hosts = [],
+  page = 'terminal'
+let toastTimer,
+  loggedIn = false,
+  poll,
+  visibleDetail = 0,
+  records = [],
+  filterTimer,
+  requestNumber = 0,
+  modalTimer,
+  activeTarget = '',
+  oldCounts = {}
+const kinds = {
+  task: '后台任务',
+  command: '交互命令',
+  terminal: '终端会话',
+  ssh: 'SSH 登录',
+  login: '网页登录',
+  host: '主机管理',
+  access: '授权与审批',
+}
+const states = {
+  pending: '待审批',
+  queued: '排队中',
+  running: '运行中',
+  canceling: '取消中',
+  canceled: '已取消',
+  rejected: '已拒绝',
+  interrupted: '已中断',
+  timeout: '已超时',
+  failed: '失败',
+  success: '成功',
+}
+const pages = {
+  terminal: ['SquareTerminal', '终端'],
+  tasks: ['ListChecks', '任务'],
+  events: ['History', '审计'],
+  tokens: ['Cable', 'AI 接入'],
+}
+const status = (s) => `<span class="status ${h(s)}"><b></b>${h(states[s] || s)}</span>`
+const date = (t) => (t ? new Date(t).toLocaleString('sv-SE', { hour12: false }) : '—')
+const compact = (t) => date(t).slice(5, 16)
+const seconds = (ms) =>
+  ms < 1000
+    ? ms + ' ms'
+    : ms < 60000
+      ? (ms / 1000).toFixed(1) + ' 秒'
+      : Math.floor(ms / 60000) + ' 分 ' + Math.floor((ms / 1000) % 60) + ' 秒'
+export const findHost = (id) => hosts.find((x) => x.id === id)
+const groupName = (g) => g || '未分组'
+const options = (items, value) =>
+  Object.entries(items)
+    .map(([id, name]) => `<option value="${h(id)}" ${id === value ? 'selected' : ''}>${h(name)}</option>`)
+    .join('')
+const hostOptions = (value) => options(Object.fromEntries(hosts.map((h) => [h.id, h.name])), value)
+const field = (name, content, extra = '') =>
+  `<label class="field"><span>${h(name)}</span>${content}${extra}</label>`
+const info = (text, icon = 'ShieldCheck') => `<div class="note">${i(icon, 16)}<div>${text}</div></div>`
+const errorBox = '<div class="error" role="alert" hidden></div>'
+const password = (name, auto, placeholder = '', required = true) =>
+  `<div class="input icon-input">${i('LockKeyhole')}<input name="${name}" type="password" ${required ? 'required' : ''} placeholder="${h(placeholder)}" autocomplete="${auto}">${ib('Eye', '显示或隐藏密码', 'reveal')}</div>`
+const search = (id, placeholder) =>
+  `<div class="input search">${i('Search', 16)}<input id="${id}" type="search" placeholder="${h(placeholder)}" aria-label="${h(placeholder)}"></div>`
+const active = (v) => ['queued', 'running', 'canceling'].includes(v.state)
+const empty = (icon, name, hint, action = '') =>
+  `<div class="empty"><div class="emptyicon">${i(icon, 27)}</div><h3>${h(name)}</h3><p>${h(hint)}</p>${action}</div>`
+export function toast(text) {
+  const el = $('#toast')
+  el.textContent = text
+  el.classList.add('visible')
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => el.classList.remove('visible'), 3400)
+}
+export async function api(path, body, method = body ? 'POST' : 'GET') {
+  const res = await fetch('/api/' + path, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+    cache: 'no-store',
+  })
+  const data = await res.json()
+  if (!res.ok) {
+    if (res.status === 401 && loggedIn) {
+      logoutUI()
+      toast('登录已过期')
+    }
+    throw new Error(data.error || '请求失败')
+  }
+  return data
+}
+function showError(el, err) {
+  const error = $('.error', el)
+  if (error && error.isConnected) {
+    error.textContent = err.message
+    error.hidden = false
+  } else toast(err.message)
+}
+function bindForm(form, fn) {
+  form.onsubmit = async (event) => {
+    event.preventDefault()
+    const b = $('[type=submit]', form)
+    if (b.disabled) return
+    b.disabled = true
+    const el = $('.error', form)
+    if (el) el.hidden = true
+    try {
+      await fn(Object.fromEntries(new FormData(form)), form)
+    } catch (err) {
+      showError(form, err)
+    } finally {
+      b.disabled = false
+    }
+  }
+}
+function modal(title, html, cls = '') {
+  clearInterval(modalTimer)
+  visibleDetail = 0
+  disposeReplay()
+  dialog.className = cls
+  dialog.innerHTML = `<div class="modal-title"><h2>${h(title)}</h2>${ib('X', '关闭', 'close')}</div>${html}`
+  if (!dialog.open) dialog.showModal()
+  dialog.scrollTop = 0
+}
+function dismiss() {
+  clearInterval(modalTimer)
+  visibleDetail = 0
+  disposeReplay()
+  dialog.close()
+  dialog.replaceChildren()
+  if (page === 'terminal' && loggedIn) fit()
+}
+dialog.addEventListener('cancel', (e) => {
+  e.preventDefault()
+  dismiss()
+})
+dialog.addEventListener('click', (e) => {
+  if (e.target === dialog) {
+    const r = dialog.getBoundingClientRect()
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) dismiss()
+  }
+})
+function formModal(title, html, submit, fn, cls = '', extra = '') {
+  modal(
+    title,
+    `<form id="form"><div class="body">${html}${errorBox}</div><footer>${extra}${btn('', '取消', 'close')}<button class="btn primary" type="submit">${h(submit)}</button></footer></form>`,
+    cls,
+  )
+  bindForm($('#form'), fn)
+}
+function confirmAction(title, text, label, fn) {
+  formModal(
+    title,
+    `<p class="explain">${h(text)}</p>`,
+    label,
+    async () => {
+      await fn()
+      dismiss()
+    },
+    'compact danger-confirm',
+  )
+}
+async function copy(text) {
+  try {
+    await navigator.clipboard.writeText(text)
+    toast('已复制')
+    return true
+  } catch {
+    toast('浏览器不允许自动复制，请选中内容手动复制')
+  }
+}
+
+function loginView(setup) {
+  const title = setup ? '初始化工作台' : '欢迎回来'
+  document.title = title + ' · AiSSH'
+  root.innerHTML = `<main class="auth">
+ <section class="auth-art">${logo}<div class="art-visual"><img src="/stack.svg" alt=""></div>
+ <div class="art-text"><span class="art-kicker"><b></b> AISSH WORKSPACE</span>
+ <h1>连接你的服务器</h1><p>Web SSH <em>·</em> CloudShell <em>·</em> AI 接入</p></div></section>
+ <section class="auth-pane"><form class="signin">${logo}<div class="login-key">${i(setup ? 'ShieldCheck' : 'Fingerprint', 28)}</div>
+ <h2>${title}</h2>
+ <p>${setup ? '创建个人管理员密码，完成首次设置。' : '输入管理员密码，登录 AiSSH 工作台。'}</p>
+ ${setup ? field('一次性初始化码', '<input name="setup" autocomplete="off" required placeholder="粘贴服务端生成的初始化码">', `<small>在部署目录运行以下命令获取</small><div class="code">docker compose exec aissh aissh setup-code${ib('Copy', '复制命令', 'copycode')}</div>`) : ''}
+ <input type="hidden" name="username" autocomplete="username" value="admin">
+ ${field(setup ? '设置密码' : '管理员密码', password('password', setup ? 'new-password' : 'current-password', setup ? '至少 12 位' : '请输入密码'))}
+ ${setup ? field('确认密码', password('confirm', 'new-password', '再次输入密码')) : ''}
+ ${errorBox}
+ <button class="btn primary wide" type="submit">${setup ? '创建并进入工作台' : '登录'}${i('ArrowRight')}</button>
+ </form></section></main>`
+
+  bindForm($('.signin'), async ({ password, confirm, setup: code }) => {
+    if (setup && password !== confirm) throw Error('两次输入的密码不一致')
+    await api('login', { password, setup: code })
+    await workspace()
+  })
+}
+function logoutUI() {
+  loggedIn = false
+  clearInterval(poll)
+  clearTimeout(filterTimer)
+  requestNumber++
+  dismiss()
+  disposeAll()
+  hosts = []
+  records = []
+  page = 'terminal'
+  oldCounts = {}
+  root.className = ''
+  loginView(false)
+}
+async function workspace() {
+  hosts = await api('hosts')
+  loggedIn = true
+  root.innerHTML = `<div class="shell">
+  <header class="top"><div class="identity">${logo}${ib('PanelLeft', '展开或收起主机栏', 'sidebar')}</div>
+  <nav>${Object.entries(pages)
+    .map(
+      ([id, [icon, label]]) =>
+        `<button data-act="page" data-id="${id}">${i(icon, 18)}<span>${label}</span>${id === 'tasks' ? '<b id="counts" hidden></b>' : ''}</button>`,
+    )
+    .join('')}</nav>
+  <div class="user"><button class="jump" data-act="palette">${i('Search', 15)}<span>快速连接</span><kbd>⌘ K</kbd></button>
+  <button class="avatar" data-act="settings" title="账户与设置" aria-label="账户与设置">${i('User', 18)}</button></div>
+  </header>
+  <div class="terminal-page"><aside id="sidebar"><div class="side-head">工作空间</div><div id="cloud"></div>
+   <div class="side-head hosts-label">主机 <span id="total"></span>${ib('Plus', '添加主机', 'addhost')}</div>
+   <div id="hostlist"></div>
+   <div class="side-foot">${btn('Plus', '添加主机', 'addhost', '', 'outline')}</div></aside>
+   <div class="backdrop" data-act="sidebar"></div>
+   <main class="console"><div class="tabbar"><div id="tabs"></div>${ib('Plus', '新建终端', 'palette')}<div class="tools">
+    ${ib('Trash2', '清空终端', 'clear')}${ib('Maximize', '专注模式', 'full', '', 'focus-mode')}
+    <div class="divider"></div>${btn('Play', '后台执行', 'newtask', '', 'subtle')}
+   </div></div><div id="screens"></div><div id="statusbar"></div></main></div>
+  <main id="content" hidden></main></div>`
+  renderHosts()
+  go('terminal')
+  if (findHost('cloud')) connect('cloud')
+  updateCounts()
+  clearInterval(poll)
+  poll = setInterval(() => {
+    if (!document.hidden && loggedIn) updateCounts()
+  }, 3500)
+}
+async function updateCounts() {
+  try {
+    const c = await api('counts')
+    const badge = $('#counts')
+    if (!badge) return
+    badge.hidden = !c.pending && !c.running
+    badge.className = c.pending ? 'pending' : 'running'
+    badge.textContent = c.pending || c.running
+    if (oldCounts.pending != null && c.pending > oldCounts.pending && page !== 'tasks')
+      toast('有新的 AI 任务等待审批')
+    oldCounts = c
+    if (page === 'tasks' && !dialog.open && records.length < 51) await refreshRows(true)
+  } catch {}
+}
+function go(id) {
+  if (!pages[id]) return
+  page = id
+  requestNumber++
+  clearTimeout(filterTimer)
+  $('.shell').classList.remove('mobile-open', 'focus')
+  document.title = pages[id][1] + ' · AiSSH'
+  all('nav button').forEach((b) => b.classList.toggle('selected', b.dataset.id === id))
+  $('.terminal-page').hidden = id !== 'terminal'
+  $('#content').hidden = id === 'terminal'
+  if (id === 'terminal') {
+    $('#content').replaceChildren()
+    layout()
+    fit()
+  } else if (id === 'tokens') {
+    $('#content').replaceChildren()
+    tokensPage().catch((e) => toast(e.message))
+  } else listPage(id)
+}
+export function currentHost(id) {
+  activeTarget = id
+  all('.host').forEach((b) => b.classList.toggle('current', b.dataset.host === id))
+}
+function hostRow(x) {
+  const cloud = x.id === 'cloud'
+  return `<div data-host="${h(x.id)}" class="host ${cloud ? 'cloud' : ''} ${x.id === activeTarget ? 'current' : ''}">
+ <button class="host-main" data-act="connect" data-id="${h(x.id)}" title="${h(x.user + '@' + x.address + ':' + x.port)}">
+ ${i(cloud ? 'Cloud' : 'Server', cloud ? 19 : 16)}<span>${h(x.name)}${cloud ? '' : `<small>${h(x.user)}@${h(x.address)}</small>`}</span></button>
+ ${cloud ? '' : ib('Ellipsis', '编辑主机', 'edithost', x.id)}</div>`
+}
+function renderHosts() {
+  const cloud = findHost('cloud')
+  $('#cloud').innerHTML = cloud ? hostRow(cloud) : '<div class="host-hint">未配置 CloudShell</div>'
+  const groups = new Map()
+  for (const x of hosts.filter((x) => x.id !== 'cloud')) {
+    const g = groupName(x.group)
+    if (!groups.has(g)) groups.set(g, [])
+    groups.get(g).push(x)
+  }
+  $('#total').textContent = hosts.length - Number(!!cloud)
+  $('#hostlist').innerHTML =
+    [...groups]
+      .map(
+        ([group, items]) =>
+          `<details open><summary>${i('ChevronRight', 14)}<span>${h(group)}</span> <small>${items.length}</small></summary>${items.map(hostRow).join('')}</details>`,
+      )
+      .join('') ||
+    `<div class="no-hosts">${i('Server', 24)}<p>还没有主机</p><small>添加后可在这里快速连接</small></div>`
+}
+function connect(id, fresh = false) {
+  if (!findHost(id)) return
+  if (dialog.open) dismiss()
+  go('terminal')
+  const old = tabs.find((t) => t.host.id === id && t.state !== 'closed')
+  if (old && !fresh) {
+    activate(old.uid)
+    return
+  }
+  openTerminal(findHost(id))
+}
+function palette() {
+  modal(
+    '新建终端',
+    `<div class="body">${search('jump-search', '搜索主机名、地址或分组')}<div class="matches"></div></div>`,
+    'compact',
+  )
+  const input = $('#jump-search')
+  function draw() {
+    const found = hosts.filter((x) =>
+      [x.name, x.address, x.user, x.group].join(' ').toLowerCase().includes(input.value.toLowerCase()),
+    )
+    $('.matches').innerHTML =
+      found
+        .map(
+          (x) =>
+            `<button data-act="newtab" data-id="${h(x.id)}">${i(x.id === 'cloud' ? 'Cloud' : 'Server')}<strong>${h(x.name)}</strong><small>${h(x.id === 'cloud' ? '独立工作空间' : x.user + '@' + x.address)}</small>${i('ArrowRight', 15)}</button>`,
+        )
+        .join('') + btn('Plus', '添加主机', 'addhost')
+  }
+  input.oninput = draw
+  input.onkeydown = (e) => {
+    if (e.key === 'Enter') $('.matches button')?.click()
+  }
+  draw()
+  input.focus()
+}
+
+function hostForm(id) {
+  const x = findHost(id),
+    editing = !!x
+  const text = (name, value, ph, req = 'required') =>
+    `<input name="${name}" autocomplete="off" value="${h(value)}" placeholder="${h(ph)}" ${req}>`
+  let pin = x?.fingerprint || ''
+  formModal(
+    editing ? '编辑主机' : '添加主机',
+    `
+ <div class="cols">${field('主机名称', text('name', x?.name, '例如 web-01'))}
+ ${field('分组', text('group', x?.group, '可选', 'list="groups"') + `<datalist id="groups">${[...new Set(hosts.map((v) => v.group).filter(Boolean))].map((g) => `<option value="${h(g)}">`).join('')}</datalist>`)}</div>
+ <div class="cols addr">${field('主机地址', text('address', x?.address, 'IP 地址或域名', editing ? 'readonly' : 'required'))}
+ ${field('端口', `<input type="number" required name="port" min="1" max="65535" value="${x?.port || 22}" ${editing ? 'readonly' : ''}>`)}</div>
+ <div class="cols">${field('SSH 用户', text('user', x?.user, '用户名', editing ? 'readonly' : 'required'))}
+ ${field('认证方式', `<select name="auth">${options({ key: 'SSH 私钥', password: '密码' }, x?.auth)}</select>`)}</div>
+ <div id="credentials"></div>
+ <div id="pin"></div>
+ ${editing ? info('地址、端口、用户和指纹与授权绑定。如需更改，请创建新主机。') : info('首次连接先读取指纹，确认后才发送凭据。')}`,
+    editing ? '验证并保存' : '获取主机指纹',
+    async (data, form) => {
+      const v = { ...data, id, port: Number(data.port), fingerprint: pin }
+      if (!pin) {
+        const { fingerprint } = await api('hosts/fingerprint', {
+          name: v.name,
+          address: v.address,
+          port: v.port,
+          user: v.user,
+          auth: v.auth,
+          group: v.group,
+        })
+        if (!form.isConnected) return
+        pin = fingerprint
+        $('#pin').innerHTML =
+          `<div class="pin">${i('Fingerprint')}<div>请与服务器控制台中的主机指纹核对<code>${h(pin)}</code></div></div>`
+        $('[type=submit]', form).textContent = '信任指纹并连接'
+        return
+      }
+      const saved = await api('hosts', v)
+      hosts = await api('hosts')
+      renderHosts()
+      dismiss()
+      if (!editing) connect(saved.id)
+      else {
+        tabs.filter((t) => t.host.id === id).forEach((t) => (t.host = saved))
+        layout()
+      }
+      toast(editing ? '主机已更新' : '主机已添加')
+    },
+    '',
+    editing ? btn('Trash2', '删除', 'removehost', id, 'danger push') : '',
+  )
+  function credentials() {
+    const type = $('[name=auth]').value,
+      keep = x?.auth === type
+    $('#credentials').innerHTML =
+      type === 'password'
+        ? field(
+            '登录密码',
+            password('secret', 'new-password', keep ? '留空以保留原凭据' : '请输入 SSH 密码', !keep),
+          )
+        : field(
+            'SSH 私钥',
+            `<textarea spellcheck="false" name="secret" rows="4" ${keep ? '' : 'required'} placeholder="${keep ? '留空以保留原凭据' : '-----BEGIN OPENSSH PRIVATE KEY-----'}"></textarea>`,
+          ) + field('私钥口令', password('passphrase', 'new-password', '未加密可留空', false))
+  }
+  credentials()
+  $('[name=auth]').onchange = credentials
+  if (!editing)
+    for (const name of ['address', 'port', 'user'])
+      $('[name=' + name + ']').oninput = () => {
+        pin = ''
+        $('#pin').innerHTML = ''
+        $('#form [type=submit]').textContent = '获取主机指纹'
+      }
+}
+function removeHost(id) {
+  const name = findHost(id)?.name
+  confirmAction(
+    '删除主机',
+    '确定移除 ' + name + ' 和保存的凭据吗？历史执行记录将保留。',
+    '删除',
+    async () => {
+      await api('hosts/' + id, {}, 'DELETE')
+      hosts = await api('hosts')
+      tabs.filter((t) => t.host.id === id).forEach((t) => closeTab(t.uid))
+      renderHosts()
+      toast('主机已移除')
+    },
+  )
+}
+function taskForm(previous) {
+  if (!hosts.length) {
+    hostForm('')
+    return
+  }
+  const target = previous?.target || activeTarget || hosts[0].id
+  // Retrying a timed-out POST must never trigger a second execution.
+  let requestID = crypto.randomUUID(),
+    submitted = ''
+  formModal(
+    '后台执行',
+    `${field('执行目标', `<select name="target">${hostOptions(target)}</select>`)}
+ ${field('命令', `<textarea name="command" class="cmd" rows="5" spellcheck="false" placeholder="例如 df -h" required>${h(previous?.detail || '')}</textarea>`)}
+ ${field('超时时间', `<select name="timeout">${options({ 60: '1 分钟', 900: '15 分钟', 3600: '1 小时', 21600: '6 小时', 86400: '24 小时' }, String(previous?.timeout || 900))}</select>`)}
+ ${info('在独立 SSH 会话中执行，关闭浏览器不影响任务。不继承终端的当前目录和环境变量。请勿把密钥或密码写进命令。', 'Clock3')}`,
+    '提交任务',
+    async (data) => {
+      const content = JSON.stringify(data)
+      if (submitted && submitted !== content) requestID = crypto.randomUUID()
+      submitted = content
+      const v = await api('tasks', {
+        ...data,
+        timeout: Number(data.timeout),
+        request_id: requestID,
+      })
+      dismiss()
+      go('tasks')
+      await showDetail(v.id)
+    },
+  )
+  $('[name=command]').focus()
+}
+function pageTitle(title, desc, actions = '') {
+  return `<div class="page-title"><div><h1>${h(title)}</h1><p>${h(desc)}</p></div><div class="actions">${actions}</div></div>`
+}
+function listPage(id) {
+  const jobs = id === 'tasks'
+  records = []
+  $('#content').innerHTML = `<section class="wrap">
+ ${pageTitle(jobs ? '后台任务' : '操作审计', jobs ? '审批 AI 请求，查看独立于浏览器运行的任务。' : '查找登录、终端、命令和授权记录，查看会话回放。', ib('RefreshCw', '刷新', 'refresh') + (jobs ? btn('Plus', '新建任务', 'newtask', '', 'primary') : btn('Download', '导出记录', 'exportLogs')))}
+ <div class="filters">${search('query', jobs ? '搜索任务、主机、发起方' : '搜索命令、主机、来源 IP')}
+ ${jobs ? '' : `<select id="kind" aria-label="类型"><option value="">全部类型</option>${options(kinds)}</select>`}
+ <select id="target" aria-label="目标"><option value="">全部目标</option>${hostOptions()}</select>
+ <select id="state" aria-label="状态"><option value="">全部状态</option>${options(states)}</select></div>
+ <div class="table"><div class="thead row"><span>${jobs ? '任务 / 命令' : '操作记录'}</span><span>目标</span><span>发起方</span><span>状态</span><span>开始时间</span><span></span></div><div id="rows"></div></div>
+ <div class="more" hidden>${btn('ChevronDown', '加载更多', 'more')}</div></section>`
+  for (const b of all('.filters select')) b.onchange = () => refreshRows()
+  $('#query').oninput = () => {
+    clearTimeout(filterTimer)
+    filterTimer = setTimeout(() => refreshRows(), 220)
+  }
+  refreshRows()
+}
+async function refreshRows(quiet = false, more = false) {
+  const jobs = page === 'tasks'
+  if (!$('#rows')) return
+  const seq = ++requestNumber
+  const q = new URLSearchParams({
+    kind: $('#kind')?.value || '',
+    q: $('#query').value,
+    target: $('#target').value,
+    state: $('#state').value,
+  })
+  if (more && records.length) q.set('before', records.at(-1).id)
+  try {
+    const list = await api((jobs ? 'tasks?' : 'events?') + q)
+    if (seq !== requestNumber || !$('#rows')) return
+    $('.more').hidden = list.length < 50
+    if (quiet && JSON.stringify(list) === JSON.stringify(records)) return
+    records = more ? records.concat(list) : list
+    $('#rows').innerHTML =
+      records
+        .map(
+          (v) => `<button class="row record" data-act="detail" data-id="${v.id}">
+   <div><span class="cmdline">${h(v.detail)}</span><small>#${v.id}　${kinds[v.kind]}${v.code != null ? ' · exit ' + v.code : ''}</small></div>
+   <span title="${h(v.label)}">${h(v.label.split(' · ').slice(0, -1).join(' · ') || v.label || '工作台')}</span>
+   <span>${h(v.actor)}<small>${h(v.source)}</small></span>
+   ${status(v.state)}<span class="date">${compact(v.at)}</span>${i('ChevronRight', 15)}</button>`,
+        )
+        .join('') ||
+      empty(
+        jobs ? 'ListChecks' : 'History',
+        q.get('q') || q.get('target') || q.get('kind') || q.get('state')
+          ? '没有匹配的记录'
+          : jobs
+            ? '暂无后台任务'
+            : '暂无记录',
+        jobs ? '你和 AI 提交的任务会出现在这里。' : '尝试调整搜索条件。',
+      )
+  } catch (e) {
+    if (!quiet) toast(e.message)
+  }
+}
+const dl = (items) => `<dl>${items.map(([k, v]) => `<dt>${h(k)}</dt><dd>${h(v)}</dd>`).join('')}</dl>`
+async function showDetail(id) {
+  const v = await api('events/' + id)
+  const job = v.kind === 'task',
+    term = v.kind === 'terminal'
+  const action = () => {
+    if (v.state === 'pending')
+      return btn('X', '拒绝', 'reject', id, 'danger') + btn('Check', '批准并执行', 'approve', id, 'primary')
+    if (job && active(v)) return btn('CircleStop', '取消任务', 'cancel', id, 'danger')
+    if ((job || v.kind === 'command') && findHost(v.target) && !v.detail.includes('••••••'))
+      return btn('RotateCcw', job ? '重新填写' : '转为后台任务', 'repeat', id)
+    return ''
+  }
+  modal(
+    kinds[v.kind] + '  #' + v.id,
+    `<div class="body">
+ <div class="detail-line">${status(v.state)} <span>${date(v.at)}</span><span>${!active(v) && v.state !== 'pending' ? seconds(v.updated - v.at) : ''}</span></div>
+ ${dl([['目标', v.label || '工作台'], ['发起方', v.actor + ' · ' + v.source], ...(v.owner && v.owner !== 'admin' ? [['令牌 ID', v.owner]] : []), ['来源 IP', v.ip || '—'], ...(v.timeout ? [['执行超时', v.timeout + ' 秒']] : []), ...(v.code != null ? [['退出码', v.code]] : [])])}
+ ${v.state === 'pending' ? info('以下是即将执行的完整命令。核对目标和内容后再批准。', 'TriangleAlert') : ''}
+ <div class="snippet"><pre id="cmdview">${h(v.review || v.detail)}</pre>${ib('Copy', '复制内容', 'copycode')}</div>
+ ${v.message ? `<p class="explain">${h(v.message)}</p>` : ''}
+ ${job && v.state !== 'pending' ? `<label class="section-label">执行输出</label><pre class="output" id="output">${h(v.output || '暂无输出')}</pre>` : ''}
+ ${term ? '<div id="player"></div>' : ''}
+ ${v.parent ? btn('ArrowUpRight', '关联记录 #' + v.parent, 'detail', v.parent) : ''}
+ ${errorBox}</div><footer>${btn('', '关闭', 'close')}${action()}</footer>`,
+    term ? 'large' : 'detail',
+  )
+  visibleDetail = v.id
+  if (term) await playRecording(v.id)
+  if (job && (active(v) || v.state === 'pending')) {
+    modalTimer = setInterval(async () => {
+      try {
+        const b = await api('events/' + id)
+        if (visibleDetail !== b.id) return
+        if (v.state !== b.state) {
+          clearInterval(modalTimer)
+          await showDetail(id)
+        } else if ($('#output') && b.output) $('#output').textContent = b.output
+      } catch {
+        clearInterval(modalTimer)
+      }
+    }, 1500)
+  }
+}
+async function taskAction(action, id) {
+  await api('tasks/' + id + '/' + action, {})
+  dismiss()
+  updateCounts()
+  await refreshRows()
+  await showDetail(id)
+}
+async function tokensPage() {
+  const list = await api('tokens')
+  if (page !== 'tokens') return
+  const enabled = list.filter((x) => !x.revoked)
+  $('#content').innerHTML = `<section class="wrap narrow">
+ ${pageTitle('AI 接入', '为每个工具单独创建令牌，指定可访问的目标。', btn('Plus', '创建令牌', 'newtoken', '', 'primary'))}
+ <div class="tokenlist">${
+   enabled
+     .map(
+       (
+         t,
+       ) => `<div class="tokenrow"><div class="emptyicon">${i('KeyRound', 21)}</div><div><strong title="令牌 ID · ${h(t.id)}">${h(t.name)}</strong>
+ <small>${h(t.hosts.map((id) => findHost(id)?.name || '已移除主机').join('、'))}</small></div>
+ <div class="token-mode">${t.auto ? '自动执行' : '逐次审批'}<small>${t.expires < Date.now() ? '已过期' : date(t.expires).slice(0, 10) + ' 到期'}</small></div>
+ <div class="last-use">上次调用<small>${t.used ? compact(t.used) : '未使用'}</small></div>${btn('', '撤销', 'revoke', t.id, 'danger')}</div>`,
+     )
+     .join('') || empty('Cable', '还没有访问令牌', 'Codex 和 Claude Code 可以通过 CLI 或 MCP 提交后台任务。')
+ }</div>
+ <div class="guide"><h3>${i('Terminal')}连接工具</h3>
+ <p>安装 aissh 命令后，在本机终端登录。按提示粘贴令牌，不要把它写进对话或命令参数。</p>
+ <div class="code">aissh login ${h(location.origin)}${ib('Copy', '复制登录命令', 'copycode')}</div>
+ <p>选择你的工具，注册本地 MCP 服务。</p>
+ <div class="code">codex mcp add aissh -- aissh mcp${ib('Copy', '复制 Codex 命令', 'copycode')}</div>
+ <div class="code">claude mcp add --transport stdio aissh -- aissh mcp${ib('Copy', '复制 Claude Code 命令', 'copycode')}</div>
+ <p>也可直接用 CLI 运行 <code>aissh hosts</code>。多个令牌可通过 AISSH_PROFILE 使用不同配置文件。</p>
+ </div></section>`
+}
+function newToken() {
+  if (!hosts.length) {
+    toast('请先添加主机或配置 CloudShell')
+    return
+  }
+  formModal(
+    '创建访问令牌',
+    `
+ <div class="cols">${field('令牌名称', '<input name="name" required maxlength="64" placeholder="例如 Codex">')}
+ ${field('有效期', `<select name="days">${options({ 1: '1 天', 7: '7 天', 30: '30 天', 90: '90 天', 365: '1 年' }, '30')}</select>`)}</div>
+ <div class="section-label">授权目标</div>
+ <div class="checks">${hosts.map((x) => `<label><input name="targets" type="checkbox" value="${h(x.id)}">${h(x.name)}</label>`).join('')}</div>
+ ${field('执行权限', `<select name="mode"><option value="review">逐次审批（推荐）</option><option value="auto">自动执行</option></select>`)}
+ <div id="warning"></div>`,
+    '创建令牌',
+    async (data, form) => {
+      const ids = new FormData(form).getAll('targets')
+      if (!ids.length) throw Error('请选择至少一个授权目标')
+      const v = await api('tokens', {
+        name: data.name,
+        hosts: ids,
+        days: Number(data.days),
+        auto: data.mode === 'auto',
+      })
+      modal(
+        '保存访问令牌',
+        `<div class="body"><p class="explain">此令牌仅显示一次。请在可信设备上运行 <code>aissh login ${h(location.origin)}</code> 后粘贴。</p>
+  <div class="snippet"><pre>${h(v.token)}</pre>${ib('Copy', '复制令牌', 'copycode')}</div></div><footer>${btn('Check', '已保存', 'close', '', 'primary')}</footer>`,
+      )
+      await tokensPage()
+    },
+  )
+  const mode = $('[name=mode]')
+  const update = () =>
+    ($('#warning').innerHTML =
+      mode.value === 'auto'
+        ? info('该令牌将拥有所选账号的任意命令执行权限。建议只授权独立低权限账号。', 'TriangleAlert')
+        : info('每条命令均需你在任务页批准，AI 无法自行审批。'))
+  mode.onchange = update
+  update()
+}
+function settings() {
+  modal(
+    '账户与设置',
+    `<div class="body">
+ <div class="account">${i('User', 23)}<strong>管理员</strong>${btn('LogOut', '退出登录', 'logout')}</div>
+ ${field('终端字号', `<select id="size">${options(Object.fromEntries([12, 13, 14, 15, 16, 18, 20].map((x) => [x, x + ' px'])), localStorage.getItem('font') || '14')}</select>`)}
+ <div class="shortcuts"><span>快速连接</span><kbd>⌘ K</kbd><span>离开专注模式</span><kbd>Esc</kbd></div>
+ ${btn('KeyRound', '修改密码', 'passwd')}</div>`,
+    'compact',
+  )
+  $('#size').onchange = (e) => {
+    localStorage.setItem('font', e.target.value)
+    sendSize()
+  }
+}
+function changePassword() {
+  formModal(
+    '修改密码',
+    field('当前密码', password('current', 'current-password')) +
+      field('新密码', password('password', 'new-password', '至少 12 位')) +
+      field('再次输入', password('confirm', 'new-password')) +
+      info('保存后所有网页登录将失效。已创建的 AI 令牌不受影响。'),
+    '保存密码',
+    async (d) => {
+      if (d.password !== d.confirm) throw Error('两次输入的密码不一致')
+      await api('password', { current: d.current, password: d.password })
+      logoutUI()
+      toast('密码已更新，请重新登录')
+    },
+    'compact',
+  )
+}
+function exportLogs() {
+  const params = new URLSearchParams({
+    kind: $('#kind').value,
+    q: $('#query').value,
+    target: $('#target').value,
+    state: $('#state').value,
+  })
+  const a = document.createElement('a')
+  a.href = '/api/export?' + params
+  a.download = 'aissh-audit.jsonl'
+  a.click()
+}
+const actions = {
+  exportLogs,
+  page: go,
+  close: dismiss,
+  settings,
+  passwd: changePassword,
+  logout: async () => {
+    disposeAll()
+    layout()
+    await api('logout', {})
+    logoutUI()
+  },
+  reveal: (_, el) => {
+    const x = $('input', el.parentNode)
+    x.type = x.type === 'password' ? 'text' : 'password'
+    el.innerHTML = i(x.type === 'text' ? 'EyeOff' : 'Eye')
+  },
+  copycode: async (_, el) => {
+    if (await copy(el.parentNode.textContent.trim())) {
+      el.innerHTML = i('Check')
+      setTimeout(() => { if (el.isConnected) el.innerHTML = i('Copy') }, 1400)
+    }
+  },
+  sidebar: () => {
+    if (page !== 'terminal') go('terminal')
+    $('.shell').classList.toggle(innerWidth <= 820 ? 'mobile-open' : 'collapsed')
+  },
+  palette,
+  connect: (id) => connect(id),
+  newtab: (id) => connect(id, true),
+  activate,
+  closetab: closeTab,
+  reconnect,
+  clear: clearTerminal,
+  full,
+  addhost: () => hostForm(''),
+  edithost: hostForm,
+  removehost: removeHost,
+  newtask: () => taskForm(),
+  repeat: async (id) => taskForm(await api('events/' + id)),
+  detail: showDetail,
+  refresh: () => refreshRows(),
+  more: () => refreshRows(false, true),
+  approve: (id) => taskAction('approve', id),
+  reject: (id) => taskAction('reject', id),
+  cancel: (id) => taskAction('cancel', id),
+  newtoken: newToken,
+  revoke: (id) =>
+    confirmAction(
+      '撤销访问令牌',
+      '该令牌会立即失效，待审批的任务将被拒绝。已执行的操作无法撤回。',
+      '撤销',
+      async () => {
+        await api('tokens/' + id, {}, 'DELETE')
+        await tokensPage()
+        updateCounts()
+      },
+    ),
+}
+document.addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-act]')
+  if (!b || b.disabled) return
+  const action = actions[b.dataset.act]
+  if (!action) return
+  try {
+    b.disabled = true
+    await action(b.dataset.id || '', b)
+  } catch (err) {
+    showError(dialog.open ? dialog : root, err)
+  } finally {
+    b.disabled = false
+  }
+})
+document.addEventListener('keydown', (e) => {
+  if (!loggedIn || dialog.open) return
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault()
+    palette()
+  }
+  if (e.key === 'Escape') {
+    $('.shell').classList.remove('mobile-open', 'focus')
+    layout()
+    fit()
+  }
+})
+async function init() {
+  try {
+    const auth = await api('session')
+    if (auth.loggedIn) await workspace()
+    else loginView(auth.setup)
+  } catch (e) {
+    root.innerHTML = empty('Unplug', '无法打开工作台', e.message, btn('RefreshCw', '重试', 'retry'))
+    actions.retry = init
+  }
+}
+init()

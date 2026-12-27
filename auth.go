@@ -1,0 +1,346 @@
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/argon2"
+)
+
+type session struct {
+	expires time.Time
+	ctx     context.Context
+	stop    context.CancelFunc
+}
+
+func passwordKey(pass string, salt []byte) []byte {
+	return argon2.IDKey([]byte(pass), salt, 3, 64*1024, 2, 32)
+}
+func validPassword(stored []byte, pass string) bool {
+	return len(stored) == 48 && subtle.ConstantTimeCompare(passwordKey(pass, stored[:16]), stored[16:]) == 1
+}
+func newPassword(pass string) []byte {
+	salt := []byte(randomID(12))
+	return append(salt, passwordKey(pass, salt)...)
+}
+func (a *App) password() ([]byte, error) {
+	var b []byte
+	err := a.db.QueryRow("SELECT v FROM settings WHERE k='password'").Scan(&b)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return b, err
+}
+func (a *App) cookie(w http.ResponseWriter, value string, age int) {
+	http.SetCookie(w, &http.Cookie{Name: "aissh_session", Path: "/", Value: value, MaxAge: age, SameSite: http.SameSiteStrictMode, HttpOnly: true, Secure: strings.HasPrefix(a.origin, "https://")})
+}
+func remote(r *http.Request) string {
+	h, _, _ := net.SplitHostPort(r.RemoteAddr)
+	// Only a proxy explicitly enabled by its operator may supply this address.
+	if os.Getenv("AISSH_TRUST_PROXY") == "1" {
+		if v := net.ParseIP(r.Header.Get("X-Real-IP")); v != nil {
+			return v.String()
+		}
+	}
+	return h
+}
+func identity(r *http.Request) Actor {
+	return Actor{ID: "admin", Name: "管理员", Source: "Web", IP: remote(r)}
+}
+func (a *App) pruneLocked() {
+	t := time.Now()
+	for k, v := range a.sessions {
+		if t.After(v.expires) {
+			v.stop()
+			delete(a.sessions, k)
+		}
+	}
+	for ip, f := range a.failures {
+		for len(f) > 0 && t.Sub(f[0]) >= time.Minute {
+			f = f[1:]
+		}
+		if len(f) == 0 {
+			delete(a.failures, ip)
+		} else {
+			a.failures[ip] = f
+		}
+	}
+}
+func (a *App) signIn(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		Password string `json:"password"`
+		Setup    string `json:"setup"`
+	}
+	if e := decode(w, r, &in); e != nil {
+		return e
+	}
+	u := identity(r)
+	a.authMu.Lock()
+	defer a.authMu.Unlock()
+	a.pruneLocked()
+	if len(a.failures[u.IP]) >= 6 || len(a.failures["*"]) >= 30 {
+		return fail(429, "尝试次数过多，请一分钟后重试")
+	}
+	reject := func() error {
+		for _, key := range []string{"*", u.IP} {
+			a.failures[key] = append(a.failures[key], time.Now())
+		}
+		if e := a.record(u, "login", Host{}, "登录失败", "failed", 0); e != nil {
+			return e
+		}
+		return fail(401, "密码或初始化码错误")
+	}
+	if len(in.Password) > 256 {
+		return reject()
+	}
+	pw, err := a.password()
+	if err != nil {
+		return err
+	}
+	if pw == nil {
+		path := filepath.Join(a.dir, "setup-code")
+		b, e := os.ReadFile(path)
+		if e != nil || len(b) < 32 || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(string(b))), []byte(in.Setup)) != 1 {
+			return reject()
+		}
+		if len([]rune(in.Password)) < 12 {
+			return fail(400, "请设置至少 12 位密码")
+		}
+		if _, e = a.db.Exec("INSERT INTO settings(k,v) VALUES('password',?)", newPassword(in.Password)); e != nil {
+			return e
+		}
+		if e = os.Remove(path); e != nil {
+			return e
+		}
+		if e = a.record(u, "login", Host{}, "初始化管理员", "success", 0); e != nil {
+			return e
+		}
+	} else if !validPassword(pw, in.Password) {
+		return reject()
+	}
+	if err = a.record(u, "login", Host{}, "登录工作台", "success", 0); err != nil {
+		return err
+	}
+	delete(a.failures, u.IP)
+	if len(a.sessions) >= 32 {
+		for key, s := range a.sessions {
+			s.stop()
+			delete(a.sessions, key)
+			break
+		}
+	}
+	key := randomID(32)
+	ctx, stop := context.WithTimeout(context.Background(), 12*time.Hour)
+	a.sessions[digest(key)] = &session{expires: time.Now().Add(12 * time.Hour), ctx: ctx, stop: stop}
+	a.cookie(w, key, 43200)
+	return reply(w, map[string]bool{"ok": true})
+}
+func (a *App) signOut(w http.ResponseWriter, r *http.Request, u Actor) error {
+	a.authMu.Lock()
+	defer a.authMu.Unlock()
+	if c, e := r.Cookie("aissh_session"); e == nil {
+		delete(a.sessions, digest(c.Value))
+	}
+	u.Session.stop()
+	a.cookie(w, "", -1)
+	if err := a.record(u, "login", Host{}, "退出工作台", "success", 0); err != nil {
+		return err
+	}
+	return reply(w, map[string]bool{"ok": true})
+}
+func (a *App) changePassword(w http.ResponseWriter, r *http.Request, u Actor) error {
+	var in struct {
+		Current  string `json:"current"`
+		Password string `json:"password"`
+	}
+	if e := decode(w, r, &in); e != nil {
+		return e
+	}
+	a.authMu.Lock()
+	defer a.authMu.Unlock()
+	a.pruneLocked()
+	if len(a.failures[u.IP]) >= 6 {
+		return fail(429, "请一分钟后重试")
+	}
+	pw, e := a.password()
+	if e != nil {
+		return e
+	}
+	if !validPassword(pw, in.Current) {
+		a.failures[u.IP] = append(a.failures[u.IP], time.Now())
+		return fail(403, "当前密码错误")
+	}
+	if len([]rune(in.Password)) < 12 || len(in.Password) > 256 {
+		return fail(400, "新密码至少 12 位，最多 256 字节")
+	}
+	if _, e = a.db.Exec("UPDATE settings SET v=? WHERE k='password'", newPassword(in.Password)); e != nil {
+		return e
+	}
+	for key, s := range a.sessions {
+		s.stop()
+		delete(a.sessions, key)
+	}
+	a.cookie(w, "", -1)
+	if e = a.record(u, "login", Host{}, "修改密码，已注销所有浏览器", "success", 0); e != nil {
+		return e
+	}
+	return reply(w, map[string]bool{"ok": true})
+}
+
+func (a *App) authenticate(r *http.Request) (Actor, error) {
+	if header := r.Header.Get("Authorization"); header != "" {
+		if !strings.HasPrefix(header, "Bearer ais_") {
+			return Actor{}, fail(401, "访问令牌格式错误")
+		}
+		u, err := a.tokenActor("hash", digest(strings.TrimPrefix(header, "Bearer ")))
+		if err != nil {
+			return Actor{}, err
+		}
+		u.IP = remote(r)
+		u.Source = "API"
+		if src := r.Header.Get("X-AiSSH-Client"); src == "CLI" || src == "MCP" {
+			u.Source = src
+		}
+		if _, err = a.db.Exec("UPDATE tokens SET used=? WHERE id=? AND used<?", now(), u.ID, now()-30000); err != nil {
+			return Actor{}, err
+		}
+		return u, nil
+	}
+	c, e := r.Cookie("aissh_session")
+	if e == nil {
+		a.authMu.Lock()
+		defer a.authMu.Unlock()
+		a.pruneLocked()
+		if s := a.sessions[digest(c.Value)]; s != nil {
+			u := identity(r)
+			u.Admin = true
+			u.Session = s
+			return u, nil
+		}
+	}
+	return Actor{}, fail(401, "请重新登录")
+}
+
+// col is selected by the server only. Token names are display labels, never identities.
+func (a *App) tokenActor(col, s string) (Actor, error) {
+	var u Actor
+	var hosts string
+	err := a.db.QueryRow("SELECT id,name,hosts,auto FROM tokens WHERE "+col+"=? AND expires>? AND revoked=0", s, now()).Scan(&u.ID, &u.Name, &hosts, &u.Auto)
+	if errors.Is(err, sql.ErrNoRows) {
+		return u, fail(401, "令牌无效、已过期或已撤销")
+	}
+	if err != nil {
+		return u, err
+	}
+	err = json.Unmarshal([]byte(hosts), &u.Hosts)
+	return u, err
+}
+
+type tokenInfo struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Hosts   []string `json:"hosts"`
+	Auto    bool     `json:"auto"`
+	Created int64    `json:"created"`
+	Expires int64    `json:"expires"`
+	Used    int64    `json:"used"`
+	Revoked int64    `json:"revoked"`
+}
+
+func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
+	switch r.Method {
+	case "POST":
+		var in struct {
+			Name  string   `json:"name"`
+			Hosts []string `json:"hosts"`
+			Auto  bool     `json:"auto"`
+			Days  int      `json:"days"`
+		}
+		if e := decode(w, r, &in); e != nil {
+			return e
+		}
+		in.Name = strings.TrimSpace(in.Name)
+		if !validName(in.Name) || len(in.Hosts) == 0 || len(in.Hosts) > 200 || in.Days < 1 || in.Days > 365 {
+			return fail(400, "请填写名称、有效期并选择目标")
+		}
+		slices.Sort(in.Hosts)
+		in.Hosts = slices.Compact(in.Hosts)
+		for _, id := range in.Hosts {
+			if _, err := a.host(id); err != nil {
+				return err
+			}
+		}
+		raw := "ais_" + randomID(32)
+		id := randomID(12)
+		expires := time.Now().Add(time.Duration(in.Days) * 24 * time.Hour).UnixMilli()
+		tx, e := a.db.Begin()
+		if e != nil {
+			return e
+		}
+		defer tx.Rollback()
+		if _, e = tx.Exec("INSERT INTO tokens(id,name,hash,hosts,auto,created,expires) VALUES(?,?,?,?,?,?,?)", id, in.Name, digest(raw), string(jsonBytes(in.Hosts)), in.Auto, now(), expires); e != nil {
+			return e
+		}
+		mode := "逐次审批"
+		if in.Auto {
+			mode = "自动执行"
+		}
+		if _, e = tx.Exec("INSERT INTO events(at,updated,kind,actor,owner,source,ip,target,label,detail,state) VALUES(?,?,'access',?,?,?,?,?,?,?,'success')", now(), now(), u.Name, u.ID, u.Source, u.IP, "", "", "创建令牌 "+in.Name+" ["+id+"] · "+mode+" · "+strings.Join(in.Hosts, ", ")); e != nil {
+			return e
+		}
+		if e = tx.Commit(); e != nil {
+			return e
+		}
+		return reply(w, map[string]any{"id": id, "token": raw, "expires": expires})
+	case "DELETE":
+		id := r.PathValue("id")
+		a.tasksMu.Lock()
+		defer a.tasksMu.Unlock()
+		var name string
+		if e := a.db.QueryRow("SELECT name FROM tokens WHERE id=? AND revoked=0", id).Scan(&name); e != nil {
+			return fail(404, "找不到有效令牌")
+		}
+		if _, e := a.db.Exec("UPDATE tokens SET revoked=? WHERE id=?", now(), id); e != nil {
+			return e
+		}
+		if _, e := a.db.Exec("UPDATE events SET state='rejected',secret=NULL,updated=?,msg='令牌已撤销' WHERE owner=? AND state='pending'", now(), id); e != nil {
+			return e
+		}
+		if e := a.record(u, "access", Host{}, "撤销令牌 "+name+" ["+id+"]", "success", 0); e != nil {
+			return e
+		}
+		return reply(w, map[string]bool{"ok": true})
+	default:
+		list := []tokenInfo{}
+		rows, e := a.db.Query("SELECT id,name,hosts,auto,created,expires,used,revoked FROM tokens ORDER BY created DESC")
+		if e != nil {
+			return e
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var v tokenInfo
+			var h string
+			if e = rows.Scan(&v.ID, &v.Name, &h, &v.Auto, &v.Created, &v.Expires, &v.Used, &v.Revoked); e != nil {
+				return e
+			}
+			if e = json.Unmarshal([]byte(h), &v.Hosts); e != nil {
+				return e
+			}
+			list = append(list, v)
+		}
+		if e = rows.Err(); e != nil {
+			return e
+		}
+		return reply(w, list)
+	}
+}
