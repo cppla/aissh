@@ -114,3 +114,19 @@ func TestTaskTailAPI(t *testing.T) {
 		s.call("GET", path+q, nil, owner.Token, 400)
 	}
 }
+
+// A newline expands by just one byte in JSON. It should not halve the
+// amount of log a client can read per request, in either direction.
+func TestLogPageUtilization(t *testing.T) {
+	v := Event{Output: strings.Repeat("2026-01-01 01:02:03   编译完成 🙂\n", 800)}
+	first, e := outputPage(v, 0)
+	must(t, e)
+	last, e := tailPage(v, 800, 0)
+	must(t, e)
+	for _, p := range []taskPage{first, last} {
+		size := len(jsonBytes(p.Output)) - 2
+		if size < outputBudget*9/10 || size > outputBudget || !strings.HasPrefix(v.Output[p.Offset:], p.Output) {
+			t.Errorf("got %d of %d encoded bytes at offset %d", size, outputBudget, p.Offset)
+		}
+	}
+}

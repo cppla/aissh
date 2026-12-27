@@ -18,16 +18,24 @@ type taskPage struct {
 
 // Limit the encoded JSON as well as the actual text. Shell output can be
 // mostly control characters or markup, which expands on the wire.
+// A few escaped newlines used to halve a page of ordinary logs. Trim
+// only the excess bytes, at most half a page at once for dense escapes.
+func pageTrim(s string, budget int) int {
+	excess := len(jsonBytes(s)) - 2 - budget
+	return min(max(excess, 0), (len(s)+1)/2)
+}
+
 func textPrefix(s string, budget int) string {
 	n := min(len(s), budget)
 	for {
 		for n > 0 && n < len(s) && !utf8.RuneStart(s[n]) {
 			n--
 		}
-		if len(jsonBytes(s[:n]))-2 <= budget {
+		trim := pageTrim(s[:n], budget)
+		if trim == 0 {
 			return s[:n]
 		}
-		n /= 2
+		n -= trim
 	}
 }
 
@@ -78,10 +86,11 @@ func tailPage(v Event, lines, before int) (taskPage, error) {
 			start++
 		}
 		v.Output = output[start:end]
-		if len(jsonBytes(v.Output))-2 <= outputBudget {
+		trim := pageTrim(v.Output, outputBudget)
+		if trim == 0 {
 			break
 		}
-		start += len(v.Output) / 2
+		start += trim
 	}
 	return taskPage{Event: v, Offset: start, OutputBytes: len(output), MiddleOmitted: strings.Contains(output, outputGap)}, nil
 }

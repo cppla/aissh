@@ -155,8 +155,16 @@ func (p profile) readOutput(ctx context.Context, in outputQuery) (taskPage, erro
 			end = page.OutputBytes
 		}
 		if page.Offset < 0 || end > page.OutputBytes || page.NextOffset != 0 || len(page.Output) == 0 ||
-			page.Offset != end-len(page.Output) || len(jsonBytes(page.Output))-2 > outputBudget {
+			page.Offset != end-len(page.Output) {
 			return taskPage{}, errors.New("AiSSH 返回的尾部位置不一致，请重新读取任务结果")
+		}
+		if len(page.Output) > outputBudget || len(jsonBytes(page.Output))-2 > outputBudget {
+			chunk, err := tailPage(page.Event, in.Tail, 0)
+			if err != nil {
+				return taskPage{}, err
+			}
+			page.Output = chunk.Output
+			page.Offset = end - len(chunk.Output)
 		}
 		return page, nil
 	}
@@ -165,6 +173,12 @@ func (p profile) readOutput(ctx context.Context, in outputQuery) (taskPage, erro
 		end == page.OutputBytes && page.NextOffset != 0 ||
 		end < page.OutputBytes && (page.NextOffset != end || page.Output == "") {
 		return taskPage{}, errors.New("AiSSH 返回的输出位置不一致，请从头读取任务结果")
+	}
+	// Respect the local encoded limit even when a server pages by raw
+	// bytes. Request the remainder at the first byte not yet delivered.
+	if chunk := textPrefix(page.Output, outputBudget); len(chunk) < len(page.Output) {
+		page.Output = chunk
+		page.NextOffset = page.Offset + len(chunk)
 	}
 	return page, nil
 }

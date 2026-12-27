@@ -162,3 +162,60 @@ func TestMCPStopOnInvalidLists(t *testing.T) {
 		t.Fatal("duplicate target")
 	}
 }
+
+func TestMCPOutputBoundsEscapedPages(t *testing.T) {
+	// Other server versions can page by unescaped UTF-8 length. Continue
+	// with a byte cursor into the original text even when re-paging it.
+	full := strings.Repeat("编译 <main> & output\n", 1100)
+	p := cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+		start, err := strconv.Atoi(r.URL.Query().Get("offset"))
+		if err != nil || start < 0 || start >= len(full) || !utf8.RuneStart(full[start]) {
+			t.Error("unexpected offset")
+			http.Error(w, "offset", 400)
+			return
+		}
+		end := min(len(full), start+outputBudget)
+		for end < len(full) && !utf8.RuneStart(full[end]) {
+			end--
+		}
+		v := taskPage{Event: Event{ID: 8, Kind: "task", Target: "cloud", State: "success", Output: full[start:end]}, Offset: start, OutputBytes: len(full)}
+		if end < len(full) {
+			v.NextOffset = end
+		}
+		_ = reply(w, v)
+	})
+	var got strings.Builder
+	for {
+		page, err := p.mcpOutput(t.Context(), outputQuery{ID: 8, Offset: got.Len()})
+		must(t, err)
+		if len(jsonBytes(page.Output))-2 > outputBudget || len(page.Output) == 0 || page.Offset != got.Len() {
+			t.Fatalf("bad page at %d, encoded bytes %d", page.Offset, len(jsonBytes(page.Output))-2)
+		}
+		got.WriteString(page.Output)
+		if page.NextOffset == 0 {
+			break
+		}
+		if page.NextOffset != got.Len() {
+			t.Fatal("incorrect next_offset")
+		}
+	}
+	if got.String() != full {
+		t.Fatal("lost or repeated output")
+	}
+}
+
+func TestMCPTailBoundsEscapedPages(t *testing.T) {
+	const start = 1200
+	output := strings.Repeat("记录<>\n", 1200)
+	end := start + len(output)
+	p := cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = reply(w, taskPage{Event: Event{ID: 9, Kind: "task", Target: "cloud", State: "success", Output: output},
+			Offset: start, OutputBytes: end + 100, MiddleOmitted: true})
+	})
+	v, err := p.mcpOutput(t.Context(), outputQuery{ID: 9, Tail: 1200, Before: end})
+	must(t, err)
+	if v.Output == "" || len(jsonBytes(v.Output))-2 > outputBudget || !strings.HasSuffix(output, v.Output) ||
+		v.Offset+len(v.Output) != end || v.OutputBytes != end+100 || !v.MiddleOmitted {
+		t.Fatal("resizing a saved tail lost content or cursor metadata")
+	}
+}
