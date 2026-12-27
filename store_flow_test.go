@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -81,5 +84,288 @@ func TestStorePagesAfterWorkspaceRemoval(t *testing.T) {
 	must(t, err)
 	if len(second) != 1 || second[0].ID != visible[0] {
 		t.Fatalf("unexpected second page: %+v", second)
+	}
+}
+
+func TestStoreRejectsIncompleteRestore(t *testing.T) {
+	for _, name := range []string{"missing", "empty", "incomplete"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			s := testAdminServer(t, dir, nil)
+			must(t, s.record(Actor{Admin: true}, "command", Host{}, "echo recovered", "success", 0))
+			must(t, s.db.Close())
+
+			// Set the fixture database aside to simulate a partial restore.
+			file := filepath.Join(dir, "aissh.db")
+			saved := filepath.Join(t.TempDir(), "saved.db")
+			must(t, os.Rename(file, saved))
+			var contents []byte
+			if name == "incomplete" {
+				contents = []byte("incomplete backup")
+			}
+			if name != "missing" {
+				must(t, os.WriteFile(file, contents, 0600))
+			}
+			app, err := newApp(dir, "")
+			if err == nil {
+				app.db.Close()
+				t.Fatal("incomplete restore started with a new empty database")
+			}
+			if !strings.Contains(err.Error(), "aissh.db") || !strings.Contains(err.Error(), "备份") {
+				t.Fatalf("missing recovery guidance: %v", err)
+			}
+			got, err := os.ReadFile(file)
+			if name == "missing" {
+				if !os.IsNotExist(err) {
+					t.Fatal("created a new database during failed startup")
+				}
+			} else if err != nil || !bytes.Equal(got, contents) {
+				t.Fatal("failed startup changed the restored file")
+			}
+
+			must(t, os.Rename(saved, file))
+			recovered := testAdminServer(t, dir, nil)
+			rows, err := recovered.events(t.Context(), Actor{Admin: true}, "command", "", "", "", 0)
+			must(t, err)
+			if len(rows) != 1 || rows[0].Detail != "echo recovered" {
+				t.Fatalf("lost history after restore: %+v", rows)
+			}
+		})
+	}
+}
+
+func TestStoreWriterSettingsAfterReconnect(t *testing.T) {
+	s := testServer(t)
+	for _, stage := range []string{"initial", "reconnected"} {
+		if stage == "reconnected" {
+			s.db.SetMaxIdleConns(0)
+		}
+		var timeout, synchronous int
+		var mode string
+		must(t, s.db.QueryRow("PRAGMA busy_timeout").Scan(&timeout))
+		must(t, s.db.QueryRow("PRAGMA synchronous").Scan(&synchronous))
+		must(t, s.db.QueryRow("PRAGMA journal_mode").Scan(&mode))
+		if timeout != 5000 || synchronous != 2 || mode != "wal" {
+			t.Errorf("%s writer: busy_timeout=%d synchronous=%d journal_mode=%s", stage, timeout, synchronous, mode)
+		}
+	}
+}
+
+func TestStoreRejectsPartialDataDirectory(t *testing.T) {
+	for _, name := range []string{"aissh.db-wal", "aissh.db-shm", "aissh.db-journal", "setup-code", "logs/audit-2026-01-02.jsonl"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, name)
+			must(t, os.MkdirAll(filepath.Dir(path), 0700))
+			must(t, os.WriteFile(path, []byte("fixture"), 0600))
+			app, err := newApp(dir, "")
+			if err == nil {
+				app.db.Close()
+				t.Fatal("started a fresh database in a partially restored directory")
+			}
+			if !strings.Contains(err.Error(), "恢复") {
+				t.Fatalf("missing recovery guidance: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "aissh.db")); !os.IsNotExist(err) {
+				t.Fatal("created a new database next to a partial backup")
+			}
+			got, err := os.ReadFile(path)
+			must(t, err)
+			if string(got) != "fixture" {
+				t.Fatal("modified the remaining file")
+			}
+		})
+	}
+	// These files are created by serve before the first database is opened.
+	dir := t.TempDir()
+	must(t, os.Mkdir(filepath.Join(dir, "logs"), 0700))
+	for _, name := range []string{"service.lock", "logs/aissh.log"} {
+		must(t, os.WriteFile(filepath.Join(dir, name), nil, 0600))
+	}
+	testAdminServer(t, dir, nil)
+}
+
+func TestStoreRestartTransitionsOnce(t *testing.T) {
+	dir := t.TempDir()
+	s := testAdminServer(t, dir, nil)
+	u := Actor{Admin: true}
+	cases := []struct{ kind, state, want, advice string }{
+		{"task", "queued", "interrupted", "远端"},
+		{"task", "running", "interrupted", "远端"},
+		{"task", "canceling", "interrupted", "远端"},
+		{"workspace", "running", "interrupted", "工作空间"},
+		{"task", "pending", "pending", ""},
+		{"task", "success", "success", ""},
+	}
+	for _, tc := range cases {
+		must(t, s.record(u, tc.kind, Host{}, "fixture", tc.state, 0))
+	}
+	for range 2 {
+		must(t, s.db.Close())
+		s = testAdminServer(t, dir, nil)
+		rows, err := s.events(t.Context(), u, "", "", "", "", 0)
+		must(t, err)
+		if len(rows) != len(cases) {
+			t.Fatalf("unexpected number of records: %d", len(rows))
+		}
+		for i, tc := range cases {
+			got := rows[len(rows)-1-i]
+			if got.State != tc.want || !strings.Contains(got.Msg, tc.advice) {
+				t.Errorf("after %s %s: %+v", tc.kind, tc.state, got)
+			}
+		}
+		batch, err := s.auditBatch()
+		must(t, err)
+		if len(batch) != len(cases)+4 {
+			t.Fatalf("expected four interruption records, got %d", len(batch)-len(cases))
+		}
+	}
+}
+
+func TestStoreRejectsUnrelatedSQLiteBeforeWriting(t *testing.T) {
+	for name, sqlText := range map[string]string{
+		"blank":    "VACUUM",
+		"wal":      "PRAGMA journal_mode=WAL; CREATE TABLE projects (title TEXT)",
+		"other":    "CREATE TABLE projects (title TEXT); INSERT INTO projects VALUES ('demo')",
+		"settings": "CREATE TABLE settings (k TEXT PRIMARY KEY, v BLOB NOT NULL)",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			s := testAdminServer(t, dir, nil)
+			must(t, s.db.Close())
+			file := filepath.Join(dir, "aissh.db")
+			must(t, os.Rename(file, filepath.Join(t.TempDir(), "original.db")))
+			other, err := sql.Open("sqlite", file)
+			must(t, err)
+			_, err = other.Exec(sqlText)
+			must(t, err)
+			must(t, other.Close())
+			must(t, os.Chmod(file, 0640))
+			before, err := os.ReadFile(file)
+			must(t, err)
+			if len(before) == 0 {
+				t.Fatal("expected a nonempty SQLite file")
+			}
+			app, err := newApp(dir, "")
+			if err == nil {
+				app.db.Close()
+				t.Error("started with a blank or unrelated SQLite database")
+			} else if !strings.Contains(err.Error(), "备份") {
+				t.Errorf("missing recovery guidance: %v", err)
+			}
+			after, err := os.ReadFile(file)
+			must(t, err)
+			info, err := os.Stat(file)
+			must(t, err)
+			if !bytes.Equal(before, after) || info.Mode().Perm() != 0640 {
+				t.Errorf("changed unrelated file: %d -> %d bytes, mode %o", len(before), len(after), info.Mode().Perm())
+			}
+			for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+				if _, err := os.Stat(file + suffix); !os.IsNotExist(err) {
+					t.Errorf("left an unexpected %s file", suffix)
+				}
+			}
+		})
+	}
+}
+
+const storeWithoutNewTables = `
+DROP TRIGGER audit_insert;
+DROP TRIGGER audit_change;
+DROP TABLE audit_pending;
+DROP TABLE masked_requests;`
+
+func TestStoreWrongBackupPairDoesNotMigrate(t *testing.T) {
+	s := testServer(t)
+	other := testServer(t)
+	must(t, s.db.Close())
+	_, err := other.db.Exec(storeWithoutNewTables)
+	must(t, err)
+	must(t, other.db.Close())
+	path := filepath.Join(s.dir, "aissh.db")
+	must(t, os.Rename(filepath.Join(other.dir, "aissh.db"), path))
+	before, err := os.ReadFile(path)
+	must(t, err)
+	app, err := newApp(s.dir, "")
+	if err == nil {
+		app.db.Close()
+		t.Fatal("opened a database from a different installation")
+	}
+	after, err := os.ReadFile(path)
+	must(t, err)
+	if !bytes.Equal(before, after) {
+		t.Fatal("upgraded the wrong database before checking its pairing")
+	}
+}
+
+func TestStoreUpgradeAndInterruptedBootstrap(t *testing.T) {
+	for _, tc := range []struct {
+		stage             string
+		hasData, hasCheck bool
+	}{
+		{"upgrade", true, true},
+		{"legacy-no-check", true, false},
+		{"before-check", false, false},
+		{"before-admin", false, true},
+	} {
+		t.Run(tc.stage, func(t *testing.T) {
+			s := testServer(t)
+			u := Actor{Admin: true}
+			if tc.hasData {
+				must(t, s.record(u, "command", Host{}, "echo before", "success", 0))
+			} else {
+				// Startup stopped before creating an administrator or setup code.
+				must(t, os.Remove(filepath.Join(s.dir, "setup-code")))
+			}
+			_, err := s.db.Exec(storeWithoutNewTables)
+			must(t, err)
+			if !tc.hasCheck {
+				_, err = s.db.Exec("DELETE FROM settings WHERE k='keycheck'")
+				must(t, err)
+			}
+			must(t, s.db.Close())
+			restored := testAdminServer(t, s.dir, nil)
+			must(t, restored.record(u, "command", Host{}, "echo after", "success", 0))
+			batch, err := restored.auditBatch()
+			must(t, err)
+			if len(batch) != 1 || batch[0].Command != "echo after" {
+				t.Fatalf("upgrade did not restore the audit queue: %+v", batch)
+			}
+			must(t, restored.db.Close())
+			reopened := testAdminServer(t, s.dir, nil)
+			history, err := reopened.events(t.Context(), u, "command", "", "", "", 0)
+			must(t, err)
+			if len(history) == 0 || history[0].Detail != "echo after" {
+				t.Fatalf("lost new record after %s: %+v", tc.stage, history)
+			}
+			if tc.hasData && (len(history) != 2 || history[1].Detail != "echo before") {
+				t.Fatalf("lost original record after %s: %+v", tc.stage, history)
+			}
+		})
+	}
+}
+
+func TestStoreReopenWithUncheckpointedWAL(t *testing.T) {
+	s := testServer(t)
+	u := Actor{Admin: true}
+	must(t, s.record(u, "command", Host{}, "echo from WAL", "success", 0))
+	// Recreate the files as they stood before the last connection closed.
+	// The first installation's settings may exist only in the WAL.
+	path := filepath.Join(s.dir, "aissh.db")
+	base, err := os.ReadFile(path)
+	must(t, err)
+	wal, err := os.ReadFile(path + "-wal")
+	must(t, err)
+	if len(wal) == 0 {
+		t.Fatal("expected an uncheckpointed transaction")
+	}
+	must(t, s.db.Close())
+	must(t, os.WriteFile(path, base, 0600))
+	must(t, os.WriteFile(path+"-wal", wal, 0600))
+	restarted := testAdminServer(t, s.dir, nil)
+	rows, err := restarted.events(t.Context(), u, "command", "", "", "", 0)
+	must(t, err)
+	if len(rows) != 1 || rows[0].Detail != "echo from WAL" {
+		t.Fatalf("lost committed history: %+v", rows)
 	}
 }

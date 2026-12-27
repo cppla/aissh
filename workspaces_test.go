@@ -39,11 +39,11 @@ func (f *fixtureManager) call(_ context.Context, r managerRequest) (runtimeState
 	f.t.Helper()
 	must(f.t, r.validate())
 	f.calls = append(f.calls, r)
-	if f.offline {
-		return nil, fail(503, "unavailable")
-	}
 	if r.Action == f.delayAction {
 		time.Sleep(time.Second)
+	}
+	if f.offline {
+		return nil, fail(503, "unavailable")
 	}
 	switch r.Action {
 	case "create":
@@ -293,6 +293,60 @@ func TestWorkspaceExpiresWhileManagerBusy(t *testing.T) {
 				must(t, err)
 				if len(list) != 0 || f.states[h.ID] != "" {
 					t.Fatal("workspace expired during manager call but stayed active")
+				}
+			})
+		})
+	}
+}
+
+func TestWorkspaceExpiryDuringManagerFailure(t *testing.T) {
+	for _, action := range []string{"list", "restart", "delete"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, f := workspaceServer(t)
+				h := s.space("temporary", 1)
+				g := s.grant(h.ID, false)
+				var job Event
+				if action == "list" {
+					must(t, json.Unmarshal(s.call("POST", "tasks", TaskSpec{Target: h.ID, Command: "pwd"}, g.Token, 200), &job))
+				}
+				time.Sleep(59 * time.Second)
+				before := len(f.calls)
+				f.delayAction, f.offline = action, true
+				switch action {
+				case "list":
+					var e apiError
+					if err := s.reconcile(t.Context()); !errors.As(err, &e) || e.status != 503 {
+						t.Fatalf("expected list error, got %v", err)
+					}
+				case "restart":
+					s.call("POST", "workspaces/"+h.ID+"/restart", object{}, "", 410)
+				case "delete":
+					s.call("DELETE", "workspaces/"+h.ID, object{"confirm": h.Name}, "", 503)
+				}
+				if n := len(f.calls) - before; n != 1 {
+					t.Fatalf("immediately called the unavailable manager %d times", n)
+				}
+				got, err := s.workspaceHost(h.ID)
+				must(t, err)
+				if got.Workspace.State != "deleting" {
+					t.Fatalf("expired workspace left in %q after manager failure", got.Workspace.State)
+				}
+				s.call("GET", "hosts", nil, g.Token, 401)
+				if job.ID != 0 {
+					var state string
+					var cleared bool
+					must(t, s.db.QueryRow("SELECT state,secret IS NULL FROM events WHERE id=?", job.ID).Scan(&state, &cleared))
+					if state != "rejected" || !cleared {
+						t.Fatalf("pending request: %s, cleared=%t", state, cleared)
+					}
+				}
+				f.offline = false
+				must(t, s.reconcile(t.Context()))
+				list, err := s.workspaceHosts(t.Context())
+				must(t, err)
+				if len(list) != 0 || f.states[h.ID] != "" {
+					t.Fatal("cleanup did not complete after recovery")
 				}
 			})
 		})

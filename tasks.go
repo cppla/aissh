@@ -396,20 +396,35 @@ func (a *App) startLocked(v Event) {
 	}()
 }
 
+var errTaskGrant = errors.New("原令牌已失效")
+
+// Check both before dialing and just before sending the command. Only a
+// confirmed withdrawal is a rejection; a database failure is not a decision.
+func (a *App) checkTaskGrant(ctx context.Context, u Actor, target string) error {
+	if u.Admin {
+		return nil
+	}
+	grant, err := a.tokenActor(ctx, "id", u.ID)
+	var ae apiError
+	if errors.As(err, &ae) && ae.status == 401 || err == nil && !grant.allows(target) {
+		return errTaskGrant
+	}
+	return err
+}
+
 func (a *App) run(parent context.Context, v Event) {
 	ctx, cancel := context.WithTimeout(parent, time.Duration(v.Timeout)*time.Second)
 	defer cancel()
 	output := &limitedOutput{}
 	var attempted, started bool
-	result := func(e error) {
-		cause := ctx.Err()
+	finish := func(e, cause error, at int64) {
 		data, _ := output.snapshot(-1)
 		a.tasksMu.Lock()
 		defer a.tasksMu.Unlock()
 		// Honor a cancellation accepted before the final write. Keep the
 		// execution deadline independent of output processing and lock waits.
 		if err := parent.Err(); err != nil {
-			cause = err
+			cause, at = err, now()
 		}
 		state := "success"
 		msg := ""
@@ -420,6 +435,8 @@ func (a *App) run(parent context.Context, v Event) {
 				state = "timeout"
 			}
 			msg = "已停止等待并请求中断。已派生的远端进程可能继续运行，请核实。"
+		} else if errors.Is(e, errTaskGrant) {
+			state, msg = "rejected", e.Error()
 		} else if started {
 			state, msg, code = sshExit(e)
 		} else if attempted {
@@ -431,15 +448,13 @@ func (a *App) run(parent context.Context, v Event) {
 				msg = "SSH 任务启动失败"
 			}
 		}
-		a.finish(v.ID, state, msg, code, data)
+		a.finishAt(v.ID, at, state, msg, code, data)
 	}
+	result := func(err error) { finish(err, ctx.Err(), now()) }
 	u := Actor{ID: v.Owner, Name: v.Actor, Source: v.Source, IP: v.IP, Admin: v.Owner == "admin"}
-	if !u.Admin {
-		token, e := a.tokenActor(ctx, "id", u.ID)
-		if e != nil || !token.allows(v.Target) {
-			result(fail(403, "授权失效"))
-			return
-		}
+	if err := a.checkTaskGrant(ctx, u, v.Target); err != nil {
+		result(err)
+		return
 	}
 	h, e := a.host(v.Target)
 	if e != nil {
@@ -485,13 +500,9 @@ func (a *App) run(parent context.Context, v Event) {
 		result(ctx.Err())
 		return
 	}
-	// Recheck after dialing: a grant can be revoked while connecting.
-	if !u.Admin {
-		token, err := a.tokenActor(ctx, "id", u.ID)
-		if err != nil || !token.allows(v.Target) {
-			result(fail(403, "授权已失效"))
-			return
-		}
+	if err := a.checkTaskGrant(ctx, u, v.Target); err != nil {
+		result(err)
+		return
 	}
 	attempted = true
 	if e = s.Start(cmd); e != nil {
@@ -499,19 +510,27 @@ func (a *App) run(parent context.Context, v Event) {
 		return
 	}
 	started = true
-	done := make(chan error, 1)
-	go func() { done <- s.Wait() }()
+	// Wait joins the output readers, including after a timeout closes the
+	// connection. Capture its outcome before canceling any pending progress
+	// write so SQLite delays cannot change the status or inflate the duration.
+	type exit struct {
+		err, cause error
+		at         int64
+	}
+	done := make(chan exit, 1)
+	go func() {
+		err := s.Wait()
+		done <- exit{err, ctx.Err(), now()}
+		cancel()
+	}()
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	var last int64
 	var warned time.Time
 	for {
 		select {
-		case err := <-done:
-			result(err)
-			return
-		case <-ctx.Done():
-			result(ctx.Err())
+		case status := <-done:
+			finish(status.err, status.cause, status.at)
 			return
 		case <-tick.C:
 			snapshot, n := output.snapshot(last)

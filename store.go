@@ -26,8 +26,6 @@ import (
 
 const schema = `
 PRAGMA journal_mode=WAL;
-PRAGMA synchronous=FULL;
-PRAGMA busy_timeout=5000;
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS hosts (
  id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, public BLOB NOT NULL, secret BLOB NOT NULL
@@ -66,24 +64,30 @@ type appDB struct {
 	exports *sql.DB
 }
 
-func openAppDB(file string) (*appDB, error) {
+func openSQLite(file, options string) (*sql.DB, error) {
 	path, err := filepath.Abs(file)
 	if err != nil {
 		return nil, err
 	}
-	dsn := url.URL{Scheme: "file", Path: path}
-	writer, err := sql.Open("sqlite", dsn.String())
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: options}
+	return sql.Open("sqlite", dsn.String())
+}
+
+func openAppDB(file string) (*appDB, error) {
+	// Unlike WAL mode, these settings belong to each physical connection.
+	// Reapply them even if the pool has to replace its single writer.
+	writer, err := openSQLite(file, "_busy_timeout=5000&_synchronous=FULL")
 	if err != nil {
 		return nil, err
 	}
 	writer.SetMaxOpenConns(1)
-	dsn.RawQuery = "mode=ro&_busy_timeout=5000"
-	history, err := sql.Open("sqlite", dsn.String())
+	const readOnly = "mode=ro&_busy_timeout=5000"
+	history, err := openSQLite(file, readOnly)
 	if err != nil {
 		writer.Close()
 		return nil, err
 	}
-	exports, err := sql.Open("sqlite", dsn.String())
+	exports, err := openSQLite(file, readOnly)
 	if err != nil {
 		history.Close()
 		writer.Close()
@@ -178,6 +182,79 @@ func replacePrivateFile(path string, data []byte) error {
 	return syncDir(filepath.Dir(path))
 }
 
+// An incomplete restore must not be mistaken for an empty installation.
+// serve may already have created service.lock and logs/aissh.log on first boot.
+func checkStoreFiles(dir string, hasKey bool) error {
+	info, err := os.Stat(filepath.Join(dir, "aissh.db"))
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if hasKey {
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			return errors.New("原 aissh.db 缺失或无效，请检查数据目录并恢复完整备份")
+		}
+		return nil
+	}
+	if err == nil {
+		return errors.New("缺少原 master.key，请恢复备份")
+	}
+	incomplete := errors.New("发现旧数据但缺少 aissh.db 和 master.key，请恢复完整备份")
+	for _, name := range []string{"aissh.db-wal", "aissh.db-shm", "aissh.db-journal", "setup-code"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			return incomplete
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "logs"))
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "audit-") && strings.HasSuffix(entry.Name(), ".jsonl") {
+			return incomplete
+		}
+	}
+	return nil
+}
+
+// Validate a restored database before changing the journal mode, schema or
+// permissions. An older or interrupted installation can lack the check row.
+// In that case require the original AiSSH tables, not just a generic settings
+// table. No data or recently added tables are needed to recognize the schema.
+func (a *App) checkExistingStore(file string) (checked bool, err error) {
+	// A plain read-only connection can still create WAL sidecars. Use a
+	// short-lived immutable reader only for a cleanly stopped database.
+	// After a crash, the WAL may hold the entire schema and committed data.
+	reader := a.db.history
+	_, walErr := os.Stat(file + "-wal")
+	_, journalErr := os.Stat(file + "-journal")
+	if os.IsNotExist(walErr) && os.IsNotExist(journalErr) {
+		reader, err = openSQLite(file, "mode=ro&immutable=1")
+		if err != nil {
+			return false, err
+		}
+		defer reader.Close()
+	}
+	var check []byte
+	err = reader.QueryRow("SELECT v FROM settings WHERE k='keycheck'").Scan(&check)
+	if err == nil {
+		if _, err = a.open("keycheck", check); err != nil {
+			return false, fmt.Errorf("校验 master.key 失败，请恢复同一份备份中的 aissh.db 和 master.key（%w）", err)
+		}
+		return true, nil
+	}
+	if err == sql.ErrNoRows {
+		var rows *sql.Rows
+		rows, err = reader.Query(`SELECT h.public,t.hosts,t.auto,e.owner,e.target,e.detail,e.state,e.nonce
+			FROM hosts h, tokens t, events e LIMIT 0`)
+		if err == nil {
+			return false, rows.Close()
+		}
+	}
+	return false, fmt.Errorf("无法确认 aissh.db 是有效的 AiSSH 数据库，请检查挂载目录和备份完整性（%w）", err)
+}
+
 func newApp(dir, origin string) (app *App, err error) {
 	return newAppWithAdmin(dir, origin, nil)
 }
@@ -189,10 +266,14 @@ func newAppWithAdmin(dir, origin string, preset *initialAdmin) (app *App, err er
 	file := filepath.Join(dir, "aissh.db")
 	keyfile := filepath.Join(dir, "master.key")
 	key, err := os.ReadFile(keyfile)
-	if errors.Is(err, os.ErrNotExist) {
-		if _, e := os.Stat(file); !errors.Is(e, os.ErrNotExist) {
-			return nil, errors.New("缺少原 master.key，请恢复备份")
-		}
+	fresh := errors.Is(err, os.ErrNotExist)
+	if err != nil && !fresh {
+		return nil, err
+	}
+	if err = checkStoreFiles(dir, !fresh); err != nil {
+		return nil, err
+	}
+	if fresh {
 		key = make([]byte, 32)
 		if _, err = rand.Read(key); err != nil {
 			return nil, err
@@ -200,8 +281,6 @@ func newAppWithAdmin(dir, origin string, preset *initialAdmin) (app *App, err er
 		if err = secureFile(keyfile, key); err != nil {
 			return nil, err
 		}
-	} else if err != nil {
-		return nil, err
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -220,29 +299,35 @@ func newAppWithAdmin(dir, origin string, preset *initialAdmin) (app *App, err er
 			db.Close()
 		}
 	}()
+	a := &App{db: db, vault: vault, dir: dir, origin: origin, sessions: make(map[string]*session), failures: make(map[string][]time.Time), running: make(map[int64]*taskWorker), workers: make(chan struct{}, 8)}
+	a.channels = channelsDir
+	var checked bool
+	if !fresh {
+		if checked, err = a.checkExistingStore(file); err != nil {
+			return nil, err
+		}
+	}
 	if _, err = db.Exec(schema + auditSchema); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("无法初始化 aissh.db，请检查数据目录权限、可用空间和备份完整性（%w）", err)
 	}
 	if err = os.Chmod(file, 0600); err != nil {
 		return nil, err
 	}
-	a := &App{db: db, vault: vault, dir: dir, origin: origin, sessions: make(map[string]*session), failures: make(map[string][]time.Time), running: make(map[int64]*taskWorker), workers: make(chan struct{}, 8)}
-	a.channels = channelsDir
-	var check []byte
-	err = db.QueryRow("SELECT v FROM settings WHERE k='keycheck'").Scan(&check)
-	if err == sql.ErrNoRows {
-		_, err = db.Exec("INSERT INTO settings(k,v) VALUES('keycheck',?)", a.seal("keycheck", []byte("aissh")))
-	} else if err == nil {
-		_, err = a.open("keycheck", check)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("校验 master.key 失败: %w", err)
+	if !checked {
+		if _, err = db.Exec("INSERT INTO settings(k,v) VALUES('keycheck',?)", a.seal("keycheck", []byte("aissh"))); err != nil {
+			return nil, fmt.Errorf("无法保存 master.key 校验记录（%w）", err)
+		}
 	}
 	if err = a.initAdmin(preset); err != nil {
 		return nil, err
 	}
 	// A crash may have happened after dispatch. Never replay a command on startup.
-	_, err = db.Exec("UPDATE events SET state='interrupted',secret=NULL,msg='服务已重启，请核实远端执行状态',updated=? WHERE state IN ('running','queued','canceling')", now())
+	_, err = db.Exec(`UPDATE events SET state='interrupted',secret=NULL,updated=?,
+		msg=CASE kind
+			WHEN 'access' THEN '服务已重启，请检查导出文件是否完整，必要时重新导出'
+			WHEN 'workspace' THEN '服务已重启，请核实工作空间当前状态'
+			ELSE '服务已重启，请核实远端执行状态'
+		END WHERE state IN ('running','queued','canceling')`, now())
 	if err != nil {
 		return nil, err
 	}
@@ -387,7 +472,13 @@ func (a *App) writeEnd(id int64, end eventEnd) error {
 }
 
 func (a *App) finish(id int64, state, msg string, code *int, result []byte) error {
-	end := eventEnd{at: now(), state: state, msg: msg}
+	return a.finishAt(id, now(), state, msg, code, result)
+}
+
+// A task can finish before it obtains the decision lock. Record the observed
+// end time even if another request is still waiting for the SQLite writer.
+func (a *App) finishAt(id, at int64, state, msg string, code *int, result []byte) error {
+	end := eventEnd{at: at, state: state, msg: msg}
 	if code != nil {
 		end.code = new(*code)
 	}

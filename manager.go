@@ -485,6 +485,10 @@ func (m *dockerManager) operate(ctx context.Context, r managerRequest) (runtimeS
 	if r.Action == "stop" {
 		return states, nil
 	}
+	// Provisioning or stopping the old container can outlast the TTL.
+	if spec.expired() {
+		return nil, fail(410, "临时空间已到期")
+	}
 	if err = m.engine(ctx, "POST", "/containers/"+c.ID+"/start", nil, nil); err != nil {
 		return nil, err
 	}

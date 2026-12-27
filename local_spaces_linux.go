@@ -454,6 +454,10 @@ func (m *standaloneManager) operate(ctx context.Context, r managerRequest) (runt
 			}
 		}
 		if s.Active && s.runtime == nil {
+			// Saving state and stopping the previous runtime can outlast the TTL.
+			if s.Spec.expired() {
+				return nil, fail(410, "工作空间已到期或正在删除")
+			}
 			if err := s.start(); err != nil {
 				return nil, err
 			}

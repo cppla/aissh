@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -191,5 +192,62 @@ func TestCancelExportWaitingForReader(t *testing.T) {
 	must(t, err)
 	if len(events) != 1 || events[0].State != "interrupted" {
 		t.Fatalf("unexpected audit state: %+v", events)
+	}
+}
+
+func TestExportFinishWriteFailure(t *testing.T) {
+	for _, mode := range []string{"retry", "restart"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			s := testAdminServer(t, dir, nil)
+			u := Actor{Admin: true}
+			must(t, s.record(u, "command", Host{}, "echo fixture", "success", 0))
+			// The download is complete when the queue rejects its final change.
+			_, err := s.db.Exec(`CREATE TEMP TRIGGER hold_export_end BEFORE INSERT ON audit_pending
+				WHEN NEW.state='success' BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END`)
+			must(t, err)
+			w := httptest.NewRecorder()
+			must(t, s.exportLogs(w, httptest.NewRequest("GET", "/api/export", nil), u))
+			var row Event
+			must(t, json.Unmarshal(w.Body.Bytes(), &row))
+			if row.Kind != "command" || row.Detail != "echo fixture" {
+				t.Fatal("unexpected contents after download")
+			}
+			read := func() Event {
+				t.Helper()
+				rows, err := s.events(t.Context(), u, "access", "", "", "", 0)
+				must(t, err)
+				if len(rows) != 1 {
+					t.Fatalf("got %d export records", len(rows))
+				}
+				return rows[0]
+			}
+			initial := read()
+			if initial.State != "running" || len(s.pendingEnds) != 1 {
+				t.Fatal("failed audit insert did not roll back and queue the completion")
+			}
+			want := "success"
+			if mode == "retry" {
+				_, err = s.db.Exec("DROP TRIGGER hold_export_end")
+				must(t, err)
+				must(t, s.retryEnds())
+			} else {
+				must(t, s.db.Close())
+				s = testAdminServer(t, dir, nil)
+				want = "interrupted"
+			}
+			final := read()
+			if final.ID != initial.ID || final.State != want {
+				t.Fatalf("unexpected export after %s: %+v", mode, final)
+			}
+			if mode == "restart" && !strings.Contains(final.Msg, "导出") {
+				t.Errorf("wrong recovery advice for an export: %q", final.Msg)
+			}
+			batch, err := s.auditBatch()
+			must(t, err)
+			if len(batch) != 3 || batch[1].State != "running" || batch[2].State != want || batch[2].EventID != final.ID {
+				t.Fatalf("unexpected audit changes: %+v", batch)
+			}
+		})
 	}
 }

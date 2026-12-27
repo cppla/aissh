@@ -302,6 +302,12 @@ func (a *App) changeWorkspace(h *Host, action string) error {
 					log.Printf("create rollback %s: %v", h.ID, e)
 				}
 			}
+		} else if h.Workspace.expired() {
+			// A failed explicit deletion still owes local expiry cleanup.
+			a.cleanupIfDue(ctx, *h, err)
+			if action != "delete" {
+				return fail(410, "临时 CloudShell 已到期")
+			}
 		} else if action != "delete" {
 			if e := a.state(*h, "error"); e != nil {
 				return e
@@ -321,7 +327,7 @@ func (a *App) changeWorkspace(h *Host, action string) error {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if a.cleanupIfDue(ctx, *h) {
+	if a.cleanupIfDue(ctx, *h, nil) {
 		return fail(410, "临时 CloudShell 已到期")
 	}
 	if state != "running" && state != "stopped" {
@@ -405,7 +411,7 @@ func (a *App) expireJobs(id string) error {
 	stop()
 	return nil
 }
-func (a *App) cleanupWorkspace(ctx context.Context, h Host) error {
+func (a *App) cleanupWorkspace(ctx context.Context, h Host, managerErr error) error {
 	first := h.Workspace.State != "deleting"
 	if h.Workspace.expired() {
 		if err := a.expireJobs(h.ID); err != nil {
@@ -421,7 +427,12 @@ func (a *App) cleanupWorkspace(ctx context.Context, h Host) error {
 	if h.Workspace.expired() {
 		detail = "临时 CloudShell 到期，自动清理空间和文件"
 	}
-	err := a.deleteWorkspace(ctx, h, detail)
+	// If the manager just failed, retire local access now and leave the
+	// durable deletion for maintenance instead of blocking on it again.
+	err := managerErr
+	if err == nil {
+		err = a.deleteWorkspace(ctx, h, detail)
+	}
 	if err != nil {
 		if first {
 			_ = a.record(workspaceSystem(), "workspace", h, detail+" · 等待重试", "failed", 0)
@@ -433,11 +444,11 @@ func (a *App) cleanupWorkspace(ctx context.Context, h Host) error {
 
 // A manager call can outlast the remaining TTL. Never publish its stale
 // response, even if cleanup has to be retried on the next maintenance pass.
-func (a *App) cleanupIfDue(ctx context.Context, h Host) bool {
+func (a *App) cleanupIfDue(ctx context.Context, h Host, managerErr error) bool {
 	if !h.Workspace.expired() && h.Workspace.State != "deleting" {
 		return false
 	}
-	if err := a.cleanupWorkspace(ctx, h); err != nil {
+	if err := a.cleanupWorkspace(ctx, h, managerErr); err != nil {
 		log.Printf("workspace cleanup %s: %v", h.ID, err)
 	}
 	return true
@@ -452,7 +463,7 @@ func (a *App) reconcile(ctx context.Context) error {
 	}
 	var pending []Host
 	for _, h := range list {
-		if !a.cleanupIfDue(ctx, h) {
+		if !a.cleanupIfDue(ctx, h, nil) {
 			pending = append(pending, h)
 		}
 	}
@@ -461,6 +472,9 @@ func (a *App) reconcile(ctx context.Context) error {
 	}
 	states, err := a.manager.call(ctx, managerRequest{Action: "list"})
 	if err != nil {
+		for _, h := range pending {
+			a.cleanupIfDue(ctx, h, err)
+		}
 		return err
 	}
 	for _, h := range pending {
@@ -469,7 +483,7 @@ func (a *App) reconcile(ctx context.Context) error {
 		// before serving requests. Resume a saved intent that never obtained
 		// an identity, without recreating a previously usable space.
 		if a.standalone && state == "" && h.Workspace.State == "creating" && h.Fingerprint == "" {
-			if a.cleanupIfDue(ctx, h) {
+			if a.cleanupIfDue(ctx, h, nil) {
 				continue
 			}
 			if err := ctx.Err(); err != nil {
@@ -494,7 +508,7 @@ func (a *App) reconcile(ctx context.Context) error {
 		if state == "running" && h.workspaceIdentity(a.channels) != nil {
 			state = "error"
 		}
-		if a.cleanupIfDue(ctx, h) {
+		if a.cleanupIfDue(ctx, h, nil) {
 			continue
 		}
 		if h.Workspace.State != state || pin != h.Fingerprint {
