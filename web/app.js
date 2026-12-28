@@ -14,6 +14,7 @@ import {
   full,
   inAlternateScreen,
   reconnect,
+  refreshReconnect,
   playRecording,
   disposeReplay,
   disposeAll,
@@ -106,6 +107,7 @@ let toastTimer,
   serverOffset = 0,
   oldCounts = {}
 const updates = typeof BroadcastChannel === 'function' ? new BroadcastChannel('aissh-updates') : null
+const taskRequests = new Map()
 const kinds = {
   task: '后台任务',
   command: '交互命令',
@@ -182,6 +184,7 @@ const password = (name, auto, placeholder = '', required = true) =>
 const search = (id, placeholder) =>
   `<div class="input search">${i('Search', 16)}<input autocomplete="off" spellcheck="false" id="${id}" type="search" placeholder="${h(placeholder)}" aria-label="${h(placeholder)}">${ib('X', '清空搜索', 'clearsearch')}</div>`
 const active = (v) => ['queued', 'running', 'canceling'].includes(v.state)
+const newRequestID = () => crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-')
 const empty = (icon, name, hint, action = '') =>
   `<div class="empty"><div class="emptyicon">${i(icon, 27)}</div><h3>${h(name)}</h3><p>${h(hint)}</p>${action}</div>`
 export function toast(text) {
@@ -259,7 +262,7 @@ function bindForm(form, fn) {
     } finally {
       if (lock) {
         body.inert = false
-        b.textContent = label
+        b.textContent = form.dataset.retry || label
         controls.forEach((el) => (el.disabled = false))
       }
       form.removeAttribute('aria-busy')
@@ -267,6 +270,7 @@ function bindForm(form, fn) {
     }
   }
 }
+const recordDialog = () => $('#cmdview, [data-act=retrytask]', dialog)
 function modal(title, html, cls = '', icon = '') {
   clearTimeout(modalTimer)
   dialogVersion++
@@ -275,6 +279,12 @@ function modal(title, html, cls = '', icon = '') {
   if (cls.includes('danger-confirm')) icon = 'TriangleAlert'
   dialog.innerHTML = `<div class="modal-title"><h2 id="dialog-title">${icon ? i(icon, 20) : ''}${h(title)}</h2>${ib('X', '关闭', 'close')}</div>${html}`
   if (!dialog.open) {
+    // A settings panel or draft can interrupt a deep link's first read.
+    // Resume it on dismissal, without replacing the user's new dialog.
+    if (taskFragment && location.hash === taskFragment && !recordDialog()) {
+      queuedViewLink = location.href
+      taskFragment = ''
+    }
     dialogOrigin = focusedRecord()
     dialog.showModal()
     // A connection completing behind the dialog no longer owns input.
@@ -348,26 +358,40 @@ function confirmAction(title, text, label, fn) {
 async function copy(text, button) {
   const version = dialogVersion
   const owner = button.closest('dialog') || root
+  const hint = $('#copy-hint', owner)
   const message = '浏览器不允许自动复制，请选中内容手动复制'
   try {
     await navigator.clipboard.writeText(text)
   } catch {
-    if (button.isConnected && version === dialogVersion) showError(owner, Error(message))
+    if (button.isConnected && version === dialogVersion) {
+      if (hint) {
+        hint.textContent = message
+        hint.hidden = false
+        hint.scrollIntoView({ block: 'nearest' })
+      } else showError(owner, Error(message))
+    }
     return false
   }
   if (!button.isConnected || version !== dialogVersion) return false
-  const error = $('.error', owner)
+  const error = hint || $('.error', owner)
   if (error?.textContent === message) error.hidden = true
   return true
 }
 
+const composeSetup = {
+  source: 'docker compose exec aissh aissh setup-code',
+  image: 'docker compose -f compose.images.yaml exec aissh aissh setup-code',
+}
 function setupCommands() {
-  const command = (id, name, text) =>
-    `<div class="setup-command"><div><small>${name}<span role="status"></span></small><code id="setup-${id}">${text}</code></div>
+  const command = (id, name, text, picker = '') =>
+    `<div class="setup-command"><div><small>${name}${picker}<span role="status"></span></small><code id="setup-${id}">${text}</code></div>
       ${ib('Copy', '复制' + name + '命令', 'copycode', 'setup-' + id)}</div>`
+  const picker = `<span class="compose-picker" role="group" aria-label="Compose 部署方式">
+    <button type="button" data-act="composefile" data-id="source" aria-pressed="true" title="compose.yaml">源码</button>
+    <button type="button" data-act="composefile" data-id="image" aria-pressed="false" title="compose.images.yaml">镜像</button></span>`
   return `<div class="setup-commands" aria-label="在服务器上获取初始化码" role="group">
     ${standalone ? command('docker', 'Docker 单容器', 'docker exec aissh aissh setup-code') :
-      command('compose', 'Docker Compose', 'docker compose exec aissh aissh setup-code') +
+      command('compose', 'Docker Compose', composeSetup.source, picker) +
       command('native', '直接运行（项目目录）', 'bin/aissh setup-code')}
   </div>`
 }
@@ -422,6 +446,7 @@ function logoutUI() {
   clearTimeout(filterTimer)
   beginRowRequest()
   tokenRequest++
+  pendingGrants.clear()
   dismiss()
   disposeAll()
   hosts = []
@@ -477,6 +502,9 @@ async function workspace() {
    </div></div><div id="screens"></div><div id="statusbar"></div></main></div>
   <main id="content" hidden></main></div>`
   renderHosts()
+  // A reload or sign-in has no live source page to return to.
+  const origin = history.state?.hostOrigin
+  if (location.hash.startsWith('#hosts/') && Object.hasOwn(pages, origin)) page = origin
   if (!openLinkedView()) {
     const initial = findHost('cloud')
     if (initial) connect(initial.id)
@@ -518,31 +546,36 @@ function hydrateHistoryLabel(label) {
   }
 }
 // Keep only recent navigation state in memory. The browser receives a
-// visit number, never the search text or the records themselves.
+// visit number and a page name, never search text or records.
 const historyVisits = new Map()
 function listPosition() {
   const content = $('#content')
   const focus = dialogOrigin || focusedRecord()
   const row = focus && $('.record[data-id="' + focus.id + '"]', content)
   const offset = row ? row.getBoundingClientRect().top - content.getBoundingClientRect().top : null
-  return { filters: listFilters(), scroll: content.scrollTop, focus, offset }
+  const query = $('#query')
+  const caret = document.activeElement === query ? [query.selectionStart, query.selectionEnd] : null
+  return { filters: listFilters(), scroll: content.scrollTop, focus, offset, caret }
 }
 function saveHistoryVisit() {
   if (!historyView?.visit) return
-  const selection = listPosition()
-  historyVisits.set(historyView.visit, { ...historyView, selection })
+  const { visit, id, label } = historyView
+  historyVisits.set(visit, { id, label, selection: listPosition() })
   if (historyVisits.size > 20) historyVisits.delete(historyVisits.keys().next().value)
 }
 function showHistory(id, label = '', push = false) {
   if (!id) return
   const fragment = '#hosts/' + id + '/history'
-  // Save the caller before closing a linked task, which otherwise clears its URL.
-  if (push) history.pushState({ hostHistory: ++visitNumber }, '', fragment)
+  // Forward revisits the history filters, but its caller may now be a
+  // different page. Capture that page before closing a linked task.
+  const origin = historyView?.origin || page
+  const source = historyView ? historyView.source : $('#rows') ? listPosition() : null
+  if (push) history.pushState({ hostHistory: ++visitNumber, hostOrigin: origin }, '', fragment)
   const visit = history.state?.hostHistory
+  if (visit && history.state.hostOrigin !== origin)
+    history.replaceState({ hostHistory: visit, hostOrigin: origin }, '')
   const saved = historyVisits.get(visit)
   const resume = saved?.id === id ? saved : null
-  const origin = resume?.origin || historyView?.origin || page
-  const source = resume?.source || historyView?.source || ($('#rows') ? listPosition() : null)
   if (dialog.open) dismiss()
   saveHistoryVisit()
   historyView = { visit, id, label: label || resume?.label || '', origin, fragment, source }
@@ -555,6 +588,11 @@ function showHistory(id, label = '', push = false) {
 function returnFromHistory() {
   const { origin, source } = historyView
   go(origin, '', source)
+  if (source?.caret) {
+    const query = $('#query')
+    query.focus({ preventScroll: true })
+    query.setSelectionRange(...source.caret)
+  }
 }
 function historyBack() {
   if (history.state?.hostHistory) history.back()
@@ -571,7 +609,7 @@ function openLinkedView() {
   if ((taskFragment && fragment === taskFragment) || fragment === historyView?.fragment) return true
   // Keep drafts and one-time credentials visible until dismissed.
   queuedViewLink = ''
-  if (dialog.open && !$('#cmdview', dialog)) {
+  if (dialog.open && !recordDialog()) {
     if (linked) {
       queuedViewLink = fragment
       history.replaceState(null, '', historyView?.fragment || location.pathname + location.search)
@@ -604,12 +642,26 @@ function openLinkedView() {
     toast('无效的任务编号')
     return true
   }
-  showDetail(id, 'tasks').catch((e) => {
-    if (taskFragment !== fragment) return
-    resetTaskLink()
-    showError(root, e)
-  })
+  readTaskLink(id)
   return true
+}
+async function readTaskLink(id) {
+  const fragment = '#tasks/' + id
+  if (taskFragment !== fragment || location.hash !== fragment) return
+  try {
+    await showDetail(id, 'tasks')
+  } catch (e) {
+    if (taskFragment !== fragment || location.hash !== fragment) return
+    if ([400, 403, 404, 410].includes(e.status)) {
+      if (dialog.open) dismiss()
+      else resetTaskLink()
+      return showError(root, e)
+    }
+    modal('未能打开任务 #' + id,
+      `<div class="body"><p class="explain" role="alert">${h(e.message)}</p></div>
+       <footer>${btn('', '关闭', 'close')}${btn('RefreshCw', '重试', 'retrytask', id, 'primary')}</footer>`,
+      'compact', 'Unplug')
+  }
 }
 // Back can leave a deferred link even when both entries have the same URL.
 window.addEventListener('popstate', () => { queuedViewLink = '' })
@@ -656,14 +708,15 @@ async function updateCounts() {
     const snapshot = records
     const listRequest = requestNumber
     const paged = page === 'tasks' && paginated && (records.length > 0 || nextCursor != null)
-    let query = ''
+    const detail = $('#cmdview[data-watch]', dialog)
+    let watch = detail ? [Number(detail.dataset.watch)] : []
     if ((paged || page === 'events' || page === 'history') && !dialog.open && !loadingRows) {
       const ids = records.filter((v) => active(v) || v.state === 'pending').map((v) => v.id)
       if (watchOffset >= ids.length) watchOffset = 0
-      const watch = ids.slice(watchOffset, watchOffset + 200)
+      watch = ids.slice(watchOffset, watchOffset + 200)
       watchOffset += watch.length
-      if (watch.length) query = '?' + new URLSearchParams({ watch: JSON.stringify(watch) })
     }
+    const query = watch.length ? '?' + new URLSearchParams({ watch: JSON.stringify(watch) }) : ''
     countRefreshPending = true
     const c = await api('counts' + query).finally(() => {
       if (request === countRequest) countRefreshPending = false
@@ -680,7 +733,13 @@ async function updateCounts() {
       toast('有新的 AI 任务等待审批')
     oldCounts = c
     // Update the badge, but don't let a late watch supersede a newer list read.
-    if (dialog.open || version !== dialogVersion || snapshot !== records || listRequest !== requestNumber) return
+    if (version !== dialogVersion) return
+    if (detail) {
+      const change = c.states?.find((v) => v.id === watch[0])
+      if (change && !active(change)) detail.dispatchEvent(new CustomEvent('recordchange', { detail: change }))
+      return
+    }
+    if (dialog.open || snapshot !== records || listRequest !== requestNumber) return
     if (c.states) updateRecords(c.states)
     if (page === 'tasks' && !paged) await refreshRows(true)
   } catch {}
@@ -1036,7 +1095,7 @@ const spaceStates = {
 }
 const spaces = () => hosts.filter((x) => x.workspace)
 const remaining = (s) => Math.ceil((s.expires - Date.now() - serverOffset) / 60000)
-const ready = (x) =>
+export const ready = (x) =>
   !!x &&
   (!x.workspace || (x.workspace.state === 'running' && (!x.workspace.expires || remaining(x.workspace) > 0)))
 function spaceLabel(s) {
@@ -1058,6 +1117,7 @@ async function syncSpaces() {
   if (seq !== spaceVersion || !loggedIn) return
   serverOffset = data.now - Date.now()
   applySpaces(data.items)
+  return true
 }
 function applySpaces(items) {
   const before = spaces()
@@ -1071,7 +1131,9 @@ function applySpaces(items) {
     if (!updated || updated.workspace.state === 'stopped') closeTab(t.uid)
     else t.host = updated
   }
+  refreshReconnect()
   if (changed) refreshTargets()
+  refreshGrantTargets()
   if (!loggedIn) return
   if (changed) {
     renderSpaces()
@@ -1101,6 +1163,29 @@ function applySpaces(items) {
     toast('临时 CloudShell 已到期，文件已清理')
   }
 }
+// A poll overlapping a write may already reflect a later stop or removal.
+// In that case read the current state before touching tabs or connecting.
+async function acceptSpace(saved, snapshot, version, message) {
+  if (!loggedIn || version !== dialogVersion) return false
+  if (!saved.replayed && snapshot === spaceVersion) {
+    savedTarget(saved.id, saved)
+  } else {
+    const synced = await syncSpaces().catch(() => false)
+    if (!loggedIn || version !== dialogVersion) return false
+    if (!synced || saved.replayed) {
+      dismiss()
+      toast(message + (synced ? '，本次重试未重复执行。' : '，当前状态未能确认，请刷新后查看。'))
+      return false
+    }
+  }
+  if (!loggedIn || version !== dialogVersion) return false
+  const current = findHost(saved.id)
+  if (saved.workspace.state === current?.workspace?.state &&
+      (saved.workspace.state !== 'running' || ready(current))) return true
+  dismiss()
+  toast('「' + saved.name + '」' + (current ? '状态已更新，请查看空间列表。' : '已移除。'))
+  return false
+}
 function newSpace() {
   if (!spaceLimit) throw Error('未启用 CloudShell 管理服务')
   if (spaces().length >= spaceLimit)
@@ -1122,6 +1207,8 @@ function newSpace() {
     <div id="space-tip"></div>`,
     '创建并打开',
     async (data, form) => {
+      const version = dialogVersion
+      const snapshot = spaceRefreshPending ? null : spaceVersion
       const x = await api('workspaces', {
         name: data.name.trim(),
         mode: data.mode,
@@ -1130,8 +1217,8 @@ function newSpace() {
         memory: Number(data.memory),
         network: !!data.network,
       })
-      savedTarget(x.id, x)
-      if (form.isConnected) connect(x.id, false, x.name + ' 已创建')
+      const message = x.name + ' 已创建'
+      if (await acceptSpace(x, snapshot, version, message) && form.isConnected) connect(x.id, false, message)
     },
     'space-form',
     '',
@@ -1207,15 +1294,24 @@ async function spaceAction(id, op) {
   if (!x?.workspace) return toast('工作空间不存在或已到期')
   const remove = op === 'delete'
   const restart = op === 'restart'
+  const label = { start: '启动', stop: '停止', restart: '重启', rebuild: '重建', delete: '删除' }[op]
+  // Only a new confirmation creates a new intent, even if the first response was lost.
+  const request = restart || op === 'rebuild' ? { request_id: newRequestID() } : {}
   const run = async (confirm, form) => {
     if (restart && !checkRestart(form)) return
     const version = dialogVersion
+    const snapshot = spaceRefreshPending ? null : spaceVersion
     const path = 'workspaces/' + id
     let saved
     try {
-      saved = remove ? await api(path, { confirm }, 'DELETE') : await api(path + '/' + op, {})
+      saved = remove ? await api(path, { confirm }, 'DELETE') : await api(path + '/' + op, request)
     } catch (err) {
-      if (!restart || !form.isConnected || ![404, 409, 410].includes(err.status)) throw err
+      if (!request.request_id || !form.isConnected || err.name === 'AbortError') throw err
+      if (!err.status || err.status >= 500) {
+        form.dataset.retry = '重试原请求'
+        throw Error('未能确认' + label + '结果。可重试原请求，已完成的操作不会重复执行。')
+      }
+      if (![404, 409, 410].includes(err.status)) throw err
       const refreshed = await syncSpaces().then(() => true, () => false)
       if (!form.isConnected) return
       dismiss()
@@ -1224,13 +1320,12 @@ async function spaceAction(id, op) {
       toast(refreshed ? err.message : err.message + '（空间列表刷新失败）')
       return
     }
-    // A newer stop or deletion wins even if the earlier restart succeeded.
-    if (restart && !checkRestart(form, true)) return
-    for (const t of [...tabs]) if (t.host.id === id) closeTab(t.uid)
-    savedTarget(id, remove ? null : saved)
+    const message = x.name + ' 已' + label
+    if (remove) savedTarget(id, null)
+    else if (!(await acceptSpace(saved, snapshot, version, message))) return
     if (!loggedIn || version !== dialogVersion) return
+    for (const t of [...tabs]) if (t.host.id === id) closeTab(t.uid)
     dismiss()
-    const message = x.name + ' 已' + { start: '启动', stop: '停止', restart: '重启', rebuild: '重建', delete: '删除' }[op]
     if (!remove && op !== 'stop') connect(id, false, message)
     else toast(message)
   }
@@ -1249,7 +1344,6 @@ async function spaceAction(id, op) {
     }
     return
   }
-  const label = { stop: '停止', restart: '重启', rebuild: '重建', delete: '删除' }[op]
   const note = remove
     ? '将永久删除空间和所有工作文件，撤销该空间的 AI 授权。此操作无法撤销。操作历史会保留，可在「审计」搜索原空间名，从记录详情进入。'
     : op === 'rebuild'
@@ -1275,9 +1369,9 @@ async function changeHost(path, body, method) {
   try {
     return await api(path, body, method)
   } catch (err) {
-    // A missed update in another tab can leave the next form stale too.
+    // Refresh the next editor without holding the current form open on a slow read.
     if (body.baseRevision !== undefined && loggedIn && (err.status === 404 || err.status === 409))
-      await syncHosts().catch(() => {})
+      syncHosts().catch(() => {})
     throw err
   }
 }
@@ -1305,16 +1399,16 @@ function hostForm(id) {
       if (v.passphrase && !v.secret) throw Error('更换私钥口令时请一并填写私钥')
       if (!pin) {
         const request = revision
-        const { fingerprint } = await api('hosts/fingerprint', {
-          name: v.name,
-          address: v.address,
-          port: v.port,
-          user: v.user,
-          auth: v.auth,
-          group: v.group,
-        })
+        const { name, address, port, user, auth, group } = v
+        let result
+        try {
+          result = await api('hosts/fingerprint', { name, address, port, user, auth, group })
+        } catch (err) {
+          if (revision !== request) return
+          throw err
+        }
         if (!form.isConnected || revision !== request) return
-        pin = fingerprint
+        pin = result.fingerprint
         form.dataset.wait = '正在连接…'
         $('#pin').innerHTML =
           `<div class="pin">${i('Fingerprint')}<div>请在服务器控制台核对 ${h(sshLabel(v))} 的指纹
@@ -1368,6 +1462,7 @@ function hostForm(id) {
         pin = ''
         delete $('#form').dataset.wait
         $('#pin').innerHTML = ''
+        $('#form .error').hidden = true
         $('#form [type=submit]').removeAttribute('aria-describedby')
         $('#form [type=submit]').textContent = '获取主机指纹'
       }
@@ -1433,7 +1528,7 @@ function taskForm(previous) {
     async (data, form) => {
       if (!ready(findHost(data.target))) throw Error('执行目标已不可用，请重新选择')
       const content = JSON.stringify(data)
-      if (!attempts.has(content)) attempts.set(content, crypto.randomUUID())
+      if (!attempts.has(content)) attempts.set(content, newRequestID())
       const v = await api('tasks', {
         ...data,
         timeout: Number(data.timeout),
@@ -1446,10 +1541,8 @@ function taskForm(previous) {
       try {
         await showDetail(v.id)
       } catch {
-        if (form.isConnected) {
-          await displayDetail(v)
-          toast(`任务 #${v.id} 已提交，请稍后查看最新状态`)
-        }
+        // A replayed receipt may be final, but never contains the stored log.
+        if (form.isConnected) await displayDetail(v, null, { incomplete: true })
       }
     },
     'task-form',
@@ -1515,11 +1608,15 @@ function listPage(id, state, markup = '', restore) {
     if (id === 'history') setInitiator(savedFilters.get('initiator') || '')
   }
   for (const b of all('.filters select')) b.onchange = () => refreshRows()
-  $('#query').oninput = () => {
+  const query = $('#query')
+  function scheduleSearch(event) {
+    if (!query.isConnected) return
     clearTimeout(filterTimer)
     beginRowRequest()
     loadingRows = 'manual'
     $('.more').hidden = true
+    // Keep polls and a pending debounce from submitting an IME candidate.
+    if (event.isComposing || event.type === 'compositionstart') return
     filterTimer = setTimeout(() => {
       // If the user undid their edit, keep all pages and their cursor.
       if (records.length && listFilters().toString() === filterKey) {
@@ -1528,6 +1625,9 @@ function listPage(id, state, markup = '', restore) {
       } else refreshRows()
     }, 220)
   }
+  query.oninput = scheduleSearch
+  query.addEventListener('compositionstart', scheduleSearch)
+  query.addEventListener('compositionend', scheduleSearch)
   returnPosition = restore
   refreshRows()
 }
@@ -1538,7 +1638,10 @@ function restoreListPosition(rows, keyboard = false) {
   returnPosition = null
   if (!saved || dialog.open) return false
   const active = document.activeElement
-  if (!keyboard && active !== document.body && !active?.matches('[data-act=historyBack]')) return false
+  // Restoring the search caret before the rows arrive should not cancel
+  // restoration of the list's scroll position.
+  const inSearch = saved.caret && active === $('#query')
+  if (!keyboard && !inSearch && active !== document.body && !active?.matches('[data-act=historyBack]')) return false
   const record = saved.focus && $('.record[data-id="' + saved.focus.id + '"]', rows)
   if (saved.focus && !record) {
     if (nextCursor && nextCursor > saved.focus.id) {
@@ -1579,7 +1682,7 @@ function setInitiator(id) {
 function listFilters() {
   const q = new URLSearchParams({
     kind: $('#kind')?.value || '',
-    q: $('#query').value,
+    q: $('#query').value.trim(),
     target: page === 'history' ? historyView.id : $('#target').value,
     state: $('#state').value,
   })
@@ -1619,13 +1722,15 @@ async function refreshRows(quiet = false, button, keyActivation = false) {
   const snapshot = records
   const revision = recordRevision
   const scroll = more && $('#content').scrollTop
-  const stale = () => seq !== requestNumber || !rows.isConnected || (!more && records !== snapshot)
+  const stale = () => seq !== requestNumber || !rows.isConnected
   try {
     rowController = new AbortController()
     const list = await api((jobs ? 'tasks?' : 'events?') + q, null, 'GET', rowController.signal)
     if (stale()) return
-    // A direct approval link can finish before its row has ever rendered.
-    if (revision !== recordRevision && records === snapshot) {
+    // Re-read a refresh that raced a detail update. Dropping the entire
+    // response would lose unrelated new rows. An append cannot overwrite
+    // existing rows, but a direct task link may finish before its row appears.
+    if (revision !== recordRevision && (!more || records === snapshot)) {
       loadingRows = false
       return refreshRows(quiet, button, keyActivation)
     }
@@ -1776,6 +1881,7 @@ async function showDetail(id, collection = 'events') {
   if (collection !== 'tasks') resetTaskLink()
   const request = ++dialogVersion
   const listed = listedRecord(id)
+  const decision = taskRequests.get(Number(id))
   try {
     // A newer page can arrive while opening a row, even removing it from
     // a live filter. Read once more before displaying a stale approval.
@@ -1783,12 +1889,13 @@ async function showDetail(id, collection = 'events') {
       const v = await api(collection + '/' + id)
       if (request !== dialogVersion) return
       if (v.id !== Number(id)) throw Error('记录编号不一致，请刷新后重试')
-      if (v.kind === 'task') {
+      if (v.kind === 'task' || v.kind === 'terminal' || v.kind === 'command') {
         const row = listedRecord(id)
-        if (olderTask(v, row || listed) || (!attempt && listed && !row)) continue
+        const known = row || listed
+        if ((known && advancesRecord(v, known)) || (!attempt && listed && !row)) continue
         if (row ? advancesRecord(row, v) : loadingRows && v.state !== 'pending') updateRecords([v])
       }
-      return displayDetail(v)
+      return displayDetail(v, null, { decision })
     }
     throw Error('任务状态已变化，请重新打开详情')
   } catch (e) {
@@ -1801,7 +1908,13 @@ async function showDetail(id, collection = 'events') {
 function outputPosition(el) {
   return el.scrollHeight - el.scrollTop - el.clientHeight < 4 ? null : el.scrollTop
 }
-async function displayDetail(v, previousOutput) {
+function detailLine(v) {
+  const duration = !active(v) && v.state !== 'pending' && v.updated > v.at
+    ? `<span>${i('Clock3', 14)}${v.kind === 'task' ? '总耗时 ' : ''}${seconds(v.updated - v.at)}</span>`
+    : ''
+  return `<div class="detail-line">${status(v.state)}<time>${date(v.at)}</time>${duration}</div>`
+}
+async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
   const id = v.id
   const position = previousOutput ? outputPosition(previousOutput) : v.state === 'success' ? 0 : null
   const dialogTop = previousOutput ? dialog.scrollTop : 0
@@ -1810,6 +1923,7 @@ async function displayDetail(v, previousOutput) {
   const pending = v.state === 'pending'
   const command = job || v.kind === 'command'
   const action = () => {
+    if (incomplete) return ''
     if (v.state === 'pending')
       return btn('X', '拒绝', 'reject', id, 'danger') + btn('Check', '批准并执行', 'approve', id, 'primary')
     if (job && (v.state === 'queued' || v.state === 'running')) return btn('CircleStop', '取消任务', 'cancel', id, 'danger')
@@ -1820,9 +1934,9 @@ async function displayDetail(v, previousOutput) {
   modal(
     kinds[v.kind] + '  #' + v.id,
     `<div class="body">
- <div class="detail-line">${status(v.state)}<time>${date(v.at)}</time>${!active(v) && !pending && v.updated > v.at ? `<span>${i('Clock3', 14)}${job ? '总耗时 ' : ''}${seconds(v.updated - v.at)}</span>` : ''}</div>
+ ${detailLine(v)}
  ${dl([['目标', v.label || v.target || '工作台', page !== 'history' && v.target], ['发起方', v.actor + ' · ' + v.source], ...(v.owner && v.owner !== 'admin' && v.owner !== 'system' ? [['令牌 ID', v.owner]] : []), ['来源 IP', v.ip || '—'], ...(v.timeout ? [['执行超时', v.timeout + ' 秒']] : []), ...(v.code != null ? [['退出码', v.code]] : [])])}
- ${pending ? info('请核对目标和完整命令。批准后将立即提交执行。', 'TriangleAlert') : ''}
+ ${pending ? info(decision ? '正在确认审批结果，请稍候。' : '请核对目标和完整命令。批准后将立即提交执行。', 'TriangleAlert') : ''}
  ${command ? `<div class="log-panel">
    <div class="log-section">
      <div class="log-heading">${i('Terminal', 16)}${pending ? '待审批命令' : '执行命令'}${ib('Copy', '复制命令', 'copycode', 'cmdview')}</div>
@@ -1830,9 +1944,9 @@ async function displayDetail(v, previousOutput) {
    </div>
    ${job && !pending ? `<div class="log-section">
      <div class="log-heading">${i('AlignLeft', 16)}执行输出${ib('Copy', '复制执行输出', 'copycode', 'output')}</div>
-     <pre class="output" id="output" data-empty="${active(v) ? '等待输出…' : '暂无输出'}"></pre>
+     <pre class="output" id="output" data-empty="${incomplete ? '正在重新读取输出…' : active(v) ? '等待输出…' : '暂无输出'}"></pre>
    </div>` : ''}
- </div>` : term ? `<div class="record-summary" id="cmdview"></div>` :
+ </div><div id="copy-hint" class="note" role="status" hidden></div>` : term ? `<div class="record-summary" id="cmdview"></div>` :
  `<div class="snippet"><pre id="cmdview"></pre>${ib('Copy', '复制内容', 'copycode', 'cmdview')}</div>`}
  ${v.message ? info(h(v.message), 'TriangleAlert') : ''}
  ${term ? '<div id="player"></div>' : ''}
@@ -1851,21 +1965,42 @@ async function displayDetail(v, previousOutput) {
     output.scrollTop = position ?? output.scrollHeight
     dialog.scrollTop = dialogTop
   }
+  if ((term || v.kind === 'command') && active(v)) {
+    // Keep the player, selection and keyboard focus when the event ends.
+    const version = dialogVersion
+    cmd.dataset.watch = id
+    cmd.addEventListener('recordchange', async ({ detail }) => {
+      const final = detail || listedRecord(id)
+      if (version !== dialogVersion || !cmd.dataset.watch || !final || active(final)) return
+      delete cmd.dataset.watch
+      if (detail) updateRecords([detail])
+      $('.detail-line', dialog).outerHTML = detailLine({ ...v, ...final })
+      if (final.code != null) $('dl', dialog).insertAdjacentHTML('beforeend', '<dt>退出码</dt><dd>' + h(final.code) + '</dd>')
+      // Counts omit the reason a session ended. Read it once, never the recording.
+      const full = detail ? await api('events/' + id).catch(() => null) : final
+      if (version === dialogVersion && full?.id === id && full.message)
+        $('.error', dialog).insertAdjacentHTML('beforebegin', info(h(full.message), 'TriangleAlert'))
+    })
+  }
   if (term) await playRecording(v.id)
-  if (job && (active(v) || v.state === 'pending')) {
+  if (job && (active(v) || pending || incomplete)) {
     const version = dialogVersion
     const error = $('.error', dialog)
-    let pollError = '', known = v, checking = false
+    let pollError = '', known = v, checking = !!decision
+    if (incomplete) {
+      error.textContent = '任务已提交，详情读取失败，正在自动重试。'
+      error.hidden = false
+    }
     const check = async () => {
       if (version !== dialogVersion || checking) return
       checking = true
       try {
         const b = await api('events/' + id)
         if (version !== dialogVersion) return
-        if (b.id !== id || olderTask(b, known))
+        if (b.id !== id || olderTask(b, known) || olderTask(b, listedRecord(id)))
           throw Error('任务状态已变化。')
         if (pollError && error.textContent === pollError) error.hidden = true
-        if (v.state !== b.state || known !== v) {
+        if (incomplete || decision || v.state !== b.state || known !== v) {
           updateRecords([b])
           return displayDetail(b, output)
         }
@@ -1888,8 +2023,7 @@ async function displayDetail(v, previousOutput) {
     }
     // A list read started before opening the dialog can finish later
     // with a newer state. Retire old actions until a full read catches up.
-    cmd.addEventListener('recordchange', () => {
-      const row = listedRecord(id)
+    const advance = (row) => {
       if (version !== dialogVersion || !olderTask(known, row)) return
       known = row
       clearTimeout(modalTimer)
@@ -1900,7 +2034,20 @@ async function displayDetail(v, previousOutput) {
         $('.note.warning div', dialog).textContent = '任务状态已变化，正在重新读取详情。'
       }
       check()
-    })
+    }
+    cmd.addEventListener('recordchange', () => advance(listedRecord(id)))
+    if (decision) {
+      // The previous dialog owns this POST. A reopened view may only read
+      // its outcome, even when the current filter has dropped the row.
+      lockTaskActions()
+      decision.then((result) => {
+        if (version !== dialogVersion) return
+        if (result?.id === id) advance(result)
+        checking = false
+        check()
+      })
+      return
+    }
     modalTimer = setTimeout(check, 1500)
   }
 }
@@ -1948,17 +2095,18 @@ async function taskAction(action, id) {
   // A hash change can precede its event. Never act on the previous task.
   if ((location.hash.startsWith('#tasks/') && location.hash !== '#tasks/' + id) ||
       (location.hash.startsWith('#hosts/') && location.hash !== historyView?.fragment)) return openLinkedView()
+  const taskID = Number(id)
+  if (taskRequests.has(taskID)) return
   const output = $('#output', dialog)
   const version = ++dialogVersion
   clearTimeout(modalTimer)
   lockTaskActions()
-  let result, failure
-  try {
-    result = await api('tasks/' + id + '/' + action, {})
-    if (result?.id !== Number(id)) result = null
-  } catch (err) {
-    failure = err
-  }
+  let failure
+  const request = api('tasks/' + id + '/' + action, {}).catch((err) => { failure = err })
+  taskRequests.set(taskID, request)
+  let result = await request
+  taskRequests.delete(taskID)
+  if (result?.id !== taskID) result = null
   const row = listedRecord(id)
   const confirmed = result && olderTask(result, row) ? row : result
   if (result && confirmed === result) updateRecords([result])
@@ -2020,42 +2168,24 @@ function tokenRow(t, expanded) {
       <small class="${expired ? 'expired' : ''}" title="${date(t.expires)}">${expired ? '已过期' : date(t.expires).slice(0, 10) + ' 到期'}</small>
     </div>
     <div class="last-use">上次调用<small title="${date(t.used)}">${t.used ? compact(t.used) : '未使用'}</small></div>
-    ${btn('', '撤销', 'revoke', t.id, 'danger')}
+    <button type="button" class="btn danger" data-act="revoke" data-id="${h(t.id)}"
+      aria-label="撤销令牌「${h(t.name)}」 ID ${h(t.id)}">撤销</button>
     <details class="grants" data-token="${h(t.id)}" ${expanded ? 'open' : ''}>
       <summary>${i('ChevronRight', 14)}${targets.length} 个目标<span>${h(targets.map((x) => x.name).join('、'))}</span></summary>
       <ul>${targets.map((x) => `<li>${h(x.name)}<code>${h(x.detail)}</code></li>`).join('')}</ul>
     </details></div>`
 }
-async function refreshTokens(changed = false) {
-  if (page !== 'tokens') return
-  const seq = ++tokenRequest
-  const content = $('#content')
-  const panel = $('.tokenlist')
-  const expanded = () => new Set(all('.grants[open]').map((el) => el.dataset.token))
-  const preserved = changed ? expanded() : null
-  // Retire old controls immediately after a confirmed change. A concurrent
-  // visibility refresh may replace this request, but not the loading state.
-  if (!panel || changed) (panel || content).innerHTML = loading('正在读取令牌…')
-  let list
-  try {
-    list = await api('tokens')
-  } catch (e) {
-    if (seq !== tokenRequest || page !== 'tokens') return
-    if (panel && !$('.loading', panel)) showError(root, e)
-    else (panel || content).innerHTML = empty('Unplug', '未能读取令牌', e.message, btn('RefreshCw', '重试', 'refreshTokens'))
-    return
-  }
-  if (seq !== tokenRequest || page !== 'tokens') return
-  const selected = $('.clients [aria-pressed=true]')?.dataset.id || 'codex'
-  const enabled = list.filter((x) => !x.revoked)
-  const opened = preserved || expanded()
+// Only the original form inputs live here, never the server's response.
+// Names alone cannot identify a grant, even after a successful list read.
+const pendingGrants = new Map()
+function grantKey(request) {
+  return JSON.stringify([request.name, request.days, request.auto, [...request.hosts].sort()])
+}
+function tokenPage() {
   $('#content').innerHTML = `<section class="wrap narrow">
  ${pageTitle('AI 接入', '为每个工具单独创建令牌，指定可访问的目标。', btn('Plus', '创建令牌', 'newtoken', '', 'primary'))}
- <div class="tokenlist">${
-   enabled
-     .map((t) => tokenRow(t, opened.has(t.id)))
-     .join('') || empty('Cable', '还没有访问令牌', 'Codex 和 Claude Code 可以通过 CLI 或 MCP 提交后台任务。')
- }</div>
+ <div id="pending-grants"></div>
+ <div class="tokenlist"></div>
  <section class="guide">
    <div class="guide-title"><h3>${i('Terminal', 18)}连接工具</h3>
    <div class="clients" role="group" aria-label="选择接入工具">
@@ -2067,9 +2197,62 @@ async function refreshTokens(changed = false) {
    <div id="client-guide"></div>
    <p class="profile-tip">使用多个令牌时，可通过 <code>AISSH_PROFILE</code> 切换配置文件。</p>
  </section></section>`
-  chooseTool(selected)
+  chooseTool('codex')
+}
+async function refreshTokens(changed = false) {
+  if (page !== 'tokens') return
+  const seq = ++tokenRequest
+  // Leave the guide in place so refreshing grants never interrupts keyboard use.
+  const initial = !$('.tokenlist')
+  if (initial) tokenPage()
+  const panel = $('.tokenlist')
+  const expanded = () => new Set(all('.grants[open]', panel).map((el) => el.dataset.token))
+  const preserved = changed ? expanded() : null
+  if (initial || changed) {
+    $('#pending-grants').innerHTML = [...pendingGrants.values()].map(({ request }) =>
+      `<div class="note warning pending-grant">${i('TriangleAlert', 16)}
+       <span role="status">「${h(request.name)}」创建结果待确认</span>
+       ${btn('', '核对原请求', 'reviewgrant', request.request_id)}</div>`).join('')
+    panel.innerHTML = loading('正在读取令牌…')
+  }
+  let list
+  try {
+    list = await api('tokens')
+    if (!Array.isArray(list)) throw Error('未能读取令牌列表，请重新读取。')
+  } catch (e) {
+    if (seq !== tokenRequest || page !== 'tokens') return
+    panel.innerHTML = empty('Unplug', '令牌列表状态未确认', e.message, btn('RefreshCw', '重新读取列表', 'refreshTokens'))
+    return
+  }
+  if (seq !== tokenRequest || page !== 'tokens') return
+  const opened = preserved || expanded()
+  const rows = list.filter((x) => !x.revoked).map((t) => tokenRow(t, opened.has(t.id))).join('')
+  panel.innerHTML = rows || (pendingGrants.size
+    ? empty('Clock3', '列表中暂未查到令牌', '请先核对上方待确认的申请。')
+    : empty('Cable', '还没有访问令牌', 'Codex 和 Claude Code 可以通过 CLI 或 MCP 提交后台任务。'))
+  return list
+}
+function reviewGrant(id) {
+  const { request, targets } = pendingGrants.get(id)
+  const summary = [['令牌名称', request.name], ['执行权限', request.auto ? '自动执行' : '逐条审批'],
+    ['有效期', request.days + ' 天']]
+  if (targets.length <= 3) summary.push(['授权目标', targets.join('、')])
+  formModal(
+    '尚未确认创建结果',
+    `<p class="explain" role="status">请核对下方设置。若已创建，重试只会确认结果。若尚未创建，重试将提交原申请。关闭后，可在「AI 接入」继续核对。</p>
+     ${dl(summary)}${targets.length > 3 ? `<details class="grants"><summary>${i('ChevronRight', 14)}核对 ${targets.length} 个授权目标</summary>
+       <ul>${targets.map((name) => `<li>${h(name)}</li>`).join('')}</ul></details>` : ''}`,
+    '重试原请求',
+    (_, retry) => submitToken(retry, request, targets),
+    'compact',
+    '',
+    'KeyRound',
+  )
+  $('footer [data-act=close]', dialog).textContent = '关闭'
+  $('#form').dataset.wait = '正在确认…'
 }
 async function submitToken(form, request, targets) {
+  const id = request.request_id
   let v
   try {
     v = await api('tokens', request)
@@ -2079,25 +2262,11 @@ async function submitToken(form, request, targets) {
     if (e.status && e.status < 500 && e.status !== 408) throw e
     // The server may have committed. Only retry the original snapshot, even
     // if a target changes or disappears while the response is in flight.
-    refreshTokens()
-    const summary = [['令牌名称', request.name], ['执行权限', request.auto ? '自动执行' : '逐条审批'],
-      ['有效期', request.days + ' 天']]
-    if (targets.length <= 3) summary.push(['授权目标', targets.join('、')])
-    formModal(
-      '尚未确认创建结果',
-      `<p class="explain" role="status">请核对下方设置后重试。若令牌已创建，重试只会确认结果，不会重复创建。</p>
-       ${dl(summary)}${targets.length > 3 ? `<details class="grants"><summary>${i('ChevronRight', 14)}核对 ${targets.length} 个授权目标</summary>
-         <ul>${targets.map((name) => `<li>${h(name)}</li>`).join('')}</ul></details>` : ''}`,
-      '重试原请求',
-      (_, retry) => submitToken(retry, request, targets),
-      'compact',
-      '',
-      'KeyRound',
-    )
-    $('footer [data-act=close]', dialog).textContent = '关闭'
-    $('#form').dataset.wait = '正在确认…'
-    return
+    pendingGrants.set(id, { request, targets })
+    refreshTokens(true)
+    return reviewGrant(id)
   }
+  pendingGrants.delete(id)
   updates?.postMessage('tokens')
   refreshTokens(true)
   if (!form.isConnected) return
@@ -2130,7 +2299,7 @@ function newToken(selected = '') {
     toast('请先添加主机或配置 CloudShell')
     return
   }
-  const requestId = crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-')
+  const requestId = newRequestID()
   formModal(
     '创建访问令牌',
     `
@@ -2148,14 +2317,24 @@ function newToken(selected = '') {
     async (data, form) => {
       const ids = new FormData(form).getAll('targets')
       if (!ids.length) throw Error('请选择至少一个授权目标')
+      if (ids.some((id) => !ready(findHost(id)))) {
+        $('.checks', form).dispatchEvent(new Event('targetschange'))
+        throw Error('部分已选目标已不可用，请重新核对授权范围。')
+      }
       const targets = ids.map((id) => findHost(id)?.name || id)
-      return submitToken(form, {
+      const request = {
         request_id: requestId,
         name: data.name.trim(),
         hosts: ids,
         days: Number(data.days),
         auto: data.mode === 'auto',
-      }, targets)
+      }
+      // Reopening the form must not turn an unresolved retry into a second grant.
+      const key = grantKey(request)
+      for (const pending of pendingGrants.values()) {
+        if (grantKey(pending.request) === key) return reviewGrant(pending.request.request_id)
+      }
+      return submitToken(form, request, targets)
     },
     'token-form',
     '',
@@ -2171,6 +2350,23 @@ function newToken(selected = '') {
         : info('AI 命令须由你在任务页逐条批准。'))
   mode.onchange = update
   update()
+}
+// A clock update alone can change a temporary target's label and availability.
+function refreshGrantTargets() {
+  const checks = $('.checks', dialog)
+  if (!checks) return
+  for (const x of spaces()) {
+    if (!x.workspace.expires) continue
+    const input = $('input[value="' + x.id + '"]', checks)
+    if (!input) continue
+    if (input.matches(':enabled') !== ready(x)) {
+      checks.dispatchEvent(new Event('targetschange'))
+      return
+    }
+    const label = $('small', input.closest('label'))
+    const text = spaceLabel(x.workspace)
+    if (label.textContent !== text) label.textContent = text
+  }
 }
 function grantTargets(selected) {
   const checks = $('.checks', dialog)
@@ -2259,6 +2455,44 @@ function grantTargets(selected) {
       showError($('#form'), Error('部分已选目标已不可用，请重新核对授权范围。'))
   })
 }
+async function revokeGrant(id, name, verify = false) {
+  if (!verify) {
+    try {
+      await api('tokens/' + id, {}, 'DELETE')
+    } catch (e) {
+      if (!loggedIn || e.name === 'AbortError') return
+      if (e.status && e.status < 500 && e.status !== 404 && e.status !== 408) throw e
+      verify = true
+    }
+  }
+  if (verify) {
+    // A lost receipt or a second tab can leave an already revoked grant on screen.
+    // Subsequent attempts here are reads only, even when the list is offline too.
+    const list = page === 'tokens' ? await refreshTokens(true) : await api('tokens').catch(() => null)
+    if (!loggedIn) return
+    if (!Array.isArray(list)) {
+      formModal(
+        '撤销结果尚未确认',
+        `<p class="explain" role="status">暂时无法确认「${h(name)}」的状态。重新核对只会读取列表，不会重复撤销。</p>`,
+        '重新核对',
+        async (_, form) => {
+          await revokeGrant(id, name, true)
+          if (form.isConnected) dismiss()
+        },
+        'compact',
+        '',
+        'KeyRound',
+      )
+      $('footer [data-act=close]', dialog).textContent = '关闭'
+      $('#form').dataset.wait = '正在核对…'
+      return
+    }
+    if (list.some((t) => t.id === id && !t.revoked)) throw Error('令牌仍在授权列表中，请核对后再撤销。')
+  } else refreshTokens(true)
+  updates?.postMessage('tokens')
+  toast('令牌已撤销')
+  updateCounts()
+}
 function accountIcon() {
   return adminName ? h(Array.from(adminName)[0].toUpperCase()) : i('User', 18)
 }
@@ -2342,11 +2576,16 @@ const actions = {
     input.focus()
     input.dispatchEvent(new Event('input'))
   },
+  composefile: (id, el) => {
+    for (const b of all('button', el.parentNode)) b.setAttribute('aria-pressed', b === el)
+    $('#setup-compose').textContent = composeSetup[id]
+    $('[role=status]', el.closest('.setup-command')).textContent = ''
+  },
   copycode: async (id, el) => {
     const text = id ? document.getElementById(id).textContent : el.parentNode.textContent.trim()
     if (await copy(text, el)) {
       const status = $('.setup-command [role="status"]', el.parentNode)
-      if (status) status.textContent = '已复制'
+      if (status && document.getElementById(id).textContent === text) status.textContent = '已复制'
       else toast('已复制')
       el.innerHTML = i('Check')
       setTimeout(() => {
@@ -2385,7 +2624,15 @@ const actions = {
     if (version === dialogVersion) taskForm(v)
   },
   detail: (id) => showDetail(id),
-  refresh: (_, button) => void refreshRows(false, button),
+  retrytask: readTaskLink,
+  refresh: (_, button) => {
+    if (historyView && historyView.id !== 'cloud' && !findHost(historyView.id)?.workspace) {
+      syncHosts().catch((err) => {
+        if (button.isConnected) showError(root, err)
+      })
+    }
+    void refreshRows(false, button)
+  },
   pickInitiator: (id, button) => {
     if (button.getAttribute('aria-pressed') === 'true') return
     setInitiator(id)
@@ -2402,20 +2649,16 @@ const actions = {
   reject: (id) => taskAction('reject', id),
   cancel: (id) => taskAction('cancel', id),
   newtoken: newToken,
-  revoke: (id, el) =>
+  reviewgrant: reviewGrant,
+  revoke: (id, el) => {
+    const name = el.dataset.name ?? $('strong', el.closest('.tokenrow')).textContent
     confirmAction(
       '撤销访问令牌',
-      '确定撤销「' + (el.dataset.name ?? $('strong', el.closest('.tokenrow')).textContent) + '」的令牌 ' + id +
-        ' 吗？该令牌会立即失效，待审批的任务将被拒绝。',
+      '确定撤销「' + name + '」的令牌 ' + id + ' 吗？该令牌会立即失效，待审批的任务将被拒绝。',
       '撤销',
-      async () => {
-        await api('tokens/' + id, {}, 'DELETE')
-        updates?.postMessage('tokens')
-        refreshTokens(true)
-        toast('令牌已撤销')
-        updateCounts()
-      },
-    ),
+      () => revokeGrant(id, name),
+    )
+  },
 }
 document.addEventListener('click', async (e) => {
   const b = e.target.closest?.('[data-act]')

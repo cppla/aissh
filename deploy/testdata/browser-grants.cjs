@@ -1,0 +1,152 @@
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+
+module.exports = ({ login }) => {
+  test('grant recovery survives a lost reply, a failed list read and closing the dialog', async (t) => {
+    const p = await login(t, { direct: false })
+    const attempts = []
+    const name = 'Batch demo'
+    const grant = { id: 'batch', name, hosts: ['cloud'], expires: Date.now() + 86400000, revoked: 0 }
+    let failRead = false
+    await p.route('**/api/tokens', (route) => {
+      if (route.request().method() === 'GET') {
+        if (failRead) {
+          failRead = false
+          return route.abort()
+        }
+        return route.fulfill({ json: attempts.length ? [grant] : [] })
+      }
+      attempts.push(route.request().postDataJSON())
+      if (attempts.length === 1) {
+        failRead = true
+        return route.abort()
+      }
+      if (attempts.length === 2) return route.fulfill({ json: { id: grant.id, expires: grant.expires, revoked: 0, replayed: true } })
+      return route.fulfill({ status: 400, json: { error: '仅验证新申请' } })
+    })
+    const create = async () => {
+      await p.locator('[data-act=newtoken]').click()
+      await p.locator('#form [name=name]').fill(name)
+      await p.locator('.checks [value=cloud]').check()
+      await p.locator('#form [type=submit]').click()
+    }
+    const tokens = p.locator('nav [data-id=tokens]')
+    await tokens.click()
+    await p.locator('.tokenlist .empty').waitFor()
+    await create()
+    await p.getByText('尚未确认创建结果', { exact: true }).waitFor()
+    await p.keyboard.press('Escape')
+    await p.locator('.tokenlist [data-act=refreshTokens]').waitFor()
+    assert.equal(await p.getByText('还没有访问令牌').count(), 0)
+    await p.locator('[data-act=reviewgrant]').click()
+    await p.locator('dialog footer [data-act=close]').click()
+    await p.locator('nav [data-id=tasks]').click()
+    await tokens.click()
+    await p.locator('.tokenrow').waitFor()
+    await create()
+    await p.getByText('尚未确认创建结果', { exact: true }).waitFor()
+    assert.equal(attempts.length, 1)
+    await p.getByRole('button', { name: '重试原请求' }).click()
+    await p.locator('dialog [data-act=revoke]').waitFor()
+    assert.equal(await p.locator('[data-act=reviewgrant]').count(), 0)
+    assert.equal(attempts.length, 2)
+    assert.ok(attempts[0].request_id && attempts[0].request_id === attempts[1].request_id)
+    await p.keyboard.press('Escape')
+    await create()
+    await p.getByText('仅验证新申请').waitFor()
+    assert.equal(attempts.length, 3)
+    assert.notEqual(attempts[2].request_id, attempts[0].request_id)
+  })
+
+  test('grant revocation verifies the original ID after a lost reply without repeating DELETE', async (t) => {
+    const p = await login(t, { direct: false })
+    const grants = ['alpha', 'beta'].map((id) => ({ id, name: 'Review', hosts: ['cloud'], expires: Date.now() + 86400000 }))
+    let deletes = 0, missed = false
+    await p.route('**/api/tokens', (r) => {
+      if (deletes && !missed) {
+        missed = true
+        return r.abort()
+      }
+      return r.fulfill({ json: grants })
+    })
+    await p.route('**/api/tokens/alpha', (r) => {
+      assert.equal(r.request().method(), 'DELETE')
+      deletes++
+      grants[0].revoked = Date.now()
+      return r.abort()
+    })
+    await p.locator('nav [data-id=tokens]').click()
+    const revoke = p.locator('.tokenrow [data-act=revoke]')
+    await revoke.first().click()
+    await p.locator('#form [type=submit]').click()
+    await p.getByRole('button', { name: '重新核对' }).click()
+    await p.locator('dialog').waitFor({ state: 'hidden' })
+    await p.locator('.tokenrow [data-id=beta]').waitFor()
+    assert.equal(await revoke.count(), 1)
+    assert.equal(deletes, 1)
+
+    // Another tab already revoked the remaining grant. Its stale button must
+    // disappear after checking the list, even when the DELETE returns 404.
+    await p.route('**/api/tokens/beta', (r) => {
+      deletes++
+      grants[1].revoked = Date.now()
+      return r.fulfill({ status: 404, json: { error: '找不到有效令牌' } })
+    })
+    await revoke.click()
+    await p.locator('#form [type=submit]').click()
+    await p.locator('dialog').waitFor({ state: 'hidden' })
+    await p.locator('.tokenlist .empty').waitFor()
+    assert.equal(await revoke.count(), 0)
+    assert.equal(deletes, 2)
+  })
+
+  test('grant list refresh keeps CLI focus and distinguishes revoke buttons', async (t) => {
+    const p = await login(t, { direct: false })
+    const rows = ['first', 'second'].map((id) => ({ id, name: 'Review', hosts: ['cloud'], expires: Date.now() + 86400000 }))
+    await p.route('**/api/tokens', (r) => r.fulfill({ json: rows }))
+    await p.locator('nav [data-id=tokens]').click()
+    const cli = p.getByRole('button', { name: 'CLI', exact: true })
+    await p.locator('.grants summary').first().click()
+    await cli.focus()
+    await p.keyboard.press('Enter')
+    rows[0].name = 'Updated'
+    await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await p.getByText('Updated', { exact: true }).waitFor()
+    assert.equal(await cli.evaluate((el) => el === document.activeElement), true)
+    assert.equal(await cli.getAttribute('aria-pressed'), 'true')
+    assert.equal(await p.locator('.grants[open]').count(), 1)
+    for (const row of rows)
+      assert.equal(await p.getByRole('button', { name: new RegExp('撤销.*' + row.name + '.*' + row.id) }).count(), 1)
+  })
+
+  test('grant picker tracks temporary workspace time without a host change', async (t) => {
+    const now = Date.now()
+    let offset = 0
+    const x = { id: 'cs-demo', name: 'Temporary', workspace: { state: 'running', expires: now + 90000 } }
+    const p = await login(t, {
+      direct: false,
+      prepare: async (page) => {
+        await page.route('**/api/hosts', (r) => r.fulfill({ json: [{ id: 'cloud', name: 'CloudShell' }, x] }))
+        await page.route('**/api/workspaces', (r) => r.fulfill({ json: { enabled: true, limit: 8, items: [x], now: now + offset } }))
+      },
+    })
+    await p.locator('nav [data-id=tokens]').click()
+    await p.locator('[data-act=newtoken]').click()
+    const target = p.locator('.checks [value=cs-demo]')
+    await target.check()
+    await p.locator('.checks [value=cloud]').check()
+    await p.locator('.checks').getByText(/剩余 2 分钟/).waitFor()
+    offset = 60000
+    await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await p.locator('.checks').getByText(/剩余 1 分钟/).waitFor()
+    assert.equal(await target.isChecked(), true)
+    offset = 100000
+    await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await p.locator('.checks').getByText(/已到期/).waitFor()
+    assert.equal(await target.isChecked(), false)
+    assert.equal(await target.isDisabled(), true)
+    assert.equal(await p.locator('.checks [value=cloud]').isChecked(), true)
+    assert.match(await p.locator('#targets-count').textContent(), /已选 1/)
+    await p.locator('#form .error:visible').waitFor()
+  })
+}

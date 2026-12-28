@@ -12,15 +12,20 @@ before(async () => {
 })
 after(async () => browser?.close())
 
-async function login(t, { prepare, direct = true, ...options } = {}) {
-  const p = await browser.newPage(options)
-  t.after(() => p.close())
-  p.setDefaultTimeout(8000)
-  if (prepare) await prepare(p)
-  await p.goto(url + (direct ? '/#tasks/' + id : '/'))
+async function signIn(p) {
   await p.locator('.signin [name=username]').fill('demo')
   await p.locator('.signin [name=password]').fill(password)
   await p.locator('.signin [type=submit]').click()
+}
+
+async function login(t, { prepare, direct = true, ...options } = {}) {
+  const context = await browser.newContext(options)
+  t.after(() => context.close())
+  const p = await context.newPage()
+  p.setDefaultTimeout(8000)
+  if (prepare) await prepare(p)
+  await p.goto(url + (direct ? '/#tasks/' + id : '/'))
+  await signIn(p)
   await p.locator(direct ? 'dialog #cmdview' : '.connection.open').waitFor()
   return p
 }
@@ -346,6 +351,24 @@ const phone = {
   hasTouch: true,
   ...(engine === 'firefox' ? {} : { isMobile: true }),
 }
+
+test('initialization copies the selected Compose file on a phone', async (t) => {
+  const p = await browser.newPage(phone)
+  t.after(() => p.close())
+  await p.route('**/api/session', (r) => r.fulfill({ json: { setup: true, standalone: false } }))
+  await p.addInitScript(() => Object.defineProperty(navigator, 'clipboard', {
+    value: { writeText: async (text) => { window.copied = text } },
+  }))
+  await p.goto(url)
+  const box = p.locator('.setup-command').filter({ has: p.locator('#setup-compose') })
+  for (const [label, extra] of [['镜像', '-f compose.images.yaml '], ['源码', '']]) {
+    await box.getByRole('button', { name: label, exact: true }).click()
+    await box.locator('[data-act=copycode]').click()
+    await box.getByText('已复制').waitFor()
+    assert.equal(await p.evaluate(() => window.copied), 'docker compose ' + extra + 'exec aissh aissh setup-code')
+    assert.ok(await box.evaluate((el) => el.scrollWidth <= el.clientWidth))
+  }
+})
 
 test('a short error keeps the phone sign-in button in place', async (t) => {
   const p = await browser.newPage(phone)
@@ -721,3 +744,10 @@ test('a large phone badge keeps task and audit navigation distinct', async (t) =
   await p.locator('#counts').tap()
   assert.equal(await p.locator('#state').inputValue(), 'pending')
 })
+
+// All suites share the local test server. Each login opens a fresh browser context.
+require('./browser-workspaces.cjs')({ login, url })
+require('./browser-history.cjs')({ login, signIn, targetFixture, url, id })
+require('./browser-grants.cjs')({ login })
+require('./browser-tasks.cjs')({ login, url, id })
+require('./browser-interactions.cjs')({ login, targetFixture, url })

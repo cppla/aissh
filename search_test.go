@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -230,5 +232,86 @@ func TestExactTaskSearch(t *testing.T) {
 		if result.Tasks == nil || len(result.Tasks) != 0 || result.NextBefore != 0 {
 			t.Fatal("exact task did not satisfy the other filters")
 		}
+	}
+}
+
+func TestHistorySearchWithinFields(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	h := Host{ID: "cloud", Name: "München-Web İZMİR Kilo"}
+	s.cloud = &h
+	g := s.grant(h.ID, false)
+	actor := Actor{ID: g.ID, Name: "root", Source: "MCP"}
+	first, err := s.event(actor, "task", h, "id", "success", 0)
+	must(t, err)
+	second, err := s.event(actor, "task", h, "id root 100%_done Straße ẞ İST K 测试", "success", 0)
+	must(t, err)
+	p := cliServer(t, s.handler.ServeHTTP)
+	p.Token, p.via = g.Token, "MCP"
+	both := []int64{second, first}
+	for _, tc := range []struct {
+		q    string
+		want []int64
+	}{
+		{"id root", []int64{second}},
+		{"ROOT München", nil},
+		{"MCP cloud", nil},
+		{"web izmir kilo", both},
+		{"kilo mcp", nil},
+		{"mcp", both},
+		{"web", both},
+		{"测试", []int64{second}},
+		{"straße ß ist k", []int64{second}},
+		{"ist k", []int64{second}},
+		{"id\x00root", nil},
+		{"MÜNCHEN-WEB", both},
+		{"100%_", []int64{second}},
+		{"100%done", nil},
+		{fmt.Sprintf("#%d", first), []int64{first}},
+	} {
+		t.Run(tc.q, func(t *testing.T) {
+			filter := "?kind=task&target=cloud&q=" + url.QueryEscape(tc.q)
+			var events []Event
+			must(t, json.Unmarshal(s.call("GET", "events"+filter, nil, "", 200), &events))
+			page, e := p.mcpTasks(t.Context(), taskQuery{Query: tc.q, Target: h.ID})
+			must(t, e)
+			for source, rows := range map[string][]Event{"audit": events, "tasks": page.Tasks} {
+				var ids []int64
+				for _, v := range rows {
+					ids = append(ids, v.ID)
+				}
+				if !slices.Equal(ids, tc.want) {
+					t.Errorf("%s got %v, want %v", source, ids, tc.want)
+				}
+			}
+			if ids := historyExportIDs(s, filter); !slices.Equal(ids, tc.want) {
+				t.Errorf("export got %v, want %v", ids, tc.want)
+			}
+		})
+	}
+}
+
+func TestCLIRetainedTaskHistory(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	h := Host{ID: "oldTargetA", Name: "former"}
+	_, err := s.db.Exec("INSERT INTO hosts(id,name,public,secret) VALUES(?,?,?,?)", h.ID, h.Name, jsonBytes(h), s.seal("host:"+h.ID, jsonBytes(credential{})))
+	must(t, err)
+	g := s.grant(h.ID, false)
+	id, err := s.event(Actor{ID: g.ID}, "task", h, "hostname", "failed", 0)
+	must(t, err)
+	p := cliServer(t, s.handler.ServeHTTP)
+	p.Token = g.Token
+	// Earlier clients removed the host but retained access to task history.
+	s.call("DELETE", "hosts/"+h.ID, nil, "", 200)
+	for _, q := range []string{"hostname", fmt.Sprintf("#%d", id)} {
+		rows, err := p.tasks(t.Context(), taskQuery{Target: h.ID, Query: q, State: "失败"})
+		must(t, err)
+		if len(rows) != 1 || rows[0].ID != id {
+			t.Fatal("missing retained task")
+		}
+	}
+	if _, err := p.resolveTarget(t.Context(), h.ID); err == nil {
+		t.Fatal("a removed host is not an execution target")
 	}
 }

@@ -691,6 +691,9 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .empty h3 { margin-top: 6px; }
 .empty p { color: var(--muted); font-size: 13px; }
 .empty .btn { margin-top: 11px; }
+.pending-grant { align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+.pending-grant span { flex: 1 1 180px; min-width: 0; }
+.pending-grant .btn { margin-left: auto; }
 .tokenrow {
   display: grid;
   grid-template-columns: 43px minmax(0, 1fr) 130px 110px auto;

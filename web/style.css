@@ -528,9 +528,17 @@ select option { background: var(--panel); color: var(--text); }
 .setup-command { display: flex; align-items: center; gap: 6px; padding-block: 8px; }
 .setup-command + .setup-command { border-top: 1px solid var(--line); }
 .setup-command .ib { margin-left: auto; width: 36px; height: 36px; }
-.setup-command small, .setup-command code { display: block; }
-.setup-command [role='status'] { color: var(--success); margin-left: 8px; }
+.setup-command > div { min-width: 0; }
+.setup-command small { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 8px; }
+.setup-command [role='status'] { color: var(--success); }
+.setup-command [role='status']:empty { display: none; }
+.compose-picker { display: inline-flex; padding: 2px; border-radius: 8px; background: var(--hover); }
+.compose-picker button { min-height: 26px; padding: 0 9px; border-radius: 6px; font-size: 12px; color: var(--muted); }
+.compose-picker button:hover { color: var(--ink); }
+.compose-picker [aria-pressed='true'] { color: var(--ink); background: var(--panel); box-shadow: 0 1px 3px #0002; font-weight: 600; }
 .setup-command code {
+  display: block;
+  overflow-wrap: anywhere;
   margin-top: 2px;
   font-size: 12px;
   color: var(--ink);

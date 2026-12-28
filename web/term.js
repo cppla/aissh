@@ -1,5 +1,5 @@
 import { device } from './brand.js'
-import { $, i, ib, h, hosts, page, api, currentHost, toast, standalone, sshLabel } from './app.js'
+import { $, i, ib, h, hosts, page, api, currentHost, toast, standalone, sshLabel, ready } from './app.js'
 export const tabs = []
 let sequence = 0,
   chosen = '',
@@ -115,7 +115,7 @@ function status() {
   bar.innerHTML = `<span class="connection ${t.state}"><b></b>${online ? '已连接' : lost ? '已断开' : '连接中'}</span>
  <span class="path" title="${h(destination)}">${h(destination)}</span>
  ${remoteOpen(t) ? '<span class="latency"></span>' : ''}
- ${lost ? `<button data-act="reconnect" data-id="${t.uid}" aria-description="${h(t.reason)}">${i('RefreshCw', 13)}重新连接</button>` : ''}
+ ${lost && ready(t.host) ? `<button data-act="reconnect" data-id="${t.uid}" aria-description="${h(t.reason)}">${i('RefreshCw', 13)}重新连接</button>` : ''}
  <span class="spacer"></span>${t.record ? `<span class="audit-type" title="${t.tracked ? 'Bash 命令与终端输出' : '当前仅记录终端输出，后台任务始终逐条记录'}">${t.tracked ? 'Bash 命令' : '仅输出'} · ${t.limited ? '回放已满' : '回放'}</span>` : ''}${t.record ? `<button data-act="detail" title="查看终端记录" data-id="${h(t.record)}">${i('FileClock', 14)} 记录 #${h(t.record)}</button>` : ''}
  <span class="size">${t.term.cols} × ${t.term.rows}</span><span class="encoding">UTF-8</span>`
   if (remoteOpen(t)) showLatency(t)
@@ -314,6 +314,7 @@ export function sendSize(size) {
 export function clearTerminal() {
   const t = current()
   if (t) {
+    t.term.clearSelection()
     t.term.clear()
     if (t.state === 'open') fit(true)
   }
@@ -395,9 +396,20 @@ function attach(t) {
   }
   sock.onclose = () => disconnected('连接已断开，可点击下方重新连接。')
 }
+// A temporary space can expire without any change to the host payload.
+export function refreshReconnect() {
+  const t = current()
+  if (t?.state === 'closed' && t.host.workspace &&
+      !!$('#statusbar [data-act=reconnect]') !== ready(t.host)) status()
+}
 export function reconnect(uid) {
   const t = tabs.find((t) => t.uid === uid)
-  if (!t) return
+  if (!t || t.state !== 'closed') return
+  if (!ready(t.host)) {
+    refreshReconnect()
+    toast('工作空间当前不可用，请查看空间状态。')
+    return
+  }
   t.socket?.close()
   t.term.write(resetSequence)
   t.state = 'connecting'
@@ -512,6 +524,30 @@ function decodeFrame(data) {
   for (let j = 0; j < raw.length; j++) bytes[j] = raw.charCodeAt(j)
   return bytes
 }
+// A change in width changes physical row numbers. Count logical lines from
+// the end so that trimming old scrollback doesn't move the reading position.
+function replayAnchor(term) {
+  const buffer = term.buffer.active
+  if (buffer.viewportY === buffer.baseY) return
+  let below = 0, start = buffer.viewportY
+  for (let y = start + 1; y < buffer.length; y++) if (!buffer.getLine(y).isWrapped) below++
+  while (start > 0 && buffer.getLine(start).isWrapped) start--
+  return { below, column: (buffer.viewportY - start) * term.cols }
+}
+function restoreReplayAnchor(term, { below, column }) {
+  const buffer = term.buffer.active
+  let y = buffer.length - 1
+  for (; y > 0; y--) {
+    if (buffer.getLine(y).isWrapped) continue
+    if (!below) break
+    below--
+  }
+  while (column >= term.cols && buffer.getLine(y + 1)?.isWrapped) {
+    column -= term.cols
+    y++
+  }
+  term.scrollToLine(y)
+}
 export async function playRecording(id) {
   const root = $('#player')
   root.innerHTML = '<small>正在读取会话输出…</small>'
@@ -543,19 +579,17 @@ export async function playRecording(id) {
   const surface = $('.replay', root)
   const resize = new ResizeObserver(() => {
     if (player !== p || !surface.clientWidth) return
-    const { cols, rows } = term
-    fit.fit()
-    if (term.cols === cols && term.rows === rows) return
-    // xterm truncates the cursor line and alternate buffer when shrinking.
-    // Rebuild once at the current position after the resize settles.
     clearTimeout(p.refit)
     p.refit = setTimeout(() => {
-      if (player !== p) return
-      const { baseY, viewportY } = term.buffer.active
+      if (player !== p || !surface.clientWidth) return
+      const { cols, rows } = term
+      const anchor = replayAnchor(term)
+      fit.fit()
+      if (term.cols === cols && term.rows === rows) return
+      // Rebuild once after rotation. xterm can truncate the cursor line on shrink.
       draw(position, true)
-      // Keep readers in scrollback instead of jumping to the latest output.
-      if (viewportY < baseY) term.write('', () => {
-        if (player === p) term.scrollToLine(viewportY)
+      if (anchor) term.write('', () => {
+        if (player === p) restoreReplayAnchor(term, anchor)
       })
     }, 120)
   })

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -20,8 +21,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 const schema = `
@@ -46,6 +48,9 @@ CREATE TABLE IF NOT EXISTS events (
  secret BLOB, result BLOB, nonce TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS dedup ON events(owner,nonce) WHERE nonce IS NOT NULL;
+CREATE TABLE IF NOT EXISTS workspace_requests (
+ request_hash TEXT PRIMARY KEY, action TEXT NOT NULL, event_id INTEGER NOT NULL REFERENCES events(id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS masked_requests (
  event_id INTEGER PRIMARY KEY, sealed_digest BLOB NOT NULL
 );
@@ -584,6 +589,54 @@ func (a *App) getEvent(ctx context.Context, u Actor, id int64, output bool) (Eve
 	return v, nil
 }
 
+// SQLite lower() folds only ASCII. Match each field separately, using the
+// same Unicode conversion as host search, before applying the page limit.
+func init() {
+	sqlite.MustRegisterFunction("aissh_contains", &sqlite.FunctionImpl{
+		NArgs: -1, Deterministic: true,
+		VolatileArgs: true, // Only read SQLite's strings during this call.
+		Scalar: func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+			if len(args) < 2 {
+				return false, nil
+			}
+			needle, _ := args[0].(string)
+			for _, value := range args[1:] {
+				if field, ok := value.(string); ok && strings.Contains(strings.ToLower(field), needle) {
+					return true, nil
+				}
+			}
+			return false, nil
+		},
+	})
+}
+
+// q is a lowercased literal. Keep common searches inside SQLite, without
+// allocating Go strings for each row in a long history.
+func eventTextMatch(q string, admin bool) string {
+	columns := []string{"detail", "actor", "label", "source", "target", "CAST(id AS TEXT)"}
+	if admin {
+		columns = append(columns, "ip", "owner")
+	}
+	for _, c := range q {
+		if c == 0 || c > unicode.MaxASCII && unicode.SimpleFold(c) != c {
+			return "aissh_contains(?," + strings.Join(columns, ",") + ")"
+		}
+	}
+	// q cannot contain NUL, so a match cannot span two fields.
+	text := strings.Join(columns, "||x'00'||")
+	// The only non-ASCII runes Go maps to ASCII lowercase are İ and K.
+	if strings.Contains(q, "i") {
+		text = "replace(" + text + ",'İ','i')"
+	}
+	if strings.Contains(q, "k") {
+		text = "replace(" + text + ",'K','k')"
+	}
+	if strings.ToUpper(q) != q {
+		text = "lower(" + text + ")"
+	}
+	return "instr(" + text + ",?)>0"
+}
+
 type eventFilter struct {
 	kind, text, state, target, initiator string
 }
@@ -649,11 +702,8 @@ func (f eventFilter) query(ctx context.Context, db *sql.DB, u Actor, before int6
 		if n, err := strconv.ParseInt(strings.TrimPrefix(q, "#"), 10, 64); strings.HasPrefix(q, "#") && err == nil && n > 0 {
 			add("id=?", n)
 		} else {
-			text := "detail||' '||actor||' '||label||' '||source||' '||target||' '||id"
-			if u.Admin {
-				text += "||' '||ip||' '||owner"
-			}
-			add("instr(lower("+text+"),lower(?))>0", q)
+			q = strings.ToLower(q)
+			add(eventTextMatch(q, u.Admin), q)
 		}
 	}
 	return query + " ORDER BY id DESC", args

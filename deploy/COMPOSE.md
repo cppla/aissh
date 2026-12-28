@@ -97,7 +97,7 @@ docker volume ls --filter label=io.aissh.project=aissh
 
 ### 单镜像部署
 
-源码部署直接使用快速开始的命令。根目录的 `Dockerfile` 只构建一次，默认镜像名为 `<Compose 项目名>-aissh`。使用现成镜像时，在源码目录执行第一行生成 `compose.images.yaml`，将它复制到服务器的部署目录，再在那里执行后续命令。维护此部署时也要加上 `-f compose.images.yaml`。将示例镜像换成实际标签，正式部署建议固定版本或摘要。
+源码部署直接使用快速开始的命令。根目录的 `Dockerfile` 只构建一次，默认镜像名为 `<Compose 项目名>-aissh`。使用现成镜像时，在源码目录执行第一行生成 `compose.images.yaml`，将它复制到服务器的部署目录，再在那里执行后续命令。维护此部署时也要加上 `-f compose.images.yaml`。在初始化页的 Docker Compose 一栏选择「镜像」，即可复制带文件名的命令。将示例镜像换成实际标签，正式部署建议固定版本或摘要。
 
 ```sh
 sh deploy/image-compose.sh cppla/aissh:latest > compose.images.yaml

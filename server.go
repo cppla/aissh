@@ -467,8 +467,6 @@ func main() {
 		return
 	}
 	switch args[0] {
-	case "standalone":
-		e = standalone()
 	case "cloud":
 		// Replace the launcher so sshd receives container stop signals directly.
 		if len(args) != 1 || os.Geteuid() != 0 {
@@ -476,16 +474,15 @@ func main() {
 		} else {
 			e = syscall.Exec("/bin/sh", []string{"sh", "/usr/local/bin/cloud-entry"}, os.Environ())
 		}
-	case "manager":
-		e = serveManager()
-	case "manager-health":
-		e = managerHealth()
-	case "serve", "setup-code":
+	case "serve", "setup-code", "standalone", "manager", "manager-health":
 		if len(args) != 1 {
-			hint := "用法: aissh setup-code\n请在另一终端使用与服务相同的工作目录和 AISSH_DATA。"
-			if args[0] == "serve" {
-				hint = "用法: aissh serve\n使用环境变量 AISSH_LISTEN 设置监听地址（默认 127.0.0.1:8022），AISSH_DATA 设置数据目录（默认 ./data）。"
-			}
+			hint := "用法: aissh " + args[0] + "\n" + map[string]string{
+				"serve":          "使用环境变量 AISSH_LISTEN 设置监听地址（默认 127.0.0.1:8022），AISSH_DATA 设置数据目录（默认 ./data）。",
+				"setup-code":     "请在另一终端使用与服务相同的工作目录和 AISSH_DATA。",
+				"standalone":     "在 AiSSH 单容器镜像中启动 HTTPS 与 CloudShell。",
+				"manager":        "在 Docker Compose 中启动工作空间管理服务。",
+				"manager-health": "在管理容器中检查工作空间管理服务是否正常。",
+			}[args[0]]
 			if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {
 				fmt.Println(hint)
 				return
@@ -493,18 +490,25 @@ func main() {
 			e = errors.New(hint)
 			break
 		}
-		if args[0] == "serve" {
+		switch args[0] {
+		case "standalone":
+			e = standalone()
+		case "manager":
+			e = serveManager()
+		case "manager-health":
+			e = managerHealth()
+		case "serve":
 			e = serve(dir)
-			break
-		}
-		if _, err := os.Stat("/run/aissh/standalone"); err == nil {
-			dir = "/config/data"
-		}
-		var code string
-		if code, e = readSetupCode(filepath.Join(dir, "setup-code")); e == nil {
-			fmt.Println(code)
-		} else if os.IsNotExist(e) {
-			e = errors.New("尚未启动服务或初始化已完成。若正在初始化，请确认工作目录和 AISSH_DATA 与服务一致")
+		case "setup-code":
+			if _, err := os.Stat("/run/aissh/standalone"); err == nil {
+				dir = "/config/data"
+			}
+			var code string
+			if code, e = readSetupCode(filepath.Join(dir, "setup-code")); e == nil {
+				fmt.Println(code)
+			} else if os.IsNotExist(e) {
+				e = errors.New("尚未启动服务或初始化已完成。若正在初始化，请确认工作目录和 AISSH_DATA 与服务一致")
+			}
 		}
 	default:
 		e = command(args)

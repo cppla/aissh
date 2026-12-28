@@ -208,6 +208,59 @@ var workspaceActions = map[string]string{
 	"start": "启动", "stop": "停止", "restart": "重启", "rebuild": "重建", "delete": "删除",
 }
 
+var errWorkspacePending = fail(409, "上次操作仍在处理中，请稍后查看工作空间状态")
+
+// Under workspaceMu, bind the confirmation to its audit event before calling
+// the manager. A zero event ID means the operation already succeeded.
+func (a *App) beginWorkspaceAction(u Actor, h Host, action, key string) (int64, error) {
+	if key != "" {
+		var target, previous, state string
+		err := a.db.QueryRow(`SELECT e.target,r.action,e.state FROM workspace_requests r
+			JOIN events e ON e.id=r.event_id WHERE r.request_hash=?`, key).Scan(&target, &previous, &state)
+		if err == nil {
+			if target != h.ID || previous != action {
+				return 0, fail(409, "该请求标识已用于其他工作空间操作")
+			}
+			switch state {
+			case "success":
+				if h.Workspace.State != "running" {
+					return 0, fail(409, "上次操作已完成，但工作空间当前未运行")
+				}
+				return 0, nil
+			case "running":
+				return 0, errWorkspacePending
+			case "failed":
+				return 0, fail(409, "上次操作失败，未重复执行，请检查工作空间状态后重新确认")
+			default:
+				return 0, fail(409, "上次操作已中断，结果未知，未重复执行，请检查工作空间状态")
+			}
+		}
+		if err != sql.ErrNoRows {
+			return 0, err
+		}
+	}
+	if action == "restart" && h.Workspace.State != "running" {
+		return 0, errRestartNotRunning
+	}
+	detail := workspaceActions[action] + " CloudShell"
+	if key == "" {
+		return a.event(u, "workspace", h, detail, "running", 0)
+	}
+	tx, err := a.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	id, err := insertEvent(tx, u, "workspace", h, detail, "running", 0)
+	if err != nil {
+		return 0, err
+	}
+	if _, err = tx.Exec("INSERT INTO workspace_requests(request_hash,action,event_id) VALUES(?,?,?)", key, action, id); err != nil {
+		return 0, err
+	}
+	return id, tx.Commit()
+}
+
 func (a *App) workspaceAction(w http.ResponseWriter, r *http.Request, u Actor) error {
 	if a.manager == nil {
 		return fail(503, "未配置 CloudShell 管理服务")
@@ -218,18 +271,43 @@ func (a *App) workspaceAction(w http.ResponseWriter, r *http.Request, u Actor) e
 	} else if action == "delete" {
 		return fail(405, "请使用删除接口并确认名称")
 	}
-	label, ok := workspaceActions[action]
-	if !ok {
+	if _, ok := workspaceActions[action]; !ok {
 		return fail(404, "未知工作空间操作")
 	}
 	var in struct {
-		Confirm string `json:"confirm"`
+		Confirm   string `json:"confirm"`
+		RequestID string `json:"request_id"`
 	}
 	if err := decode(w, r, &in); err != nil {
 		return err
 	}
-	unlock := lockUntilReply(&a.workspaceMu)
-	defer unlock()
+	var key string
+	var pending bool
+	if in.RequestID != "" {
+		if action != "restart" && action != "rebuild" {
+			return fail(400, "仅重启和重建支持请求标识")
+		}
+		if len(in.RequestID) > 100 || strings.TrimSpace(in.RequestID) != in.RequestID {
+			return fail(400, "请求标识最长 100 字节，首尾不能有空白")
+		}
+		key = digest(in.RequestID)
+		// An accepted request can hold workspaceMu for the entire manager
+		// timeout. Report it promptly; decisions to act still happen under lock.
+		err := a.db.QueryRowContext(r.Context(), `SELECT EXISTS(
+			SELECT 1 FROM workspace_requests r JOIN events e ON e.id=r.event_id
+			WHERE r.request_hash=? AND r.action=? AND e.target=? AND e.state='running')`,
+			key, action, r.PathValue("id")).Scan(&pending)
+		if err != nil {
+			return err
+		}
+	}
+	// A pending retry only reads the current target. Its audit completion
+	// may have been delayed past expiration or removal.
+	var unlock func()
+	if !pending {
+		unlock = lockUntilReply(&a.workspaceMu)
+		defer unlock()
+	}
 	if err := r.Context().Err(); err != nil {
 		return err
 	}
@@ -243,12 +321,19 @@ func (a *App) workspaceAction(w http.ResponseWriter, r *http.Request, u Actor) e
 	if action != "delete" && (h.Workspace.expired() || h.Workspace.State == "deleting") {
 		return fail(410, "工作空间已到期或正在删除")
 	}
-	if action == "restart" && h.Workspace.State != "running" {
-		return errRestartNotRunning
+	if pending {
+		return errWorkspacePending
 	}
-	event, err := a.event(u, "workspace", h, label+" CloudShell", "running", 0)
+	event, err := a.beginWorkspaceAction(u, h, action, key)
 	if err != nil {
 		return err
+	}
+	if event == 0 {
+		unlock()
+		return reply(w, struct {
+			Host
+			Replayed bool `json:"replayed"`
+		}{h, true})
 	}
 	// Serialize admissions with submit/approval, without holding the jobs lock
 	// across any Docker request. Existing terminals close with the container.
@@ -273,7 +358,9 @@ func (a *App) workspaceAction(w http.ResponseWriter, r *http.Request, u Actor) e
 		a.finish(event, "failed", message(err), nil, nil)
 		return err
 	}
-	a.finish(event, "success", "", nil, nil)
+	if err := a.finish(event, "success", "", nil, nil); err != nil && key != "" {
+		return fail(503, "工作空间操作已执行，结果尚未保存，请用原请求确认")
+	}
 	unlock()
 	if action == "delete" {
 		return reply(w, object{"ok": true})

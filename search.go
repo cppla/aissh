@@ -60,6 +60,8 @@ func (p profile) findHosts(ctx context.Context, in hostQuery) ([]Host, error) {
 	return matches, nil
 }
 
+var errTargetNotFound = errors.New("目标不存在或未获授权")
+
 // Never turn a partial search match into a command target.
 func (p profile) resolveTarget(ctx context.Context, target string) (string, error) {
 	hosts, err := p.hosts(ctx)
@@ -76,7 +78,7 @@ func (p profile) resolveTarget(ctx context.Context, target string) (string, erro
 		}
 	}
 	if id == "" {
-		return "", errors.New("目标不存在或未获授权")
+		return "", errTargetNotFound
 	}
 	return id, nil
 }
@@ -143,11 +145,14 @@ func (p profile) tasks(ctx context.Context, in taskQuery) ([]Event, error) {
 	}
 	if in.Target != "" {
 		if p.via == "CLI" {
+			// Legacy host deletion can retain authorized history. If there is
+			// no live match, let the scoped task API match the exact ID only.
 			id, err := p.resolveTarget(ctx, in.Target)
-			if err != nil {
+			if err == nil {
+				in.Target = id
+			} else if !errors.Is(err, errTargetNotFound) {
 				return nil, err
 			}
-			in.Target = id
 		}
 		q.Set("target", in.Target)
 	}

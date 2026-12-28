@@ -46,6 +46,24 @@ func TestNativeCommandArgs(t *testing.T) {
 	}
 }
 
+func TestContainerCommandArgs(t *testing.T) {
+	for _, name := range []string{"standalone", "manager", "manager-health"} {
+		for _, arg := range []string{"-h", "--help", "extra", "--help extra"} {
+			t.Run(name+" "+arg, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestNativeCommandArgs$")
+				cmd.Env = []string{"GOMAXPROCS=2", "AISSH_TEST_NATIVE_CMD=" + name + " " + arg}
+				out, err := cmd.CombinedOutput()
+				help := arg == "-h" || arg == "--help"
+				if (err == nil) != help || !strings.Contains(string(out), "用法: aissh "+name+"\n") {
+					t.Errorf("want usage with help=%v, got %q, %v", help, out, err)
+				}
+			})
+		}
+	}
+}
+
 func TestInvalidOriginBeforeStartup(t *testing.T) {
 	mask := syscall.Umask(0077)
 	defer syscall.Umask(mask)
