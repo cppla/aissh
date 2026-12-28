@@ -2,15 +2,18 @@ const { test } = require('node:test')
 const assert = require('node:assert/strict')
 
 module.exports = ({ login, url }) => {
-  async function open(t, { denied = false, ...options } = {}) {
+  async function open(t, { denied = false, rows = [], ...options } = {}) {
     const p = await login(t, {
       ...options, direct: false,
       prepare: async (page) => {
         // Everything in this test, including the one-time value, is a UI fixture.
-        let row
+        await page.routeWebSocket('**/api/terminal/**', (ws) => {
+          ws.send(JSON.stringify({ state: 'open', message: '1' }))
+        })
         await page.route('**/api/tokens', (route) => {
-          if (route.request().method() === 'GET') return route.fulfill({ json: row ? [row] : [] })
-          row = { ...route.request().postDataJSON(), id: 'fixture-id', expires: Date.now() + 86400000 }
+          if (route.request().method() === 'GET') return route.fulfill({ json: rows })
+          const row = { ...route.request().postDataJSON(), id: 'fixture-id', expires: Date.now() + 86400000 }
+          rows.push(row)
           return route.fulfill({ json: { ...row, token: 'fixture-only' } })
         })
         await page.addInitScript((blocked) => {
@@ -24,7 +27,7 @@ module.exports = ({ login, url }) => {
       },
     })
     await p.locator('nav [data-id=tokens]').click()
-    await p.locator('.token-start').waitFor()
+    await p.locator(rows.length ? '.tokenrow' : '.token-start').first().waitFor()
     return p
   }
 
@@ -68,7 +71,8 @@ module.exports = ({ login, url }) => {
     assert.equal(await button('手动配置').count(), 0)
     assert.match(await copy('复制注册命令'), /aissh-local.*AISSH_PROFILE=.*claude\.json/)
     await button('CLI').click()
-    assert.match(await copy('复制安装命令'), /go install github\.com\/cppla\/aissh@latest/)
+    assert.equal(await g.locator('.guide-links a').first().getAttribute('href'), 'https://github.com/cppla/aissh/releases/latest')
+    assert.match(await copy('复制安装命令'), /install -m 755 \.\/aissh/)
     assert.ok((await copy('复制登录命令')).includes(url))
     await button('API').click()
     assert.equal(await copy('复制 API 地址'), url + '/api/doctor')
@@ -76,12 +80,10 @@ module.exports = ({ login, url }) => {
   })
 
   test('connection guide can be reached directly below a long grant list', async (t) => {
-    const p = await login(t, { direct: false, viewport: { width: 320, height: 660 } })
     const rows = Array.from({ length: 8 }, (_, n) => ({
       id: 'client-' + n, name: 'Client ' + n, hosts: ['cloud'], expires: Date.now() + 86400000,
     }))
-    await p.route('**/api/tokens', (r) => r.fulfill({ json: rows }))
-    await p.locator('nav [data-id=tokens]').click()
+    const p = await open(t, { rows, viewport: { width: 320, height: 660 } })
     await p.getByRole('button', { name: '接入指南' }).click()
     const selected = p.locator('.clients [aria-pressed=true]')
     assert.ok(await selected.evaluate((el) => {

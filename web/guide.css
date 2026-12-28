@@ -40,7 +40,7 @@
 .guide-address span { flex: none; }
 .guide-address code, .guide-command code { color: var(--ink); min-width: 0; user-select: all; }
 .guide-address .ib { margin-left: auto; margin-right: 6px; }
-.guide-links { display: flex; flex-wrap: wrap; gap: 6px 18px; padding-top: 9px; font-size: 12px; }
+.guide-links { display: flex; flex-wrap: wrap; gap: 4px 18px; padding: 5px 0 9px; font-size: 13px; }
 .guide-links a { color: var(--accent); text-underline-offset: 3px; }
 .guide-content ol { list-style: none; counter-reset: step; padding: 0; margin: 14px 0 0; }
 .guide-content li { position: relative; padding-left: 32px; counter-increment: step; overflow-wrap: anywhere; }

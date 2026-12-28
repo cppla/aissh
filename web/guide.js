@@ -1,5 +1,5 @@
 import { h, i, toast } from './app.js'
-import { clientGuide } from './client-guide.js'
+import { clientGuide, downloads, instructions } from './client-guide.js'
 
 const modes = { remote: '远程 MCP', local: '本地 MCP', cli: 'CLI', api: 'API' }
 const tools = { codex: 'Codex', claude: 'Claude Code', manual: '手动配置' }
@@ -19,6 +19,7 @@ function copyButton(action) {
 // Wrap before a long option instead of separating the two dashes on narrow screens.
 function commandText(command) {
   return h(command).replace(/(^|\s)(--[\w-]*)/g, '$1<span>$2</span>')
+    .replace(/\.(?=\w)/g, '.<wbr>')
 }
 
 export function mountGuide(container) {
@@ -101,16 +102,16 @@ export function mountGuide(container) {
     const address = mode === 'remote' ? 'MCP 地址' : mode === 'api' ? 'API 地址' : '服务地址'
     const install = mode === 'cli' || mode === 'local'
     const links = install ? `<div class="guide-links">
-        <a href="https://go.dev/dl/" rel="noopener noreferrer" target="_blank">下载 Go</a>
-        <a href="https://github.com/cppla/aissh" rel="noopener noreferrer" target="_blank">查看 AiSSH 源码</a>
+        <a href="${downloads}" rel="noopener noreferrer" target="_blank">下载 AiSSH · macOS / Linux</a>
+        <a href="${instructions}" rel="noopener noreferrer" target="_blank">校验与安装指南</a>
       </div>` : ''
     content.innerHTML = (endpoint ? `
       <div class="guide-address">${i('Globe', 15)}<span>${address}</span><code>${h(endpoint)}</code>
         ${copyButton(address)}</div>` : '') +
       '<ol>' + steps.map(({ title, hint, command, label }, index) => {
         return `<li><div class="guide-step"><strong>${h(title)}</strong><span>${h(hint)}</span></div>
-          ${command ? `<div class="guide-command"><code>${commandText(command)}</code>${copyButton(label)}</div>` : ''}
-          ${index === 0 && command ? links : ''}</li>`
+          ${index === 0 && command ? links : ''}
+          ${command ? `<div class="guide-command"><code>${commandText(command)}</code>${copyButton(label)}</div>` : ''}</li>`
       }).join('') + '</ol>'
     const endpointButton = find('.guide-address button')
     if (endpointButton) endpointButton.onclick = () => copy(endpointButton, endpoint)

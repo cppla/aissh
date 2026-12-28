@@ -2,6 +2,8 @@
 
 自托管的个人 Web SSH 工作台。浏览器里连接多台主机，按项目创建持久或临时 CloudShell。Codex、Claude Code 可通过[远程 MCP](#远程-mcp-接入) 直接提交后台任务，无需安装 AiSSH 客户端。你可以在网页审批、查看结果，按主机回顾人工操作和令牌调用，回放会话或复用命令。
 
+[远程 MCP 免安装接入](docs/ACCESS.md) · [下载命令行客户端](https://github.com/cppla/aissh/releases/latest) · [macOS 和 Linux 安装指南](docs/INSTALL.md) · [HTTP API](docs/API.md)
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/workspace-dark.png">
   <img alt="AiSSH 工作台" src="docs/workspace.png">
@@ -266,6 +268,8 @@ top -bn1
 离线包采用 [Compose 部署](deploy/OFFLINE.md)，默认监听 `127.0.0.1:8022`。在目标主机解压后进入 `aissh` 目录，运行 `sh start.sh`。已有单容器实例请继续沿用原挂载和[单容器升级步骤](#单容器升级)。
 
 ## 开发与验证
+
+在干净的源码目录可用 `python3 deploy/release-cli.py v1.2.0 dist/cli-v1.2.0` 生成五个命令行压缩包和 `SHA256SUMS`。需要 Python 3.9+ 和项目对应的 Go 工具链。输出目录应为空，版本号需与 `doctor.go` 一致。
 
 ```sh
 go test -race ./...

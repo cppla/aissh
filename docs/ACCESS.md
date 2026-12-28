@@ -122,7 +122,9 @@ with_aissh_mcp claude
 
 ## 命令行
 
-只在需要命令行或本地 stdio MCP 的设备安装。macOS 或 Linux 需要 Go 1.26 或更高版本。
+只在需要 CLI 或本地 stdio MCP 的设备安装。[下载适合本机的 macOS 或 Linux 安装包](https://github.com/cppla/aissh/releases/latest)，按[安装指南](INSTALL.md)核对 SHA-256 并安装到 `~/.local/bin/aissh`。使用安装包无需 Go。安装完成后跳到下方的登录步骤。
+
+如需从源码安装，可用 Go 1.26 或更高版本执行以下命令。
 
 ```sh
 GOBIN="$HOME/.local/bin" go install github.com/cppla/aissh@latest

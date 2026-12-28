@@ -52,7 +52,8 @@ test('local MCP forwards only its dedicated profile path, and CLI verifies with 
   for (const tool of ['codex', 'claude']) {
     const { steps: [install, login, add] } = clientGuide(site, 'local', tool)
     const profile = `AISSH_PROFILE="$HOME/.config/aissh/${tool}.json"`
-    assert.equal(install.command, 'GOBIN="$HOME/.local/bin" go install github.com/cppla/aissh@latest')
+    assert.ok(install.command.includes('install -m 755 ./aissh "$HOME/.local/bin/aissh"'))
+    assert.ok(clientGuide(site, 'local', tool).prompt.includes('https://github.com/cppla/aissh/releases/latest'))
     assert.equal(login.command, `${profile} "$HOME/.local/bin/aissh" login '${site}'`)
     assert.ok(add.command.includes(' aissh-local '))
     assert.ok(add.command.endsWith(`--env ${profile} -- "$HOME/.local/bin/aissh" mcp`))
