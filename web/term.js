@@ -65,26 +65,43 @@ function syncTabStop(t) {
 
 const remoteOpen = (t) => t?.state === 'open' && t.host.id !== 'cloud' && !t.host.workspace
 const probeInterval = 5000
-let latencyTimer
+let latencyTimer, probeSequence = 0
 function showLatency(t) {
   const el = $('#statusbar .latency')
   if (!el || t !== current()) return
   const ms = t.latency
   el.textContent = ms == null ? '—' : (ms === 0 ? '<1' : ms) + ' ms'
   el.dataset.level = ms == null ? '' : ms >= 250 ? 'high' : ms >= 100 ? 'medium' : 'low'
-  el.title = ms === null ? '暂时无法测量延迟' : 'AiSSH 服务端到当前主机的往返延迟'
+  const detail = ms === undefined ? '正在等待首次测量'
+    : ms === null ? '暂时无法测量，不代表连接已断开'
+    : ms === 0 ? '小于 1 毫秒' : ms + ' 毫秒'
+  el.title = 'AiSSH 服务端到当前主机的 SSH 心跳往返时间，' + detail
+  el.setAttribute('aria-label', el.title)
+}
+// Invalidate the sample and its in-flight reply, but keep the socket's rate limit.
+function clearLatency(t) {
+  t.latency = undefined
+  t.pendingProbe = 0
+  if (t === current()) {
+    clearTimeout(latencyTimer)
+    showLatency(t)
+  }
 }
 function refreshLatency() {
   clearTimeout(latencyTimer)
   const t = current()
-  if (document.hidden || page !== 'terminal' || !remoteOpen(t) || t.socket?.readyState !== 1) return
+  if (!remoteOpen(t)) return
+  if (document.hidden || page !== 'terminal' || t.socket?.readyState !== 1) return clearLatency(t)
   const now = Date.now()
   if (!t.nextProbe || now >= t.nextProbe) {
-    if (now - t.sampledAt > 2 * probeInterval) {
-      t.latency = undefined
+    // A suspended browser may have missed an entire round without hiding the tab.
+    if (t.pendingProbe || (t.latency != null && now - t.nextProbe >= probeInterval)) {
+      t.latency = null
       showLatency(t)
     }
-    t.socket.send('{"latency":true}')
+    // A delayed WebSocket frame must not consume the next round's reply.
+    t.pendingProbe = ++probeSequence
+    t.socket.send(JSON.stringify({ latency: true, probe: t.pendingProbe }))
     t.nextProbe = now + probeInterval
   }
   latencyTimer = setTimeout(refreshLatency, t.nextProbe - now)
@@ -114,7 +131,7 @@ function status() {
     : standalone && t.host.id === 'cloud' ? 'CloudShell · ' + t.host.user : sshLabel(t.host)
   bar.innerHTML = `<span class="connection ${t.state}"><b></b>${online ? '已连接' : lost ? '已断开' : '连接中'}</span>
  <span class="path" title="${h(destination)}">${h(destination)}</span>
- ${remoteOpen(t) ? '<span class="latency"></span>' : ''}
+ ${remoteOpen(t) ? '<span class="latency" role="status" aria-live="off"></span>' : ''}
  ${lost && ready(t.host) ? `<button data-act="reconnect" data-id="${t.uid}" aria-description="${h(t.reason)}">${i('RefreshCw', 13)}重新连接</button>` : ''}
  <span class="spacer"></span>${t.record ? `<span class="audit-type" title="${t.tracked ? 'Bash 命令与终端输出' : '当前仅记录终端输出，后台任务始终逐条记录'}">${t.tracked ? 'Bash 命令' : '仅输出'} · ${t.limited ? '回放已满' : '回放'}</span>` : ''}${t.record ? `<button data-act="detail" title="查看终端记录" data-id="${h(t.record)}">${i('FileClock', 14)} 记录 #${h(t.record)}</button>` : ''}
  <span class="size">${t.term.cols} × ${t.term.rows}</span><span class="encoding">UTF-8</span>`
@@ -283,6 +300,11 @@ export function pauseInput() {
   focusRequest = null
   current()?.term.blur()
 }
+export function leaveTerminal() {
+  pauseInput()
+  const t = current()
+  if (remoteOpen(t)) clearLatency(t)
+}
 function clearInputNotice() {
   if (!inputNotice) return
   const notice = $('#toast')
@@ -292,7 +314,7 @@ function clearInputNotice() {
 export function activate(uid) {
   // Closing Quick Connect restores focus to the old textarea. Hiding it
   // only blurs it on the next frame, so release input before switching.
-  if (chosen !== uid) pauseInput()
+  if (chosen !== uid) leaveTerminal()
   chosen = uid
   clearInputNotice()
   layout()
@@ -372,8 +394,10 @@ function attach(t) {
     }
     const msg = JSON.parse(e.data)
     if (msg.state === 'latency') {
+      if (!t.pendingProbe || msg.probe !== t.pendingProbe || Date.now() >= t.nextProbe ||
+          t !== current() || !remoteOpen(t) || document.hidden || page !== 'terminal') return
+      t.pendingProbe = 0
       t.latency = Number.isInteger(msg.ms) && msg.ms >= 0 ? msg.ms : null
-      t.sampledAt = Date.now()
       showLatency(t)
     } else if (msg.state === 'audit' || msg.state === 'limit') {
       if (msg.state === 'audit') t.tracked = true
@@ -414,8 +438,7 @@ export function reconnect(uid) {
   t.term.write(resetSequence)
   t.state = 'connecting'
   t.reason = ''
-  t.latency = undefined
-  t.sampledAt = 0
+  clearLatency(t)
   t.nextProbe = 0
   t.record = null
   t.tracked = false

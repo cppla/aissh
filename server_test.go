@@ -195,6 +195,10 @@ func sshFixtureWithHandlers(t *testing.T, shell, command func(ssh.Channel, strin
 }
 
 func sshFixtureWithExecReply(t *testing.T, shell, command func(ssh.Channel, string), reply func(*ssh.Request, string)) (Host, *atomic.Int32) {
+	return sshFixtureWithRequests(t, shell, command, reply, ssh.DiscardRequests)
+}
+
+func sshFixtureWithRequests(t *testing.T, shell, command func(ssh.Channel, string), reply func(*ssh.Request, string), global func(<-chan *ssh.Request)) (Host, *atomic.Int32) {
 	t.Helper()
 	_, key, e := ed25519.GenerateKey(rand.Reader)
 	must(t, e)
@@ -226,7 +230,7 @@ func sshFixtureWithExecReply(t *testing.T, shell, command func(ssh.Channel, stri
 					return
 				}
 				defer c.Close()
-				go ssh.DiscardRequests(requests)
+				go global(requests)
 				for incoming := range ch {
 					channel, reqs, e := incoming.Accept()
 					if e != nil {

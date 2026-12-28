@@ -7,6 +7,7 @@ import {
   tabs,
   activate,
   pauseInput,
+  leaveTerminal,
   closeTab,
   fit,
   sendSize,
@@ -755,7 +756,7 @@ function go(id, state = '', source) {
   else listPage(id, state, '', source)
 }
 function selectPage(id) {
-  if (page === 'terminal' && id !== 'terminal') pauseInput()
+  if (page === 'terminal' && id !== 'terminal') leaveTerminal()
   resetTaskLink()
   if (historyView && id !== 'history') {
     if (location.hash === historyView.fragment) {

@@ -25,7 +25,15 @@ async function signIn(p) {
 
 async function login(t, { prepare, direct = true, ...options } = {}) {
   const context = await browser.newContext(options)
-  t.after(() => context.close())
+  t.after(async () => {
+    // All scenarios share one server. Closing a browser alone leaves its login
+    // active and can evict a later scenario's open terminal at the session cap.
+    try {
+      await context.request.post(url + '/api/logout', { headers: { Origin: url }, data: {}, failOnStatusCode: true })
+    } finally {
+      await context.close()
+    }
+  })
   const p = await context.newPage()
   p.setDefaultTimeout(8000)
   if (prepare) await prepare(p)
@@ -517,7 +525,7 @@ test('grant search keeps hidden choices and never submits on Enter', async (t) =
 })
 
 // Exercise the actual socket target and input bytes without connecting to any host.
-async function targetFixture(t, hosts) {
+async function targetFixture(t, hosts, onProbe) {
   const cloud = { id: 'cloud', name: 'CloudShell', user: 'shell', address: 'cloud.example', port: 2222 }
   const connections = []
   let received
@@ -525,6 +533,7 @@ async function targetFixture(t, hosts) {
   const p = await login(t, {
     direct: false,
     prepare: async (page) => {
+      if (onProbe) await page.clock.install()
       await page.route('**/api/hosts', (r) => r.fulfill({ json: [cloud, ...hosts] }))
       await page.route('**/api/workspaces', (r) => r.fulfill({
         json: { enabled: true, limit: 8, now: Date.now(), items: hosts.filter((x) => x.workspace) },
@@ -534,6 +543,10 @@ async function targetFixture(t, hosts) {
         connections.push(target)
         ws.onMessage((data) => {
           if (Buffer.isBuffer(data)) received([target, data.toString()])
+          else if (onProbe) {
+            const message = JSON.parse(data)
+            if (message.latency) onProbe(target, ws, message.probe)
+          }
         })
         ws.send(JSON.stringify({ state: 'open', message: String(connections.length) }))
       })
@@ -541,6 +554,58 @@ async function targetFixture(t, hosts) {
   })
   return { p, connections, firstKey }
 }
+
+test('SSH heartbeat samples stay in the active terminal status bar and reset on reconnect', async (t) => {
+  const hosts = ['east', 'west'].map((id) => ({ id, name: id, user: 'ops', address: id + '.example', port: 22 }))
+  const reply = (ws, probe, ms) => ws.send(JSON.stringify({ state: 'latency', probe, ms }))
+  const sockets = new Map()
+  let paused = false
+  const { p } = await targetFixture(t, hosts, (id, ws, probe) => {
+    if (paused) return
+    const previous = sockets.get(id)
+    if (!previous) reply(ws, probe, id === 'east' ? 0 : 137)
+    else if (previous.ws === ws) {
+      // A delayed frame from an earlier round must not consume the current reply.
+      reply(ws, previous.probe, 925)
+      reply(ws, probe, id === 'east' ? 48 : null)
+    }
+    sockets.set(id, { ws, probe })
+  })
+  const connect = (id) => p.locator('#sidebar [data-act=connect][data-id=' + id + ']').click()
+  const latency = p.locator('#statusbar .latency')
+  assert.equal(await latency.count(), 0)
+  await connect('east')
+  await latency.filter({ hasText: /^<1 ms$/ }).waitFor()
+  assert.match(await latency.getAttribute('title'), /SSH 心跳/)
+  await connect('west')
+  await latency.filter({ hasText: /^137 ms$/ }).waitFor()
+  assert.equal(sockets.has('cloud'), false)
+  assert.equal(await p.locator('#sidebar').getByText(/\d+ ms$/).count(), 0)
+
+  const east = sockets.get('east')
+  reply(east.ws, east.probe, 380)
+  await p.clock.fastForward(5000)
+  await latency.filter({ hasText: /^—$/ }).waitFor()
+  assert.match(await latency.getAttribute('aria-label'), /暂时无法测量/)
+  assert.equal(await p.locator('#statusbar .connection.open').count(), 1)
+  await connect('east')
+  await latency.filter({ hasText: /^48 ms$/ }).waitFor()
+  paused = true
+  await p.clock.fastForward(11000) // Resume after sleeping through a complete interval.
+  assert.equal(await latency.textContent(), '—')
+  await east.ws.close()
+  const reconnect = p.locator('#statusbar [data-act=reconnect]')
+  await reconnect.waitFor()
+  assert.equal(await latency.count(), 0)
+  await reconnect.click()
+  await latency.filter({ hasText: /^—$/ }).waitFor()
+  assert.match(await latency.getAttribute('aria-label'), /等待/)
+  await connect('cloud')
+  assert.equal(await latency.count(), 0)
+  await p.clock.fastForward(11000)
+  await connect('east')
+  assert.match(await latency.getAttribute('aria-label'), /等待/)
+})
 
 test('quick connect prefers the full name and never matches a hidden ID fragment', async (t) => {
   const ssh = { group: '演示', user: 'ops', port: 22 }
