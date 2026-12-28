@@ -351,7 +351,7 @@ func command(args []string) error {
 	case "hosts", "tasks":
 		flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 		if args[0] == "hosts" {
-			flags.StringVar(&hosts.Query, "q", "", "搜索名称、地址、账号、分组或 ID")
+			flags.StringVar(&hosts.Query, "q", "", "搜索名称、地址、账号、分组、ID 或 #标签")
 			flags.StringVar(&hosts.Group, "group", "", "完整分组名")
 		} else {
 			flags.Func("before", "只列出此任务编号之前的记录，最多 50 条", decimalFlag(&tasks.Before))

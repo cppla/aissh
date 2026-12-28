@@ -13,6 +13,7 @@ module.exports = ({ login, targetFixture, url }) => {
       await held
       await r.fallback()
     })
+    await p.locator('[data-act=hostmenu][data-id=east]').click()
     await p.locator('[data-act=edithost][data-id=east]').click()
     await p.locator('#form [name=name]').fill('New name')
     try {

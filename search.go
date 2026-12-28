@@ -51,6 +51,14 @@ func (p profile) findHosts(ctx context.Context, in hostQuery) ([]Host, error) {
 			if !found && searchAddress && h.Address != "" && h.Port > 0 {
 				found = strings.Contains(strings.ToLower(h.label()), query)
 			}
+			if !found && h.Memo != nil && strings.HasPrefix(query, "#") {
+				for _, tag := range h.Memo.Tags {
+					if strings.Contains(strings.ToLower(tag), query[1:]) {
+						found = true
+						break
+					}
+				}
+			}
 			if !found {
 				continue
 			}

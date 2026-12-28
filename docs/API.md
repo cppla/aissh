@@ -55,7 +55,7 @@ aissh_api 'tasks?q=%23123'
 | 方法和路径 | 请求与返回 |
 | --- | --- |
 | `GET /api/doctor` | 仅令牌自检。返回 `version`、`features`、`approval`（`manual` 或 `automatic`）、`expires`（Unix 毫秒）、`targets`（授权目标数）、`inactive`（其中未运行的受管空间数）。不更新令牌使用时间 |
-| `GET /api/hosts` | 返回目标数组，含 `id`、`name`、`address`、`port`、`user`、`group`、`auth`、`fingerprint`。无分页，按需在客户端筛选。若有 `workspace`，检查 `state` 为 `running`、`expires` 未到期（Unix 毫秒，0 为持久） |
+| `GET /api/hosts` | 返回目标数组，含 `id`、`name`、`address`、`port`、`user`、`group`、`auth`、`fingerprint`。已明确共享的 SSH 目标还可含 `memo.note`（文本）和 `memo.tags`（字符串数组）。无分页，按需在客户端筛选。若有 `workspace`，检查 `state` 为 `running`、`expires` 未到期（Unix 毫秒，0 为持久） |
 | `POST /api/tasks` | 按下表提交命令，默认立即返回任务对象。用 `?wait=true` 最多等约 3 秒获取结果，`pending` 立即返回 |
 | `GET /api/tasks` | 任务摘要数组，按 `id` 降序，每页最多 50 条，不含输出。可组合 `target`、`state`、`q` 和 `before` |
 | `GET /api/tasks/{id}` | 任务对象和全部已保存输出。可用 `offset` 或 `tail` 进行[输出分页](#任务状态和输出) |

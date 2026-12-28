@@ -1,4 +1,6 @@
 import { historyEntry, historyIdentity, historyPage } from './history.js'
+import { closeHostMenu, hostMenu, hostNote, hostTitle, pinHost } from './host-tools.js'
+import { commandBrowser, favoriteButton, paintFavorite } from './commands.js'
 import { logo } from './brand.js'
 import { mountGuide } from './guide.js'
 import icons from './vendor/icons.js'
@@ -36,7 +38,7 @@ export const ib = (name, label, action, id = '', cls = '') =>
   `<button type="button" class="ib ${cls}" title="${h(label)}" aria-label="${h(label)}" data-act="${action}" data-id="${h(id)}">${i(name)}</button>`
 const btn = (name, label, action, id = '', cls = '') =>
   `<button type="button" class="btn ${cls}" data-act="${action}" data-id="${h(id)}">${name ? i(name, 16) : ''}${h(label)}</button>`
-export { btn, date, kindIcons, kinds, options, search, states, status }
+export { btn, date, kindIcons, kinds, options, search, states, status, formModal, modal, dismiss, hostOptions, active, advancesRecord }
 const jumpKey = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'
 const prefersDark = matchMedia('(prefers-color-scheme: dark)')
 function appearanceTitle() {
@@ -81,6 +83,7 @@ let toastTimer,
   session = new AbortController(),
   dialogVersion = 0,
   dialogOrigin,
+  commandOrigin,
   historyView,
   visitNumber = Date.now(),
   taskFragment = '',
@@ -110,6 +113,8 @@ let toastTimer,
   oldCounts = {}
 const updates = typeof BroadcastChannel === 'function' ? new BroadcastChannel('aissh-updates') : null
 const taskRequests = new Map()
+const favoriteWrites = new Map()
+const detailReads = new Set()
 const kinds = {
   task: '后台任务',
   command: '交互命令',
@@ -274,6 +279,10 @@ function bindForm(form, fn) {
 }
 const recordDialog = () => $('#cmdview, [data-act=retrytask]', dialog)
 function modal(title, html, cls = '', icon = '') {
+  closeHostMenu()
+  const returning = cls === 'command-browser' && commandOrigin
+  if (cls !== 'detail' && cls !== 'large') commandOrigin = null
+  $('#command-search')?.dispatchEvent(new Event('dispose'))
   clearTimeout(modalTimer)
   dialogVersion++
   disposeReplay()
@@ -292,7 +301,8 @@ function modal(title, html, cls = '', icon = '') {
     // A connection completing behind the dialog no longer owns input.
     if (page === 'terminal') pauseInput()
   }
-  const focus = $('input:not([type=hidden]):not([readonly]):not(:disabled),textarea', dialog)
+  // Let the restored command row receive focus without reopening a mobile keyboard.
+  const focus = (!returning && $('input:not([type=hidden]):not([readonly]):not(:disabled),textarea', dialog))
     || $('[data-act=close]', dialog)
   // Let touch users check the target before the keyboard covers the form.
   if (!focus.matches('textarea') || !matchMedia('(any-pointer: coarse)').matches)
@@ -300,6 +310,8 @@ function modal(title, html, cls = '', icon = '') {
   dialog.scrollTop = 0
 }
 function dismiss() {
+  commandOrigin = null
+  $('#command-search')?.dispatchEvent(new Event('dispose'))
   clearTimeout(modalTimer)
   dialogVersion++
   disposeReplay()
@@ -323,11 +335,19 @@ function closeDialog() {
   if ($('form[data-wait][aria-busy], [data-op=start][aria-disabled=true]', dialog)) return
   const form = $('#form', dialog)
   if (form && !form.dispatchEvent(new Event('cancel', { cancelable: true }))) return
+  if (commandOrigin && recordDialog()) return commandBrowser(commandOrigin)
   dismiss()
 }
 dialog.addEventListener('cancel', (e) => {
   e.preventDefault()
   closeDialog()
+})
+// Repeated Escape may produce a non-cancelable native dialog close. Keep
+// the draft in the editor until the user explicitly chooses to discard it.
+dialog.addEventListener('keydown', (e) => {
+  if (!dialog.classList.contains('host-note') || e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return
+  e.preventDefault()
+  if (!e.repeat) closeDialog()
 })
 dialog.addEventListener('click', (e) => {
   if (e.target === dialog) {
@@ -440,6 +460,7 @@ function loginView(setup) {
   })
 }
 function logoutUI() {
+  closeHostMenu()
   session.abort()
   session = new AbortController()
   loggedIn = false
@@ -449,6 +470,7 @@ function logoutUI() {
   beginRowRequest()
   tokenRequest++
   pendingGrants.clear()
+  favoriteWrites.clear()
   dismiss()
   disposeAll()
   hosts = []
@@ -499,6 +521,7 @@ async function workspace() {
    <main class="console"><div class="tabbar">
     <button class="ib side-toggle" data-act="sidebar" aria-controls="sidebar"></button>
     <div id="tabs" role="group" aria-label="终端标签"></div>${ib('Plus', '新建终端', 'palette')}<div class="tools">
+    <button type="button" class="ib library-open" data-act="commands" title="全局历史与命令收藏" aria-label="全局历史与命令收藏">${i('History')}<span>命令历史</span></button>
     ${ib('Eraser', '清空终端', 'clear')}${ib('Maximize', '专注模式', 'full', '', 'focus-mode')}
     <div class="divider"></div><button class="btn" data-act="newtask" title="后台执行" aria-label="后台执行">${i('Play', 15)}<span>后台执行</span></button>
    </div></div><div id="screens"></div><div id="statusbar"></div></main></div>
@@ -682,6 +705,7 @@ if (updates) updates.onmessage = ({ data }) => {
   if (!loggedIn) return
   if (data === 'logout') logoutUI()
   if (data === 'hosts') syncHosts().catch((e) => showError(root, e))
+  if (data?.type === 'favorite') favoriteChanged(data)
   if (data === 'tokens' && page === 'tokens') refreshTokens(true)
 }
 const compactScreen = matchMedia('(max-width: 820px)')
@@ -711,9 +735,11 @@ async function updateCounts() {
     const listRequest = requestNumber
     const paged = page === 'tasks' && paginated && (records.length > 0 || nextCursor != null)
     const detail = $('#cmdview[data-watch]', dialog)
+    const commands = $('#command-results', dialog)
     let watch = detail ? [Number(detail.dataset.watch)] : []
-    if ((paged || page === 'events' || page === 'history') && !dialog.open && !loadingRows) {
-      const ids = records.filter((v) => active(v) || v.state === 'pending').map((v) => v.id)
+    if (commands || ((paged || page === 'events' || page === 'history') && !dialog.open && !loadingRows)) {
+      const ids = commands ? all('[data-live]', commands).map((row) => Number(row.dataset.event)) :
+        records.filter((v) => active(v) || v.state === 'pending').map((v) => v.id)
       if (watchOffset >= ids.length) watchOffset = 0
       watch = ids.slice(watchOffset, watchOffset + 200)
       watchOffset += watch.length
@@ -736,6 +762,10 @@ async function updateCounts() {
     oldCounts = c
     // Update the badge, but don't let a late watch supersede a newer list read.
     if (version !== dialogVersion) return
+    if (commands && c.states?.length) {
+      commands.dispatchEvent(new CustomEvent('recordchange', { detail: c.states }))
+      return
+    }
     if (detail) {
       const change = c.states?.find((v) => v.id === watch[0])
       if (change && !active(change)) detail.dispatchEvent(new CustomEvent('recordchange', { detail: change }))
@@ -756,6 +786,7 @@ function go(id, state = '', source) {
   else listPage(id, state, '', source)
 }
 function selectPage(id) {
+  closeHostMenu()
   if (page === 'terminal' && id !== 'terminal') leaveTerminal()
   resetTaskLink()
   if (historyView && id !== 'history') {
@@ -814,9 +845,9 @@ function hostRow(x) {
       ${historyAction}${ib('Ellipsis', '管理 ' + x.name, 'managespace', x.id)}</div>`
   }
   return `<div data-host="${h(x.id)}" class="host ${cloud ? 'cloud' : ''} ${x.id === activeTarget ? 'current' : ''}">
- <button class="host-main" data-act="connect" data-id="${h(x.id)}" title="${cloud ? 'CloudShell · 默认空间' : h(x.name + ' · ' + sshLabel(x))}">
+ <button class="host-main" data-act="connect" data-id="${h(x.id)}" title="${cloud ? 'CloudShell · 默认空间' : h(hostTitle(x))}">
  <span class="cloud-glyph">${i(cloud ? 'Cloud' : 'Server', 18)}</span><span>${h(x.name)}${cloud ? '<small>默认空间</small>' : `<small>${h(sshLabel(x, false))}</small>`}</span></button>
- ${historyAction}${cloud ? '' : ib('Ellipsis', '编辑主机 ' + x.name, 'edithost', x.id)}</div>`
+ ${historyAction}${cloud ? '' : ib('Ellipsis', '更多操作 · ' + x.name, 'hostmenu', x.id)}</div>`
 }
 function renderSpaces() {
   const cloud = findHost('cloud')
@@ -826,10 +857,15 @@ function renderSpaces() {
   currentHost(activeTarget)
 }
 function renderHosts() {
+  closeHostMenu()
   renderSpaces()
   const groups = new Map()
   const remote = hosts.filter((x) => x.id !== 'cloud' && !x.workspace)
+  // An empty key cannot collide with a real group, even one called 置顶.
+  const pinned = remote.filter((x) => x.pinned)
+  if (pinned.length) groups.set('', pinned)
   for (const x of remote) {
+    if (x.pinned) continue
     const g = groupName(x.group)
     if (!groups.has(g)) groups.set(g, [])
     groups.get(g).push(x)
@@ -844,7 +880,7 @@ function renderHosts() {
     [...groups]
       .map(
         ([group, items]) =>
-          `<details data-group="${h(group)}" ${collapsed.has(group) ? '' : 'open'}><summary>${i('ChevronRight', 14)}<span>${h(group)}</span> <small>${items.length}</small></summary>${items.map(hostRow).join('')}</details>`,
+          `<details data-group="${h(group)}" ${collapsed.has(group) ? '' : 'open'}><summary>${i('ChevronRight', 14)}${group ? '' : i('Pin', 13)}<span>${h(group || '置顶')}</span> <small>${items.length}</small></summary>${items.map(hostRow).join('')}</details>`,
       )
       .join('') ||
     `<div class="no-hosts">
@@ -860,13 +896,14 @@ function renderHosts() {
        <p>还没有 SSH 主机</p>
        <small>添加后，点主机名即可连接。</small></div>`
   list.scrollTop = scroll
-  if (focusedGroup)
+  if (focusedGroup != null)
     all('summary', list).find((el) => el.parentElement.dataset.group === focusedGroup)?.focus({ preventScroll: true })
   currentHost(activeTarget)
 }
 function refreshTargets() {
   if (historyView) refreshHistoryIdentity()
   $('#jump-search')?.dispatchEvent(new Event('targetschange'))
+  $('#command-search')?.dispatchEvent(new Event('targetschange'))
   $('.checks', dialog)?.dispatchEvent(new Event('targetschange'))
   if (page === 'tokens') refreshTokens()
   const filter = $('#target')
@@ -908,6 +945,7 @@ async function syncHosts() {
   const remote = (await api('hosts')).filter((x) => !x.workspace)
   if (!loggedIn || seq !== hostVersion) return
   applyHosts(remote)
+  return remote
 }
 function applyHosts(remote) {
   if (JSON.stringify(remote) === JSON.stringify(hosts.filter((x) => !x.workspace))) return
@@ -953,7 +991,7 @@ function hostSearchText(x) {
 function palette() {
   modal(
     '快速连接',
-    `<div class="body">${search('jump-search', '搜索主机名、地址或分组')}
+    `<div class="body">${search('jump-search', '搜索主机、地址、分组或 #标签')}
      <div class="matches"><div id="jump-results" role="listbox" aria-label="连接目标"></div>
      <div class="host-hint" role="status" hidden>${i('Search', 22)}<strong>没有匹配的连接</strong><span>试试其他主机名、地址或分组</span></div>
      </div>
@@ -1028,36 +1066,46 @@ function palette() {
     }
     // Enter opens the first result. A workspace's address is also its
     // opaque ID, so only search SSH connection details by substring.
-    const exact = [], partial = []
+    const exact = [], partial = [], pinned = []
+    const tagSearch = query.startsWith('#')
+    const matchesTag = (tag) => tag.toLowerCase().includes(query.slice(1))
     for (const x of hosts) {
       const name = x.name.toLowerCase()
       const ssh = !x.workspace && x.id !== 'cloud'
       if (name === query || x.id === value) exact.push(x)
-      else if (name.includes(query) ||
+      else if (!query && x.pinned) pinned.push(x)
+      else if (tagSearch ? x.memo?.tags?.some(matchesTag) : name.includes(query) ||
         (ssh && groupName(x.group).toLowerCase().includes(query)) ||
         (ssh && sshLabel(x).toLowerCase().includes(query))) partial.push(x)
     }
-    const found = exact.concat(partial)
+    const found = exact.concat(pinned, partial)
     results.innerHTML = found.map((x, j) => {
       const cloud = x.id === 'cloud' || x.workspace
       const detail = x.workspace ? spaceLabel(x.workspace) : cloud ? '默认空间' : sshLabel(x)
       const group = cloud ? '' : groupName(x.group)
       const details = [x.id === value && x.id, group, detail].filter(Boolean)
+      if (tagSearch) details.push(...(x.memo?.tags || []).filter(matchesTag).map((tag) => '#' + tag))
       const label = [x.name, ...details].join(' · ')
       return `<button role="option" id="jump-${j}" aria-selected="false" tabindex="-1" data-act="newtab" data-id="${h(x.id)}" title="${h(label)}">
-        <span class="record-icon">${i(cloud ? 'Cloud' : 'Server')}</span>
+        <span class="record-icon">${i(cloud ? 'Cloud' : x.pinned ? 'Pin' : 'Server')}</span>
         <span class="match-text"><strong>${highlight(x.name)}</strong>
           <small>${details.map(highlight).join(' · ')}</small></span>
         ${connected.has(x.id) ? '<span class="live-session">已连接</span>' : ''}
         ${i(ready(x) ? 'ArrowRight' : 'Settings', 15)}</button>`
     }).join('')
-    $('.host-hint', matches).hidden = !!found.length
+    const noResults = $('.host-hint', matches)
+    noResults.hidden = !!found.length
+    if (!found.length) {
+      $('strong', noResults).textContent = tagSearch ? '没有匹配的标签' : '没有匹配的连接'
+      $('span', noResults).textContent = tagSearch ? '在主机旁点「…」→「主机备注」添加标签' : '试试其他主机名、地址或分组'
+    }
     if (!keepSelection) matches.scrollTop = 0
     // A name can also be another host's ID. Don't guess between exact hits.
-    const initial = exact.length > 1 ? -1 : 0
+    const ambiguous = exact.length > 1 || (tagSearch && found.length > 1)
+    const initial = ambiguous ? -1 : 0
     const next = keepSelection ? found.findIndex((x) => x.id === previous) : initial
     let message = ''
-    if (next < 0 && found.length) message = exact.length > 1 ? '匹配多项，请选择' : '目标已变，请重选'
+    if (next < 0 && found.length) message = ambiguous ? '匹配多项，请选择' : '目标已变，请重选'
     else if (previous && !found.length) message = '目标已变，请重搜'
     if (hint.textContent !== message) hint.textContent = message
     select(next, next >= 0 && keepVisible)
@@ -1377,6 +1425,37 @@ async function changeHost(path, body, method) {
     throw err
   }
 }
+export async function savePreference(id, kind, data) {
+  const original = findHost(id)
+  if (!original) throw Error('这台主机已被移除。')
+  let saved
+  try {
+    saved = await changeHost('hosts/' + encodeURIComponent(id) + '/' + kind, data, 'PUT')
+  } catch (err) {
+    if (err.name === 'AbortError' || (err.status && err.status < 500)) throw err
+  }
+  if (saved?.id === id && findHost(id) === original) return savedTarget(id, saved)
+
+  // A lost receipt can already have changed AI visibility. Confirm all fields
+  // against a fresh list, also when another window changed this host meanwhile.
+  const remote = await syncHosts().catch((err) => {
+    if (err.name === 'AbortError') throw err
+  })
+  if (!remote) throw Error(kind === 'pin' ? '暂时无法确认置顶状态，请刷新后核对。' :
+    '暂时无法确认备注和共享设置是否已保存。请保留草稿，恢复连接后核对。')
+  const current = remote.find((host) => host.id === id)
+  if (!current) throw Error('这台主机已被移除。')
+  if (kind === 'pin') {
+    if (!!current.pinned !== data.pinned) throw Error('置顶状态与操作不一致，请核对后重试。')
+  } else {
+    const note = data.note.trim()
+    const shared = !!(data.shareNote && (note || data.tags.length))
+    if ((current.memo?.note || '') !== note || JSON.stringify(current.memo?.tags || []) !== JSON.stringify(data.tags) ||
+        !!current.shareNote !== shared)
+      throw Error('服务端的备注或共享设置与草稿不同。当前' + (current.shareNote ? '已开启' : '已关闭') + ' AI 共享，请核对后再保存。')
+  }
+  updates?.postMessage('hosts')
+}
 function hostForm(id) {
   const x = findHost(id),
     editing = !!x
@@ -1482,7 +1561,7 @@ function removeHost(id, button) {
   const scroll = dialog.scrollTop
   confirmAction(
     '删除主机',
-    '确定移除「' + name + '」、保存的凭据和该主机的 AI 授权吗？只授权此主机的令牌将失效。操作历史会保留，可在「审计」搜索原主机名，从记录详情进入。',
+    '确定移除「' + name + '」、备注、保存的凭据和该主机的 AI 授权吗？只授权此主机的令牌将失效。操作历史和命令收藏会保留。',
     '删除',
     async () => {
       current()
@@ -1593,7 +1672,7 @@ function listPage(id, state, markup = '', restore) {
  <div class="filters"><div class="filter-search">
  ${search('query', jobs ? '任务、主机、发起方或 #编号' : '命令、主机、来源 IP 或 #编号')}
  ${ib('RotateCcw', '重置全部筛选', 'resetfilters')}</div>
- ${jobs ? '' : `<select id="kind" aria-label="类型"><option value="">全部类型</option>${options(kinds)}</select>`}
+ ${jobs ? '' : `<select id="kind" aria-label="类型"><option value="">全部类型</option>${options({ commands: '全部命令', favorites: '命令收藏', ...kinds })}</select>`}
  <select id="target" aria-label="目标"><option value="">全部目标</option>${hostOptions()}</select>
  <select id="state" aria-label="状态"><option value="">全部状态</option>${options(states, state)}</select></div>
  <div class="table"><div class="thead row"><span>${jobs ? '任务 / 命令' : '操作记录'}</span><span>目标</span><span>发起方</span><span>状态</span><span>开始时间</span><span></span></div><div id="rows"></div></div>
@@ -1601,7 +1680,7 @@ function listPage(id, state, markup = '', restore) {
   if (savedFilters) {
     $('#query').value = savedFilters.get('q') || ''
     for (const select of all('.filters select')) {
-      const value = savedFilters.get(select.id)
+      const value = select.id === 'kind' && savedFilters.has('favorites') ? 'favorites' : savedFilters.get(select.id)
       if (value == null) continue
       select.value = value
       if (select.id === 'target' && value && !select.value)
@@ -1688,6 +1767,10 @@ function listFilters() {
     target: page === 'history' ? historyView.id : $('#target').value,
     state: $('#state').value,
   })
+  if (q.get('kind') === 'favorites') {
+    q.set('kind', 'commands')
+    q.set('favorites', '1')
+  }
   if (page === 'history') q.set('initiator', $('#initiator [aria-pressed=true]').dataset.id)
   return q
 }
@@ -1879,17 +1962,34 @@ function olderTask(v, known) {
   return known?.kind === 'task' && advancesRecord(v, known)
 }
 const listedRecord = (id) => records.find((row) => row.id === Number(id))
-async function showDetail(id, collection = 'events') {
+// A detail read (including a live task poll) can start before a star changes
+// and finish afterwards. Keep the confirmed change for that read only.
+async function readDetail(id, collection = 'events') {
+  const read = { id: Number(id) }
+  detailReads.add(read)
+  try {
+    const v = await api(collection + '/' + id)
+    if (read.favorite != null && v.id === read.id) v.favorite = read.favorite
+    return v
+  } finally {
+    detailReads.delete(read)
+  }
+}
+async function showDetail(id, collection = 'events', button) {
   if (collection !== 'tasks') resetTaskLink()
   const request = ++dialogVersion
+  // Search, paging and preview selection can change inside the same dialog.
+  // A detached preview must never open its old record over the new search.
+  const preview = button?.closest('.command-preview')
+  const stale = () => request !== dialogVersion || (preview && !preview.isConnected)
   const listed = listedRecord(id)
   const decision = taskRequests.get(Number(id))
   try {
     // A newer page can arrive while opening a row, even removing it from
     // a live filter. Read once more before displaying a stale approval.
     for (let attempt = 0; attempt < 2; attempt++) {
-      const v = await api(collection + '/' + id)
-      if (request !== dialogVersion) return
+      const v = await readDetail(id, collection)
+      if (stale()) return
       if (v.id !== Number(id)) throw Error('记录编号不一致，请刷新后重试')
       if (v.kind === 'task' || v.kind === 'terminal' || v.kind === 'command') {
         const row = listedRecord(id)
@@ -1897,11 +1997,15 @@ async function showDetail(id, collection = 'events') {
         if ((known && advancesRecord(v, known)) || (!attempt && listed && !row)) continue
         if (row ? advancesRecord(row, v) : loadingRows && v.state !== 'pending') updateRecords([v])
       }
+      if (preview) {
+        commandOrigin = {}
+        $('#command-search').dispatchEvent(new CustomEvent('remember', { detail: commandOrigin }))
+      }
       return displayDetail(v, null, { decision })
     }
     throw Error('任务状态已变化，请重新打开详情')
   } catch (e) {
-    if (request !== dialogVersion) return
+    if (stale()) return
     if (dialog.open || collection === 'tasks') throw e
     // The original button may have been replaced by the page refresh.
     showError(root, e)
@@ -1918,6 +2022,8 @@ function detailLine(v) {
 }
 async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
   const id = v.id
+  const summary = commandOrigin?.events.get(id)
+  if (summary) Object.assign(summary, { state: v.state, updated: v.updated, favorite: v.favorite })
   const position = previousOutput ? outputPosition(previousOutput) : v.state === 'success' ? 0 : null
   const dialogTop = previousOutput ? dialog.scrollTop : 0
   const job = v.kind === 'task',
@@ -1941,7 +2047,7 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
  ${pending ? info(decision ? '正在确认审批结果，请稍候。' : '请核对目标和完整命令。批准后将立即提交执行。', 'TriangleAlert') : ''}
  ${command ? `<div class="log-panel">
    <div class="log-section">
-     <div class="log-heading">${i('Terminal', 16)}${pending ? '待审批命令' : '执行命令'}${ib('Copy', '复制命令', 'copycode', 'cmdview')}</div>
+     <div class="log-heading">${i('Terminal', 16)}${pending ? '待审批命令' : '执行命令'}${incomplete ? '' : favoriteButton(v)}${ib('Copy', '复制命令', 'copycode', 'cmdview')}</div>
      <pre id="cmdview"></pre>
    </div>
    ${job && !pending ? `<div class="log-section">
@@ -1953,7 +2059,7 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
  ${v.message ? info(h(v.message), 'TriangleAlert') : ''}
  ${term ? '<div id="player"></div>' : ''}
  ${v.parent ? btn('ArrowUpRight', '关联记录 #' + v.parent, 'detail', v.parent) : ''}
- ${errorBox}</div><footer>${btn('', '关闭', 'close')}${action()}</footer>`,
+ ${errorBox}</div><footer>${commandOrigin ? btn('ArrowLeft', commandOrigin.favorites ? '返回收藏' : '返回历史', 'close') : btn('', '关闭', 'close')}${action()}</footer>`,
     term ? 'large' : 'detail',
     kindIcons[v.kind],
   )
@@ -1997,7 +2103,7 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
       if (version !== dialogVersion || checking) return
       checking = true
       try {
-        const b = await api('events/' + id)
+        const b = await readDetail(id)
         if (version !== dialogVersion) return
         if (b.id !== id || olderTask(b, known) || olderTask(b, listedRecord(id)))
           throw Error('任务状态已变化。')
@@ -2121,7 +2227,7 @@ async function taskAction(action, id) {
   // actions until a read succeeds. Never retry the mutation.
   const verify = async () => {
     if (version !== dialogVersion) return
-    const latest = await api((result ? 'tasks/' : 'events/') + id).catch(() => null)
+    const latest = await readDetail(id, result ? 'tasks' : 'events').catch(() => null)
     if (version !== dialogVersion) return
     if (!latest || latest.id !== Number(id) || olderTask(latest, confirmed) || olderTask(latest, listedRecord(id))) {
       const message = result ? '已收到' + (action === 'cancel' ? '取消请求' : '操作结果') + '，正在重新读取任务详情。'
@@ -2538,7 +2644,62 @@ function exportLogs() {
   a.download = 'aissh-audit.jsonl'
   a.click()
 }
+function favoriteChanged({ id, favorite }) {
+  if (!Number.isSafeInteger(id) || typeof favorite !== 'boolean') return
+  for (const read of detailReads) if (read.id === id) read.favorite = favorite
+  const pending = favoriteWrites.get(id)
+  if (pending) pending.changed = true
+  const summary = commandOrigin?.events.get(id)
+  if (summary) summary.favorite = favorite
+  paintFavorite(id, favorite)
+  if (!$('#rows')) return
+  recordRevision++
+  const row = listedRecord(id)
+  if (!row) {
+    if (favorite && $('#kind')?.value === 'favorites' && !loadingRows && !paginated) refreshRows()
+    return
+  }
+  row.favorite = favorite
+  if (!favorite && $('#kind')?.value === 'favorites') {
+    const focused = document.activeElement?.matches('#rows .command-star')
+    records = records.filter((item) => item !== row)
+    renderRows()
+    if (focused) focusRecord({ page, id })
+  }
+}
+async function toggleFavorite(id, button) {
+  const eventID = Number(id)
+  if (favoriteWrites.has(eventID)) return
+  const favorite = button.getAttribute('aria-pressed') !== 'true'
+  const pending = { changed: false }
+  favoriteWrites.set(eventID, pending)
+  try {
+    let failure
+    const saved = await api('events/' + id + '/favorite', { favorite }, 'PUT').catch((err) => {
+      if (err.name === 'AbortError' || (err.status && err.status < 500)) throw err
+      failure = err
+    })
+    let confirmed = saved
+    if (failure || pending.changed) {
+      // A lost receipt or a competing window's write makes response order
+      // unreliable. Read just this audit summary, never replay the PUT.
+      pending.changed = false
+      const [row] = await api('events?kind=commands&q=%23' + id)
+      if (pending.changed) return
+      if (row?.id === eventID) confirmed = { id: eventID, favorite: !!row.favorite }
+      else confirmed = null
+      if (failure && confirmed?.favorite !== favorite) throw failure
+    } else if (saved?.favorite !== favorite) confirmed = null
+    if (confirmed?.id !== eventID) throw Error('收藏状态发生变化，请刷新后再试。')
+    favoriteChanged(confirmed)
+    updates?.postMessage({ type: 'favorite', ...confirmed })
+  } finally {
+    if (favoriteWrites.get(eventID) === pending) favoriteWrites.delete(eventID)
+  }
+}
 const actions = {
+  commands: () => commandBrowser(),
+  favorite: toggleFavorite,
   retry: init,
   exportLogs,
   refreshTokens,
@@ -2578,10 +2739,11 @@ const actions = {
       const status = $('.setup-command [role="status"]', el.parentNode)
       if (status && document.getElementById(id).textContent === text) status.textContent = '已复制'
       else toast('已复制')
-      el.innerHTML = i('Check')
+      const label = el.textContent
+      el.innerHTML = i('Check') + h(label)
       setTimeout(() => {
         if (status) status.textContent = ''
-        if (el.isConnected) el.innerHTML = i('Copy')
+        if (el.isConnected) el.innerHTML = i('Copy') + h(label)
       }, 1400)
     }
   },
@@ -2606,6 +2768,9 @@ const actions = {
   clear: clearTerminal,
   full,
   addhost: () => hostForm(''),
+  hostmenu: hostMenu,
+  hostnote: hostNote,
+  pinhost: pinHost,
   edithost: hostForm,
   removehost: removeHost,
   newtask: () => taskForm(),
@@ -2614,7 +2779,7 @@ const actions = {
     const v = await api('events/' + id)
     if (version === dialogVersion) taskForm(v)
   },
-  detail: (id) => showDetail(id),
+  detail: (id, button) => showDetail(id, 'events', button),
   retrytask: readTaskLink,
   refresh: (_, button) => {
     if (historyView && historyView.id !== 'cloud' && !findHost(historyView.id)?.workspace) {
@@ -2674,7 +2839,7 @@ document.addEventListener('click', async (e) => {
 })
 // Capture only app shortcuts before xterm consumes them or forwards them to SSH.
 document.addEventListener('keydown', (e) => {
-  if (!loggedIn || dialog.open || e.isComposing || e.keyCode === 229) return
+  if (!loggedIn || dialog.open || e.isComposing || e.keyCode === 229 || (e.key === 'Escape' && $('#host-menu'))) return
   const jump = (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k'
   const leave = e.key === 'Escape' && $('.shell.focus, .shell.mobile-open')
   if (!jump && !leave) return

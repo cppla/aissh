@@ -30,6 +30,7 @@ type Host struct {
 	Auth        string     `json:"auth"`
 	Fingerprint string     `json:"fingerprint"`
 	Workspace   *workspace `json:"workspace,omitempty"`
+	Memo        *hostMemo  `json:"memo,omitempty"`
 	secret      credential
 	socket      string
 }
@@ -37,7 +38,10 @@ type Host struct {
 // Keep web edit metadata out of the Host schema used by CLI and MCP.
 type hostRecord struct {
 	Host
-	Revision string `json:"revision,omitempty"`
+	Revision     string `json:"revision,omitempty"`
+	Pinned       bool   `json:"pinned,omitempty"`
+	ShareNote    bool   `json:"shareNote,omitempty"`
+	NoteRevision string `json:"noteRevision,omitempty"`
 }
 
 type credential struct {
@@ -191,22 +195,15 @@ func (a *App) hosts(ctx context.Context, u Actor) ([]hostRecord, error) {
 	if a.cloud != nil && u.allows("cloud") {
 		list = append(list, hostRecord{Host: *a.cloud})
 	}
-	rows, e := a.db.QueryContext(ctx, "SELECT public FROM hosts ORDER BY name")
+	rows, e := a.db.QueryContext(ctx, inventoryQuery+" ORDER BY h.name")
 	if e != nil {
 		return nil, e
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var b []byte
-		var h hostRecord
-		if e = rows.Scan(&b); e != nil {
-			return nil, e
-		}
-		if e = json.Unmarshal(b, &h); e != nil {
-			return nil, e
-		}
-		if !u.Admin {
-			h.Revision = ""
+		h, err := a.inventoryRecord(rows, u)
+		if err != nil {
+			return nil, err
 		}
 		if u.allows(h.ID) && (u.Admin || h.Workspace == nil || !h.Workspace.expired() && h.Workspace.State != "deleting") {
 			list = append(list, h)
@@ -340,6 +337,8 @@ func (a *App) saveHost(w http.ResponseWriter, r *http.Request, u Actor) error {
 		return e
 	}
 	h := in.Host
+	// A connection edit never sets or republishes private inventory metadata.
+	h.Memo = nil
 	h.secret = in.credential
 	h.Name = strings.TrimSpace(h.Name)
 	h.Group = strings.TrimSpace(h.Group)
@@ -426,6 +425,9 @@ func (a *App) saveHost(w http.ResponseWriter, r *http.Request, u Actor) error {
 	if _, e = insertEvent(tx, u, "host", h, action+" · "+h.Fingerprint, "success", 0); e != nil {
 		return e
 	}
+	if record, e = a.inventoryRecord(tx.QueryRow(inventoryQuery+" WHERE h.id=?", h.ID), u); e != nil {
+		return e
+	}
 	if e = tx.Commit(); e != nil {
 		return e
 	}
@@ -472,6 +474,9 @@ func (a *App) removeHost(w http.ResponseWriter, r *http.Request, u Actor) error 
 		return fail(409, "请先关闭终端并结束此主机的待处理任务")
 	}
 	// A save may have committed between reading the host and opening the transaction.
+	if _, e = tx.Exec("DELETE FROM host_preferences WHERE host_id=?", h.ID); e != nil {
+		return e
+	}
 	result, e := tx.Exec("DELETE FROM hosts WHERE id=? AND secret=?", h.ID, previous)
 	if e != nil {
 		return e

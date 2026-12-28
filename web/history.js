@@ -1,4 +1,5 @@
 import { btn, date, h, i, ib, kindIcons, kinds, options, search, sshLabel, states, status } from './app.js'
+import { favoriteButton } from './commands.js'
 
 const initiators = {
   human: ['人类', 'User'],
@@ -45,7 +46,7 @@ export function historyPage(host, backLabel) {
       <div class="filter-search">${search('query', '搜索命令、发起方或 #编号')}
         <button class="ib" data-act="resetfilters" title="重置全部筛选" aria-label="重置全部筛选" hidden>${i('RotateCcw')}</button>
       </div>
-      <select id="kind" aria-label="类型"><option value="">全部类型</option>${options({ commands: '全部命令', ...types })}</select>
+      <select id="kind" aria-label="类型"><option value="">全部类型</option>${options({ commands: '全部命令', favorites: '命令收藏', ...types })}</select>
       <select id="state" aria-label="状态"><option value="">全部状态</option>${options(states)}</select>
     </div>
     <div id="rows"></div>
@@ -77,5 +78,6 @@ export function historyEntry(v, previous) {
       <span class="cmdline${command ? '' : ' history-text'}">${h(detail)}</span>
       ${i('ChevronRight', 15)}
     </button>
+    ${favoriteButton(v)}
   </div>`
 }

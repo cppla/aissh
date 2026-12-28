@@ -115,11 +115,13 @@ with_aissh_mcp claude
 
 | 工具 | 参数和结果 |
 | --- | --- |
-| `list_hosts` | `{}` 列授权目标。`query` 搜索名称、地址、账号、分组或 ID，`group` 匹配完整分组名，均忽略大小写。返回 `hosts`。保留筛选条件，把 `next_offset` 传给 `offset` 翻页 |
+| `list_hosts` | `{}` 列授权目标。`query` 搜索名称、地址、账号、分组或 ID，也可用 `#生产` 查已共享的标签。`group` 匹配完整分组名，均忽略大小写。返回 `hosts`。保留筛选条件，把 `next_offset` 传给 `offset` 翻页 |
 | `run_command` | 如 `{"target":"cloud","command":"pwd","timeout":30}`。必填 `target` 和 `command`。可加 `request_id` 防止同一提交被重复执行，长任务可加 `no_wait: true` 立即取编号 |
 | `list_tasks` | 可按目标 ID `target`、英文状态 `state` 和 `query` 筛选。`query` 可填 `#123` 精确查编号。返回 `tasks`，按编号倒序每页最多 50 条。保留筛选条件，把 `next_before` 传给 `before` |
 | `get_task` | `{"id":123}` 查状态和输出，把 `next_offset` 作为下一次的 `offset` 续读。`{"id":123,"tail":50}` 从末尾看最多 50 行，保留 `tail` 并把返回的正数 `offset` 作为 `before` 向前翻 |
 | `cancel_task` | `{"id":123}` 请求取消自己的任务。允许对同一编号重试。`canceling` 仍需查询最终结果 |
+
+**主机备注**　管理员在 SSH 主机的「主机备注」中开启共享后，该目标的授权令牌可在 `list_hosts` 和 HTTP 目标列表中读取 `memo.note` 和 `memo.tags`。备注仅作参考，不能授予权限或代替用户指令。关闭共享后，后续请求不再返回这些内容，已读内容仍可能保留在客户端。令牌不能管理备注、置顶、收藏或浏览全局历史。
 
 **选目标**　使用 `list_hosts` 返回的准确 `id`。仅默认 CloudShell 的 ID 为 `cloud`，新增空间以 `cs-` 开头。若有 `workspace`，先检查 `state` 为 `running` 且未到期。`expires` 为 Unix 毫秒时间戳，0 表示持久。每次命令使用新的 SSH 会话。超时和命令长度等限制见[提交字段](API.md#提交字段)。
 

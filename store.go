@@ -32,6 +32,10 @@ CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS hosts (
  id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, public BLOB NOT NULL, secret BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS host_preferences (
+ host_id TEXT PRIMARY KEY REFERENCES hosts(id) ON DELETE CASCADE,
+ pinned INTEGER NOT NULL DEFAULT 0, note BLOB, revision TEXT NOT NULL DEFAULT ''
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS tokens (
  id TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, hosts TEXT NOT NULL,
  auto INTEGER NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0,
@@ -53,6 +57,9 @@ CREATE TABLE IF NOT EXISTS workspace_requests (
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS masked_requests (
  event_id INTEGER PRIMARY KEY, sealed_digest BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS command_favorites (
+ event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS by_kind ON events(kind,id);
 CREATE INDEX IF NOT EXISTS by_target ON events(target);
@@ -387,6 +394,8 @@ type Event struct {
 	Msg     string `json:"message,omitempty"`
 	Timeout int    `json:"timeout,omitempty"`
 	Output  string `json:"output,omitempty"`
+	// Only the administrator can see a star. The audit event stays unchanged.
+	Favorite bool `json:"favorite,omitempty"`
 	// Derived by the CLI/MCP client from its configured origin, never stored.
 	ReviewURL string `json:"review_url,omitempty"`
 	// Only the admin detail endpoint explicitly includes this value.
@@ -394,6 +403,15 @@ type Event struct {
 }
 
 const fields = "id,at,updated,kind,actor,owner,source,ip,target,label,detail,state,parent,code,msg,timeout"
+
+// Look up only the current page's stars. Exports and token clients don't
+// need to know which commands the web administrator uses frequently.
+func favoriteColumn(u Actor) string {
+	if !u.Admin {
+		return ",0"
+	}
+	return ",EXISTS(SELECT 1 FROM command_favorites WHERE event_id=events.id)"
+}
 
 func readEvent(r interface{ Scan(...any) error }, extra ...any) (v Event, err error) {
 	dst := []any{&v.ID, &v.At, &v.Updated, &v.Kind, &v.Actor, &v.Owner, &v.Source, &v.IP, &v.Target, &v.Label, &v.Detail, &v.State, &v.Parent, &v.Code, &v.Msg, &v.Timeout}
@@ -557,9 +575,11 @@ func (a *App) getEvent(ctx context.Context, u Actor, id int64, output bool) (Eve
 	var err error
 	var result, pending []byte
 	if output {
-		v, err = readEvent(a.db.QueryRowContext(ctx, "SELECT "+fields+`,result,
+		var favorite bool
+		v, err = readEvent(a.db.QueryRowContext(ctx, "SELECT "+fields+favoriteColumn(u)+`,result,
 			CASE WHEN ? AND kind='task' AND state='pending' THEN secret END
-			FROM events WHERE id=?`, u.Admin, id), &result, &pending)
+			FROM events WHERE id=?`, u.Admin, id), &favorite, &result, &pending)
+		v.Favorite = favorite
 	} else {
 		v, err = readEvent(a.db.QueryRowContext(ctx, "SELECT "+fields+" FROM events WHERE id=?", id))
 	}
@@ -639,6 +659,7 @@ func eventTextMatch(q string, admin bool) string {
 
 type eventFilter struct {
 	kind, text, state, target, initiator string
+	favorites                            bool
 }
 
 // A global kind/state or owner/kind index can scan millions of unrelated
@@ -659,9 +680,9 @@ func (f eventFilter) preferTarget(ctx context.Context, db *sql.DB) bool {
 
 // Apply the same historical filters before pagination and export. Never
 // join current names or grants, which may have changed or been removed.
-func (f eventFilter) query(ctx context.Context, db *sql.DB, u Actor, before int64) (string, []any) {
-	query := "SELECT " + fields + " FROM events"
-	if u.Admin && f.preferTarget(ctx, db) {
+func (f eventFilter) query(ctx context.Context, db *sql.DB, u Actor, before int64, columns string) (string, []any) {
+	query := "SELECT " + columns + " FROM events"
+	if u.Admin && !f.favorites && f.preferTarget(ctx, db) {
 		query += " INDEXED BY by_target"
 	}
 	query += " WHERE 1=1"
@@ -672,6 +693,8 @@ func (f eventFilter) query(ctx context.Context, db *sql.DB, u Actor, before int6
 		add("owner=?", u.ID)
 		// Removed workspaces must not consume slots in the 50-row page.
 		add("target IN (SELECT value FROM json_each(?))", string(jsonBytes(u.Hosts)))
+	} else if f.favorites {
+		query += " AND id IN (SELECT event_id FROM command_favorites)"
 	}
 	if f.kind == "commands" {
 		query += " AND kind IN ('task','command')"
@@ -710,7 +733,7 @@ func (f eventFilter) query(ctx context.Context, db *sql.DB, u Actor, before int6
 }
 
 func (a *App) listEvents(ctx context.Context, u Actor, filter eventFilter, before int64) ([]Event, error) {
-	query, args := filter.query(ctx, a.db.history, u, before)
+	query, args := filter.query(ctx, a.db.history, u, before, fields+favoriteColumn(u))
 	rows, err := a.db.history.QueryContext(ctx, query+" LIMIT 50", args...)
 	if err != nil {
 		return nil, err
@@ -718,10 +741,12 @@ func (a *App) listEvents(ctx context.Context, u Actor, filter eventFilter, befor
 	defer rows.Close()
 	list := []Event{}
 	for rows.Next() {
-		v, e := readEvent(rows)
+		var favorite bool
+		v, e := readEvent(rows, &favorite)
 		if e != nil {
 			return nil, e
 		}
+		v.Favorite = favorite
 		if !u.Admin {
 			v.IP = ""
 		}

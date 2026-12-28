@@ -130,6 +130,8 @@ func (a *App) router() http.Handler {
 	})
 	admin("POST /api/hosts", a.saveHost)
 	admin("POST /api/hosts/fingerprint", a.saveHost)
+	admin("PUT /api/hosts/{id}/note", a.saveHostNote)
+	admin("PUT /api/hosts/{id}/pin", a.pinHost)
 	admin("DELETE /api/hosts/{id}", a.removeHost)
 	admin("GET /api/workspaces", a.listWorkspaces)
 	admin("POST /api/workspaces", a.createWorkspace)
@@ -143,6 +145,7 @@ func (a *App) router() http.Handler {
 		if r.URL.Path == "/api/tasks" {
 			q.Set("kind", "task")
 			q.Del("initiator")
+			q.Del("favorites")
 		}
 		filter, err := parseEventFilter(q)
 		if err != nil {
@@ -162,6 +165,7 @@ func (a *App) router() http.Handler {
 		return reply(w, events)
 	}
 	admin("GET /api/events", list)
+	admin("PUT /api/events/{id}/favorite", a.favoriteCommand)
 	admin("GET /api/export", a.exportLogs)
 	authenticated("GET /api/tasks", list)
 	single := func(w http.ResponseWriter, r *http.Request, u Actor) error {
@@ -533,6 +537,12 @@ func parseEventFilter(q url.Values) (eventFilter, error) {
 		kind: q.Get("kind"), text: q.Get("q"), state: q.Get("state"),
 		target: q.Get("target"), initiator: q.Get("initiator"),
 	}
+	if q.Has("favorites") {
+		if len(q["favorites"]) != 1 || q.Get("favorites") != "1" {
+			return eventFilter{}, fail(400, "无效的收藏筛选")
+		}
+		f.favorites = true
+	}
 	if len(q["initiator"]) <= 1 {
 		switch f.initiator {
 		case "", "human", "ai", "system":
@@ -564,7 +574,7 @@ func (a *App) exportLogs(w http.ResponseWriter, r *http.Request, u Actor) error 
 		}
 		a.finish(id, state, "", nil, nil)
 	}()
-	query, args := filter.query(ctx, a.db.exports, u, id)
+	query, args := filter.query(ctx, a.db.exports, u, id, fields)
 	rows, err := a.db.exports.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err

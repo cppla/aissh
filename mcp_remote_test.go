@@ -95,9 +95,25 @@ func testMCPRemoteContract(t *testing.T, version string) {
 		}
 	}
 	var hosts hostResult
+	notePath := "hosts/" + target.ID + "/note"
+	note := object{"baseRevision": "", "note": "fixture memo", "tags": []string{"TestTag"}}
+	var memoHost hostRecord
+	must(t, json.Unmarshal(s.call("PUT", notePath, note, "", 200), &memoHost))
 	call("list_hosts", object{}, &hosts)
-	if len(hosts.Hosts) != 1 || hosts.Hosts[0].ID != target.ID {
+	if len(hosts.Hosts) != 1 || hosts.Hosts[0].ID != target.ID || hosts.Hosts[0].Memo != nil {
 		t.Fatal("unexpected remote host scope")
+	}
+	note["baseRevision"], note["shareNote"] = memoHost.NoteRevision, true
+	must(t, json.Unmarshal(s.call("PUT", notePath, note, "", 200), &memoHost))
+	call("list_hosts", object{"query": "#testtag"}, &hosts)
+	if len(hosts.Hosts) != 1 || hosts.Hosts[0].Memo == nil || hosts.Hosts[0].Memo.Note != "fixture memo" {
+		t.Fatal("explicitly shared memo missing from tag search")
+	}
+	note["baseRevision"], note["shareNote"] = memoHost.NoteRevision, false
+	s.call("PUT", notePath, note, "", 200)
+	call("list_hosts", object{"query": "#testtag"}, &hosts)
+	if len(hosts.Hosts) != 0 {
+		t.Fatal("an active MCP client can still find a private tag")
 	}
 	args := object{"target": target.ID, "command": "fixture", "request_id": "demo"}
 	var job, retry, detail Event

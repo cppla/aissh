@@ -19,6 +19,7 @@ const names =
   'Terminal SquareTerminal Cloud CloudCog Server Plus Search X Trash2 FileClock ShieldCheck Cable PanelLeft Play CircleCheck CircleX KeyRound ArrowRight Copy Check Eye EyeOff LockKeyhole User LogOut Settings Key SquareArrowOutUpRight History Ellipsis RefreshCw CircleStop ChevronDown ChevronRight Cpu Pencil Maximize Minimize Laptop Command FolderOpen Clock3 ArrowLeft Moon Sun Zap Activity FileText TriangleAlert ClipboardList CircleHelp ListFilter Menu SquareDashedMousePointer Bell RotateCcw Shield AlertCircle Unplug ArrowUpRight Download Clock Pause ListChecks Fingerprint Layers Braces Sparkles Radio Power PowerOff ShieldAlert MousePointer2 BookOpen ListRestart BadgeCheck SlidersHorizontal ExternalLink ChevronUp ChevronsRight Monitor Smartphone Globe Lock ScrollText ChevronsUpDown HardDrive Keyboard Bot MoreVertical Rocket Filter CirclePlus CheckCheck AlignLeft Eraser PanelLeftClose PanelLeftOpen LoaderCircle'.split(
     ' ',
   )
+names.push('Pin', 'PinOff', 'NotebookPen', 'Star')
 const icons = {}
 for (const name of names) {
   const icon = lucide[name]

@@ -57,6 +57,29 @@ function terminal(readOnly = false) {
 }
 const current = () => tabs.find((t) => t.uid === chosen)
 
+// Bind the offer to the exact session visible when history was opened.
+// A reconnect can keep the same tab and host ID but replace the socket.
+export function pasteDestination() {
+  const tab = current()
+  const socket = tab?.socket
+  const name = tab?.host.name
+  const available = () => tab && tab === current() && tab.host.name === name && page === 'terminal' && !inputNotice &&
+    !$('.shell.mobile-open') && tab.state === 'open' && tab.socket === socket && socket?.readyState === 1 &&
+    tab.term.buffer.active.type !== 'alternate'
+  if (!available()) return
+  return {
+    id: tab.host.id, name,
+    paste(text) {
+      if (!available()) throw Error('终端已切换、断开或正在使用全屏程序。请重新选择终端。')
+      if (!singleLine(text)) throw Error('只能填入完整的单行命令。')
+      tab.term.paste(text)
+    },
+  }
+}
+export function singleLine(text) {
+  return !!text?.trim() && !text.includes('••••••') && !/[\p{C}\p{Zl}\p{Zp}]/u.test(text)
+}
+
 // Tab must not silently enter a fallback terminal, even if its socket
 // finishes opening after the selected terminal has disappeared.
 function syncTabStop(t) {
