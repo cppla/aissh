@@ -8,7 +8,12 @@ const engine = process.env.AISSH_TEST_ENGINE || 'chromium'
 let browser
 
 before(async () => {
-  browser = await require('playwright')[engine].launch()
+  // Firefox can route even loopback WebSockets through a system proxy.
+  // Keep the fixture's HTTP and terminal traffic on the same local path.
+  const options = engine === 'firefox'
+    ? { firefoxUserPrefs: { 'network.proxy.no_proxies_on': '127.0.0.1,localhost' } }
+    : {}
+  browser = await require('playwright')[engine].launch(options)
 })
 after(async () => browser?.close())
 
