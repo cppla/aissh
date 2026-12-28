@@ -22,9 +22,10 @@ import (
 )
 
 type profile struct {
-	URL   string `json:"url"`
-	Token string `json:"token"`
-	via   string
+	URL    string `json:"url"`
+	Token  string `json:"token"`
+	via    string
+	bridge *mcpBridge
 }
 
 func usage() {
@@ -67,6 +68,16 @@ func (p profile) validate() error {
 	}
 	return nil
 }
+
+func (p profile) send(req *http.Request) (*http.Response, error) {
+	if p.bridge != nil {
+		return p.bridge.call(req)
+	}
+	req.Header.Set("Authorization", "Bearer "+p.Token)
+	client := http.Client{Timeout: 30 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+	return client.Do(req)
+}
+
 func (p profile) request(ctx context.Context, path string, in, out any) error {
 	method := "GET"
 	var body io.Reader
@@ -78,11 +89,9 @@ func (p profile) request(ctx context.Context, path string, in, out any) error {
 	if e != nil {
 		return e
 	}
-	req.Header.Set("Authorization", "Bearer "+p.Token)
 	req.Header.Set("X-AiSSH-Client", p.via)
 	req.Header.Set("Content-Type", "application/json")
-	client := http.Client{Timeout: 30 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, e := client.Do(req)
+	resp, e := p.send(req)
 	if e != nil {
 		return e
 	}

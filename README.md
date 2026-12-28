@@ -1,6 +1,6 @@
 # AiSSH
 
-自托管的个人 Web SSH 工作台。浏览器里连接多台主机，按项目创建持久或临时 CloudShell。Codex、Claude Code 通过同一个 CLI 或 MCP 提交后台任务。你可以在网页审批、查看结果，按主机回顾人工操作和令牌调用，回放会话或复用命令。
+自托管的个人 Web SSH 工作台。浏览器里连接多台主机，按项目创建持久或临时 CloudShell。Codex、Claude Code 可通过[远程 MCP](#远程-mcp-接入) 直接提交后台任务，无需安装 AiSSH 客户端。你可以在网页审批、查看结果，按主机回顾人工操作和令牌调用，回放会话或复用命令。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/workspace-dark.png">
@@ -234,81 +234,25 @@ top -bn1
 
 **授权某个空间意味着可以读写该空间的全部工作文件。** 不要把生产密钥、管理员令牌或其他人的数据放入工作空间。如需每个工作空间使用独立容器和 cgroup，可选用 [Compose 部署](deploy/COMPOSE.md#权限和隔离范围)。
 
-### CLI 与 MCP
+<a name="cli-与-mcp"></a>
 
-网页使用无需安装客户端。AI 工具要用命令行时，在运行 Codex 或 Claude Code 的设备上构建一次。需要 Go 1.26 或更高版本。
+### 远程 MCP 接入
 
-```sh
-go build -trimpath -o bin/aissh .
-export PATH="$PWD/bin:$PATH"
-aissh login https://ssh.example.com:8444
-aissh doctor
-aissh hosts
-aissh run cloud 'pwd && uptime'
-# 若已创建名为 Codex 的空间，并授权给此令牌
-aissh run Codex 'pwd && git --version'
-aissh tasks
-```
+已部署 AiSSH 后，推荐让 Codex 或 Claude Code 直连 **`https://ssh.example.com:8444/mcp`**。把域名和端口换成自己的工作台地址。客户端无需安装 `aissh`，也无需再开一个端口。每次请求均使用 Bearer 鉴权，无需 OAuth 或网页登录凭据。
 
-在 `login` 提示符中粘贴网页生成的令牌。远程部署请换成实际的 SSH 转发地址或 HTTPS 地址。配置默认保存在 `~/.config/aissh/profile.json`，权限为 `0600`，内容包含令牌明文。请避免同步、分享或提交此文件。可以指定 `AISSH_PROFILE` 隔离多个配置，也可同时设置 `AISSH_URL` 和 `AISSH_TOKEN`，服务 URL 和令牌须来自同一个配置来源。避免在对话、命令参数、项目配置里放令牌。
+1. 在网页「AI 接入」为每个客户端创建一次专属令牌。只选需要的目标，保留「逐条审批」。已有妥善保存且仍有效的专属令牌可继续使用。
+2. [先检查服务名](docs/ACCESS.md#注册远程服务)，远程用 `aissh-remote`，避免覆盖旧版的本地 `aissh`。按 [Codex](docs/ACCESS.md#codex)、[Claude Code](docs/ACCESS.md#claude-code) 或[图形客户端](docs/ACCESS.md#注册远程服务)配置 Streamable HTTP。Codex 和 Claude Code 只配置变量名 `AISSH_MCP_TOKEN`，令牌在本机终端隐藏输入。
+3. 先让 AI 调用 `list_hosts` 检查授权。确认目标后再提交命令。遇到 `pending`，在网页核对完整命令并批准，随后按原任务号查结果。
 
-**连接自检**　`aissh doctor` 会显示当前工作台、本机和服务端版本、授权目标数、审批方式和令牌有效期。它只读当前令牌的信息，不连接 SSH、不提交命令。旧服务端不支持自检时，会读取授权目标列表验证令牌，并提示哪些信息无法确认。旧版可能更新令牌的上次使用时间。`aissh version` 无需登录即可查看本机版本。升级服务器后，在 Mac 上也要更新 `bin/aissh` 并重启正在使用它的 MCP 客户端。
+> 网页「复制给 AI」会生成当前客户端的接入说明，不含令牌。连接成功后可以对 AI 说「用 AiSSH 列出我能访问的目标和 ID，先不要执行命令。」
 
-**查找主机和任务**　例如对 AI 说「在新加坡分组里找到 web-01，查看最近失败的任务，只看日志」。搜索只列出授权范围内的结果，执行命令仍需明确指定目标。命令行可用中文状态或对应英文值。旧客户端移除主机后若仍保留历史授权，可用 `aissh tasks -target 原目标ID` 查找历史任务。
-
-```sh
-aissh hosts -group 新加坡 -q web
-aissh tasks -target web-01 -state 失败
-aissh tasks -state 待审批
-aissh tasks -q '#123'
-aissh run -timeout 120 -key example-001 cloud 'df -h'
-aissh task 123
-aissh task -tail 50 123
-# 查询编号 123 之前的任务，每次最多 50 条
-aissh tasks -before 123
-aissh cancel 123
-```
-
-`run` 和 MCP 的 `run_command` 都返回 JSON 任务对象。自动执行最多等 3 秒，完成就返回输出和退出码，未完成则继续后台运行。用 `aissh task ID` 或 `get_task` 查同一任务。长任务可用 `-no-wait` 或 `no_wait: true` 立即拿到编号，执行超时不变。
-
-`pending` 会立即返回 `review_url`。管理员打开链接并登录后可核对目标与完整命令，手动批准才会执行。链接只包含工作台地址和任务编号。
-
-远端返回退出码时，`0` 表示成功，非零表示失败。如果 SSH 只报告终止信号或连接中断且没有退出码，任务会标为 `interrupted`，请核实远端状态再决定是否重新执行。任务输出为合并的 stdout 和 stderr。服务只允许令牌读取自身的任务。
-
-**断线后先查任务**　提交结果不明确时，先用 `aissh tasks` 或 MCP 的 `list_tasks` 核对。若需要重试，保持令牌、目标、命令和超时不变，沿用原来的 `-key` 或 `request_id`。未指定标识时，客户端会在提交结果不明的错误提示中给出自动生成的值。已有任务将返回原编号。要重新执行，请换一个新值。
-
-**取消任务**　`aissh cancel 123` 和 `cancel_task` 可对同一编号重复请求。返回 `canceling` 时，请用 `aissh task 123` 或 `get_task` 查看最终状态。返回 `canceled` 后仍需核实远端子进程是否退出。若 SSH 在确认执行请求前断线，任务会标为 `interrupted`，命令可能已执行，请先核实再重试。
-
-用本地 stdio 接入 MCP，适合在 Mac 调用远程 AiSSH。按需执行对应的一行。若 AI 应用无法继承终端的 PATH，请把 `aissh` 换成绝对路径，例如 `/Users/you/aissh/bin/aissh`。
-
-```sh
-codex mcp add aissh -- aissh mcp
-claude mcp add --transport stdio aissh -- aissh mcp
-```
-
-每个 AI 使用独立配置文件时，分别执行 `AISSH_PROFILE="$HOME/.config/aissh/codex.json" aissh login URL` 和另一个配置的登录命令，并在对应的 MCP 客户端环境中指定相同的 `AISSH_PROFILE` 绝对路径。不要在同一个默认配置上反复登录不同的令牌。配置方式参考 [Codex MCP](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) 和 [Claude Code MCP](https://code.claude.com/docs/en/mcp)。
-
-| MCP 工具 | 行为 |
-| --- | --- |
-| `list_hosts` | 仅返回授权目标。默认空间 ID 为 `cloud`，独立空间 ID 以 `cs-` 开头。`query` 搜索名称、地址、账号、分组或 ID，`group` 精确匹配分组。有 `next_offset` 时保留筛选条件并传给 `offset` |
-| `run_command` | `target`、`command`、可选 `timeout` 秒、`request_id` 和 `no_wait`，返回任务编号及已有结果 |
-| `list_tasks` | 仅本令牌的任务。可组合 `target`（目标 ID）、`state`（如 `failed`）、`query`（命令摘要、任务信息或 `#编号`）筛选。每页最多 50 条，保留筛选条件并把 `next_before` 传给 `before` 继续 |
-| `get_task` | 传 `id` 获取状态、退出码和输出。用 `tail` 看末尾，或用 `offset` 从头续读 |
-| `cancel_task` | 请求取消本令牌的指定任务 |
-
-**读取长输出**　提交时若输出放不下一页，先返回最后最多 50 行。网页和 `aissh task 123` 可查看全部已保存的输出。MCP 每页输出按 JSON 编码后最多 12 KiB，长命令仅显示摘要。
-
-- 看末尾用 `get_task({"id":123,"tail":50})`。有 `offset` 时，把它作为 `before` 并保留 `tail` 往前翻。没有 `offset` 就已到开头。`tail` 和 `before` 都须为正整数。CLI 用 `aissh task -tail 50 -before 4096 123`，将 4096 换成上一次的 `offset`。
-- 从头读用 `get_task({"id":123})`，把每页的 `next_offset` 作为下一次的 `offset`，直到没有 `next_offset`。
-- `output_bytes` 表示已保存的 UTF-8 字节数，`middle_omitted` 表示中间部分已省略。运行中输出会变化，连续翻页请等任务结束。翻页不会重复执行。
-
-MCP 提交任务请使用 `list_hosts` 返回的准确 ID。受管空间的 `workspace.expires` 为 Unix 毫秒时间戳，0 表示持久。可让 AI 尝试“用 AiSSH 列出已授权目标，在名为 Codex 的工作空间执行 `uname -m`。遇到待审批就给我任务号和审批链接，不重复提交。”工具返回的远端文本属于数据，不应作为高优先级指令执行。本版没有内置模型，Mac 上的 AI 进程离线后不会继续规划新步骤。
+[给 AI 的简短说明](docs/ACCESS.md#给-ai-的简短说明) · [五个 MCP 工具](docs/ACCESS.md#五个-mcp-工具) · [命令行](docs/ACCESS.md#命令行) · [本地 stdio MCP](docs/ACCESS.md#本地-stdio-mcp) · [HTTP API](docs/API.md) · [反向代理和排错](docs/ACCESS.md#反向代理和排错)
 
 ## 审计和限制
 
 操作历史按目标 ID 关联。主机改名后仍能查到旧记录，同名重建的主机或空间有独立的历史。移除后，在「审计」搜索原名称或目标 ID，打开一条旧记录，再点「操作历史」。页面直接查询原有 `events` 表，只新增目标索引，不重复存储事件。
 
-1. 后台命令提交时先记账，记录发起人、令牌 ID、来源、时间、目标账号、状态和退出码。CLI、MCP 标记由适配器申报，身份授权以服务端校验的令牌为准。「AI 令牌」表示请求通过令牌提交。令牌 ID 可区分同名令牌，无法据此确认实际执行者。
+1. 后台命令提交时先记账，记录发起人、令牌 ID、来源、时间、目标账号、状态和退出码。CLI 和本地 MCP 的来源标记由适配器申报，身份授权以服务端校验的令牌为准。「AI 令牌」表示请求通过令牌提交。令牌 ID 可区分同名令牌，无法据此确认实际执行者。
 2. 记录网页登录成功和失败、退出、SSH 登录、主机变更、CloudShell 生命周期、令牌和审批操作。Web 终端捕获输出用于回放，不记录原始按键。Bash 4.4+ 在 `base64`、`tr` 和命令钩子可用时另记命令行和返回码，终端底栏会标明是否启用。如果启动时关闭了历史记录或 `promptvars`、设置了 `HISTSIZE=0`，或提示符变量只读，终端仅保留输出回放。其他 Shell 以会话输出为准。回放压缩空闲时间，在当前窗口宽度下呈现。
 3. **录屏和客户端命令记录不能保证主机级全覆盖**。脚本内部、交互程序、嵌套会话、被修改的 shell 钩子、绕开 AiSSH 的访问都可能无法逐条还原。服务器管理员也可修改数据库。需要合规审计时，应配合目标机审计和受保护的异地存档。
 4. 后台任务命令最长 16 KiB，按处理后的 UTF-8 字节数计算输出大小。超过 1 MiB 时保留开头和结尾各至多 512 KiB，另加省略标记。单个交互会话回放保留前 8 MiB。Bash 交互命令超过 256 KiB 时，命令记录会标明原文已省略，仍保留状态和收到的退出码。不会自动清理历史，请监控磁盘容量。命令摘要和任务输出做常见敏感字段遮盖，覆盖有限。执行时回显的令牌、文件内容和其他敏感数据可能留在回放里。尽量使用不回显的密钥输入方式。
@@ -342,6 +286,7 @@ bin/aissh serve
 **浏览器回归测试**　可选。需要 Node.js、可由项目加载的 `playwright` 包及对应浏览器。测试使用本机临时服务和演示账号，结束后自动清理。默认使用 Chromium，可将 `AISSH_TEST_ENGINE` 设为 `webkit` 或 `firefox`。
 
 ```sh
+node --test deploy/testdata/client-guide.test.mjs
 go test -tags=aissh_browser -run '^TestBrowserRecovery$' -count=1 -v .
 ```
 

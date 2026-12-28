@@ -1,5 +1,6 @@
 import { historyEntry, historyIdentity, historyPage } from './history.js'
 import { logo } from './brand.js'
+import { mountGuide } from './guide.js'
 import icons from './vendor/icons.js'
 import {
   openTerminal,
@@ -2141,17 +2142,6 @@ async function taskAction(action, id) {
   }
   await verify()
 }
-const tools = {
-  codex: ['Codex', 'codex mcp add aissh -- aissh mcp'],
-  claude: ['Claude Code', 'claude mcp add --transport stdio aissh -- aissh mcp'],
-  cli: ['CLI', 'aissh hosts'],
-}
-function chooseTool(key) {
-  const [name, command] = tools[key]
-  for (const b of all('.clients button')) b.setAttribute('aria-pressed', b.dataset.id === key)
-  $('#client-guide').innerHTML = `<p>${key === 'cli' ? '列出当前令牌有权访问的目标。' : '为 ' + name + ' 注册本地 MCP 服务。'}</p>
-   <div class="code">${command}${ib('Copy', '复制 ' + name + ' 命令', 'copycode')}</div>`
-}
 function tokenRow(t, expanded) {
   const expired = t.expires <= Date.now() + serverOffset
   const targets = t.hosts.map((id) => {
@@ -2182,22 +2172,18 @@ function grantKey(request) {
   return JSON.stringify([request.name, request.days, request.auto, [...request.hosts].sort()])
 }
 function tokenPage() {
+  const guideLink = '<button type="button" class="btn" id="jump-guide" aria-controls="connection-guide" hidden>接入指南</button>'
   $('#content').innerHTML = `<section class="wrap narrow">
- ${pageTitle('AI 接入', '为每个工具单独创建令牌，指定可访问的目标。', btn('Plus', '创建令牌', 'newtoken', '', 'primary'))}
+ ${pageTitle('AI 接入', '为每个工具单独授权，选择它可以访问的主机或 CloudShell。', guideLink + btn('Plus', '创建令牌', 'newtoken', '', 'primary'))}
  <div id="pending-grants"></div>
  <div class="tokenlist"></div>
- <section class="guide">
-   <div class="guide-title"><h3>${i('Terminal', 18)}连接工具</h3>
-   <div class="clients" role="group" aria-label="选择接入工具">
-      ${Object.entries(tools).map(([key, [name]]) =>
-        `<button data-act="chooseTool" data-id="${key}">${name}</button>`).join('')}
-   </div></div>
-   <p>安装 <code>aissh</code> 后在本机终端登录。按提示粘贴令牌，请勿将令牌写进对话或命令。</p>
-   <div class="code">aissh login ${h(location.origin)}${ib('Copy', '复制登录命令', 'copycode')}</div>
-   <div id="client-guide"></div>
-   <p class="profile-tip">使用多个令牌时，可通过 <code>AISSH_PROFILE</code> 切换配置文件。</p>
- </section></section>`
-  chooseTool('codex')
+ <section class="guide" id="connection-guide"></section></section>`
+  const guide = $('#connection-guide')
+  mountGuide(guide)
+  $('#jump-guide').onclick = () => {
+    guide.scrollIntoView({ block: 'start' })
+    $('.clients [aria-pressed=true]', guide).focus({ preventScroll: true })
+  }
 }
 async function refreshTokens(changed = false) {
   if (page !== 'tokens') return
@@ -2226,10 +2212,15 @@ async function refreshTokens(changed = false) {
   }
   if (seq !== tokenRequest || page !== 'tokens') return
   const opened = preserved || expanded()
-  const rows = list.filter((x) => !x.revoked).map((t) => tokenRow(t, opened.has(t.id))).join('')
+  const current = list.filter((x) => !x.revoked)
+  $('#jump-guide').hidden = current.length < 3
+  const rows = current.map((t) => tokenRow(t, opened.has(t.id))).join('')
   panel.innerHTML = rows || (pendingGrants.size
     ? empty('Clock3', '列表中暂未查到令牌', '请先核对上方待确认的申请。')
-    : empty('Cable', '还没有访问令牌', 'Codex 和 Claude Code 可以通过 CLI 或 MCP 提交后台任务。'))
+    : `<div class="empty token-start"><div class="emptyicon">${i('KeyRound', 21)}</div>
+       <div><h3>还没有访问令牌</h3><p>${hosts.length
+         ? '点「创建令牌」选择目标，建议保留逐条审批。妥善保存专用令牌，有效期内可重复使用。'
+         : '请先在「终端」添加主机或配置 CloudShell，再为工具创建令牌。'}</p></div></div>`)
   return list
 }
 function reviewGrant(id) {
@@ -2288,7 +2279,7 @@ async function submitToken(form, request, targets) {
   }
   modal(
     '保存访问令牌',
-    `<div class="body">${identity}<p class="explain">此令牌仅显示一次。请在可信设备上运行 <code>aissh login ${h(location.origin)}</code> 后粘贴。</p>
+    `<div class="body">${identity}<p class="explain">此令牌仅显示一次，请先存入密码管理器。连接时只在客户端的令牌栏或终端的隐藏输入提示中粘贴。请勿发给 AI。</p>
   <div class="snippet"><pre>${h(v.token)}</pre>${ib('Copy', '复制令牌', 'copycode')}</div></div><footer>${btn('Check', '已保存', 'close', '', 'primary')}</footer>`,
     '',
     'KeyRound',
@@ -2550,7 +2541,6 @@ const actions = {
   retry: init,
   exportLogs,
   refreshTokens,
-  chooseTool,
   page: (id) => go(id),
   history: (id, button) => showHistory(id, button.dataset.label, true),
   historyBack,

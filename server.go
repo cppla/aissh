@@ -274,6 +274,9 @@ func (a *App) router() http.Handler {
 		}
 		files.ServeHTTP(w, r)
 	})
+	// Only the outside handler exposes the MCP transport. The in-process
+	// tools receive the API mux, never the transport itself.
+	mcpHandler := a.mcpHandler(m)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
@@ -293,6 +296,12 @@ func (a *App) router() http.Handler {
 			expected = "http://" + r.Host
 		} else if !sameOrigin(expected, "https://"+r.Host) {
 			writeError(w, fail(403, "请求域名与 AISSH_ORIGIN 不匹配"))
+			return
+		}
+		if r.URL.Path == "/mcp" {
+			if a.authorizeMCP(w, r, expected) {
+				mcpHandler.ServeHTTP(mcpResponseWriter{w}, r)
+			}
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {

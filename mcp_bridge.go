@@ -1,0 +1,85 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// Each outer request gets a new server. Never cache this bridge, the incoming
+// request or its headers in a session or in a persisted CLI profile.
+type mcpBridge struct {
+	api                       http.Handler
+	authorization, remoteAddr string
+	done                      <-chan struct{}
+}
+
+func remoteMCPServer(api http.Handler, r *http.Request, origin string) *mcp.Server {
+	// Apply the API's proxy policy once. Do not copy proxy headers.
+	addr := r.RemoteAddr
+	host, _, _ := net.SplitHostPort(addr)
+	if ip := remote(r); ip != "" && ip != host {
+		addr = net.JoinHostPort(ip, "0")
+	}
+	p := profile{
+		URL: strings.TrimRight(origin, "/"),
+		via: "MCP",
+		bridge: &mcpBridge{
+			api: api, authorization: r.Header.Get("Authorization"),
+			remoteAddr: addr, done: r.Context().Done(),
+		},
+	}
+	return p.mcpServer()
+}
+
+// Only the five tool operations are available. Tool arguments go into JSON
+// or query parameters, never into arbitrary routes.
+var mcpAPIPath = regexp.MustCompile(`^(GET /api/(hosts|tasks(/[1-9][0-9]*)?)|POST /api/tasks(/[1-9][0-9]*/cancel)?)$`)
+
+func (b *mcpBridge) call(req *http.Request) (*http.Response, error) {
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	if b.api == nil || !mcpAPIPath.MatchString(req.Method+" "+req.URL.EscapedPath()) {
+		return nil, errors.New("MCP 接口不可用")
+	}
+	if !strings.HasPrefix(b.authorization, "Bearer ") {
+		return nil, fail(http.StatusUnauthorized, "需要访问令牌")
+	}
+	// Older MCP protocol versions detach the tool context from the HTTP
+	// request. Keep only its cancellation signal, never the outer request.
+	if done := b.done; done != nil {
+		select {
+		case <-done:
+			return nil, context.Canceled
+		default:
+		}
+		ctx, cancel := context.WithCancel(req.Context())
+		defer cancel()
+		go func() {
+			select {
+			case <-done:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		req = req.WithContext(ctx)
+	}
+	// This is a fresh tool request, with the tool's context. ServeHTTP
+	// rechecks the grant on every call and cannot follow redirects.
+	req.Header.Set("Authorization", b.authorization)
+	req.RemoteAddr = b.remoteAddr
+	req.RequestURI = req.URL.RequestURI()
+	rec := httptest.NewRecorder()
+	b.api.ServeHTTP(rec, req)
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	return rec.Result(), nil
+}
