@@ -1,6 +1,6 @@
 # 安装 AiSSH 命令行
 
-**只想让 Codex 或 Claude Code 连接工作台？** 首选[远程 MCP](https://github.com/cppla/aissh/blob/main/docs/ACCESS.md)，无需安装。需要在终端使用 CLI 或运行本地 stdio MCP 时，再按以下步骤操作。
+本指南用于安装命令行工具（CLI）。Codex 和 Claude Code 可直接连接[远程 MCP](https://github.com/cppla/aissh/blob/main/docs/ACCESS.md)，脚本可调用 [HTTP API](https://github.com/cppla/aissh/blob/main/docs/API.md)，两者均无需安装 CLI。
 
 ## 1. 选对下载包
 
@@ -18,7 +18,7 @@
 
 ## 2. 校验并安装
 
-在这两个文件所在的文件夹打开终端，整段复制到 Bash 或 Zsh 中执行。校验通过后才会解压并安装到 `~/.local/bin/aissh`，替换该位置的旧程序。无需管理员权限、Go 或 Docker。
+在这两个文件所在的文件夹打开终端，整段复制到 Bash 或 Zsh 中执行。校验通过后才会解压并安装到 `~/.local/bin/aissh`，同名程序会被替换。无需管理员权限、Go 或 Docker。
 
 ```sh
 (
@@ -51,11 +51,11 @@
 )
 ```
 
-核对版本号是否与下载页一致。下文使用绝对路径，无需修改 `PATH`。只用本地 MCP 时，可直接跳到「本地 stdio MCP」。
+核对版本号是否与下载页一致。下文使用绝对路径，无需修改 `PATH`。
 
 ## 3. 首次登录与自检
 
-在工作台「AI 接入」为 CLI 创建专用令牌，只选所需目标，建议逐条审批。令牌只显示一次，请用密码管理器保存。已有有效配置可直接自检。
+已有有效配置可直接自检。首次使用时，在工作台「AI 接入」为 CLI 创建专用令牌，只选所需目标，建议逐条审批。令牌只显示一次，请用密码管理器保存。
 
 把示例换成自己的 HTTPS 工作台根地址，保留端口，省略 `/mcp` 和 `/api`。**单独执行这一行**，看到提示后粘贴令牌并回车，输入不会显示。
 
@@ -63,7 +63,9 @@
 "$HOME/.local/bin/aissh" login https://ssh.example.com:8444
 ```
 
-登录成功后，令牌以明文保存在 `~/.config/aissh/profile.json`（权限 `0600`）。请勿分享或同步此文件，也不要把令牌写进命令、网址或对话。接着运行自检并查看授权目标。
+CLI 默认将令牌以明文保存在 `~/.config/aissh/profile.json`（权限 `0600`）。如需独立配置，请在登录和后续命令中让 `AISSH_PROFILE` 指向同一个文件。请勿分享或同步配置文件，也不要把令牌写进命令、网址或对话。
+
+接着运行自检并查看授权目标。
 
 ```sh
 "$HOME/.local/bin/aissh" doctor
@@ -71,10 +73,6 @@
 ```
 
 `doctor` 检查连接、授权和有效期，`hosts` 列出允许访问的目标。两者都不会执行 SSH 命令。请先核对工作台地址和目标 ID。
-
-## 本地 stdio MCP（可选）
-
-在工作台「AI 接入 → 连接工具」选择「本地 MCP」和对应客户端。跳过安装，依次单独执行登录和注册命令。每个客户端使用专用令牌，`AISSH_PROFILE` 指向各自的配置文件。重启客户端后，先让 AI 只调用 `list_hosts`，确认目标和命令后再执行。[查看 Codex 和 Claude Code 命令](https://github.com/cppla/aissh/blob/main/docs/ACCESS.md#本地-stdio-mcp)
 
 ## 常见问题
 

@@ -8,8 +8,6 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"strings"
-
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // Each outer request gets a new server. Never cache this bridge, the incoming
@@ -20,22 +18,24 @@ type mcpBridge struct {
 	done                      <-chan struct{}
 }
 
-func remoteMCPServer(api http.Handler, r *http.Request, origin string) *mcp.Server {
+// This mark only travels within the server. External API clients cannot
+// declare a request to be a remote MCP invocation with an HTTP header.
+type mcpRequestKey struct{}
+
+func remoteMCPProfile(api http.Handler, r *http.Request, origin string) profile {
 	// Apply the API's proxy policy once. Do not copy proxy headers.
 	addr := r.RemoteAddr
 	host, _, _ := net.SplitHostPort(addr)
 	if ip := remote(r); ip != "" && ip != host {
 		addr = net.JoinHostPort(ip, "0")
 	}
-	p := profile{
+	return profile{
 		URL: strings.TrimRight(origin, "/"),
-		via: "MCP",
 		bridge: &mcpBridge{
 			api: api, authorization: r.Header.Get("Authorization"),
 			remoteAddr: addr, done: r.Context().Done(),
 		},
 	}
-	return p.mcpServer()
 }
 
 // Only the five tool operations are available. Tool arguments go into JSON
@@ -77,7 +77,8 @@ func (b *mcpBridge) call(req *http.Request) (*http.Response, error) {
 	req.RemoteAddr = b.remoteAddr
 	req.RequestURI = req.URL.RequestURI()
 	rec := httptest.NewRecorder()
-	b.api.ServeHTTP(rec, req)
+	ctx := context.WithValue(req.Context(), mcpRequestKey{}, true)
+	b.api.ServeHTTP(rec, req.WithContext(ctx))
 	if err := req.Context().Err(); err != nil {
 		return nil, err
 	}

@@ -144,7 +144,7 @@ func (p profile) tasks(ctx context.Context, in taskQuery) ([]Event, error) {
 		q.Set("state", in.State)
 	}
 	if in.Target != "" {
-		if p.via == "CLI" {
+		if p.bridge == nil {
 			// Legacy host deletion can retain authorized history. If there is
 			// no live match, let the scoped task API match the exact ID only.
 			id, err := p.resolveTarget(ctx, in.Target)

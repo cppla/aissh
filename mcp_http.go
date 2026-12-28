@@ -31,7 +31,7 @@ func (a *App) mcpHandler(api http.Handler) http.Handler {
 			// The outer host check permits only loopback in local mode.
 			origin = "http://" + r.Host
 		}
-		return remoteMCPServer(api, r, origin)
+		return remoteMCPProfile(api, r, origin).mcpServer()
 	}, &mcp.StreamableHTTPOptions{
 		Stateless:                    true,
 		JSONResponse:                 true,

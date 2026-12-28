@@ -15,43 +15,22 @@ function withToken(run) {
   return `(set +x; printf '令牌 > '; IFS= read -rs token && echo && [[ $token ]] && ${run})`
 }
 
-function localSteps(origin, profile = '') {
-  return [
-    {
-      title: '安装 AiSSH 命令行',
-      hint: '按系统和芯片下载安装包，核对 SHA-256。解压后在含 aissh 的目录运行下方命令，会替换旧版。已安装可跳过。',
-      command: install, label: '复制安装命令',
-    },
-    {
-      title: profile ? '用专用令牌登录' : '登录 AiSSH',
-      hint: '按提示粘贴，输入不显示。' + (profile ? '独立配置文件' : '本机配置文件') + '含明文令牌，请勿分享。已有 AISSH_URL 和 AISSH_TOKEN 时会优先使用它们。',
-      command: `${profile ? profile + ' ' : ''}${binary} login '${origin}'`, label: '复制登录命令',
-    },
-  ]
-}
-
-function mcpGuide(origin, local, claude) {
+function mcpGuide(origin, claude) {
   const name = claude ? 'Claude Code' : 'Codex'
-  // Older installations already use the name aissh for their stdio client.
-  const service = local ? 'aissh-local' : 'aissh-remote'
-  const endpoint = local ? origin : origin + '/mcp'
-  const profile = `AISSH_PROFILE="$HOME/.config/aissh/${claude ? 'claude' : 'codex'}.json"`
-  const client = claude ? 'claude mcp add --transport stdio' : 'codex mcp add'
+  const service = 'aissh-remote'
+  const endpoint = origin + '/mcp'
   // Single quotes keep the header reference literal until Claude Code connects.
-  const register = local
-    ? `${client} ${service} --env ${profile} -- ${binary} mcp`
-    : claude
-      ? `claude mcp add --transport http ${service} '${endpoint}' --header 'Authorization: Bearer \${AISSH_MCP_TOKEN}'`
-      : `codex mcp add ${service} --url '${endpoint}' --bearer-token-env-var AISSH_MCP_TOKEN`
-  const registration = {
-    title: `为 ${name} 注册${local ? '本地' : '远程'} MCP`,
-    hint: (claude ? '在可信项目的终端运行一次。' : '在已安装 Codex CLI 的终端运行一次。') +
-      (local ? '重启客户端后，' + verify : '已有同名服务请先核对地址，避免覆盖。'),
-    command: register, label: '复制注册命令',
-  }
+  const register = claude
+    ? `claude mcp add --transport http ${service} '${endpoint}' --header 'Authorization: Bearer \${AISSH_MCP_TOKEN}'`
+    : `codex mcp add ${service} --url '${endpoint}' --bearer-token-env-var AISSH_MCP_TOKEN`
   const launch = claude ? 'claude' : `codex -c 'shell_environment_policy.filters.AISSH_MCP_TOKEN="exclude"'`
-  const steps = local ? [...localSteps(origin, profile), registration] : [
-    registration,
+  const steps = [
+    {
+      title: `为 ${name} 注册远程 MCP`,
+      hint: (claude ? '在可信项目的终端运行一次。' : '在已安装 Codex CLI 的终端运行一次。') +
+        '已有同名服务请先核对地址，避免覆盖。',
+      command: register, label: '复制注册命令',
+    },
     {
       title: `用令牌启动 ${name}`,
       hint: '在 Bash 或 Zsh 运行，看到提示后粘贴令牌，输入不显示。' +
@@ -60,11 +39,10 @@ function mcpGuide(origin, local, claude) {
     },
     { title: '验证连接', hint: verify },
   ]
-  const method = local ? '本地 MCP（stdio）' : '远程 MCP（Streamable HTTP，Bearer 鉴权，无需安装 aissh）'
   return {
     endpoint, steps,
-    prompt: `请在 ${name} 通过${method}连接 AiSSH ${endpoint}。${privacy}\n` +
-      (local ? setup + '登录由我完成，请勿查看配置文件。\n' : '使用客户端环境变量 AISSH_MCP_TOKEN，若未配置请提示我自行设置并重启客户端。\n') +
+    prompt: `请在 ${name} 通过远程 MCP（Streamable HTTP，Bearer 鉴权，无需安装 aissh）连接 AiSSH ${endpoint}。${privacy}\n` +
+      '使用客户端环境变量 AISSH_MCP_TOKEN，若未配置请提示我自行设置并重启客户端。\n' +
       `先核对服务 ${service}，不要覆盖已有配置。若尚未注册，经我确认后运行\n${register}\n` +
       `连接后先只调用 list_hosts 核对授权目标和准确 ID。${approval}`,
   }
@@ -88,7 +66,16 @@ function cliGuide(origin) {
   return {
     endpoint: origin,
     steps: [
-      ...localSteps(origin),
+      {
+        title: '安装 AiSSH 命令行',
+        hint: '按系统和芯片下载安装包，核对 SHA-256。解压后在含 aissh 的目录运行下方命令，会替换旧版。已安装可跳过。',
+        command: install, label: '复制安装命令',
+      },
+      {
+        title: '登录 AiSSH',
+        hint: '按提示粘贴，输入不显示。本机配置文件含明文令牌，请勿分享。已有 AISSH_URL 和 AISSH_TOKEN 时会优先使用它们。',
+        command: `${binary} login '${origin}'`, label: '复制登录命令',
+      },
       {
         title: '只读检查连接',
         hint: '核对工作台地址、目标数和审批方式。确认目标和命令后再执行。',
@@ -120,6 +107,7 @@ function apiGuide(origin) {
 }
 
 export function clientGuide(origin, mode = 'remote', tool = 'codex') {
+  if (!['remote', 'cli', 'api'].includes(mode)) throw new RangeError('不支持的接入方式')
   let site
   try { site = new URL(origin) } catch {}
   const loopback = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(site?.hostname)
@@ -129,6 +117,6 @@ export function clientGuide(origin, mode = 'remote', tool = 'codex') {
   }
   if (mode === 'cli') return cliGuide(site.origin)
   if (mode === 'api') return apiGuide(site.origin)
-  if (mode === 'remote' && tool === 'manual') return manualGuide(site.origin)
-  return mcpGuide(site.origin, mode === 'local', tool === 'claude')
+  if (tool === 'manual') return manualGuide(site.origin)
+  return mcpGuide(site.origin, tool === 'claude')
 }

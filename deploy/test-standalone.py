@@ -6,7 +6,6 @@ import io
 import json
 import os
 import secrets
-import select
 import ssl
 import subprocess
 import tarfile
@@ -94,13 +93,17 @@ def start(base, tmp, first=False):
     assert api("workspaces")["standalone"]
 
 
-def connect(tmp, container_port, origin):
+def https_client(tmp, container_port, *handlers):
     tls = DirectTLS(context=ssl.create_default_context(cafile=str(tmp / "server.pem")))
     tls.address = docker("port", NAME, container_port)
     assert tls.address.startswith("127.0.0.1:")
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), tls, *handlers)
+
+
+def connect(tmp, container_port, origin):
     t.origin = origin
-    t.CLIENT = urllib.request.build_opener(urllib.request.ProxyHandler({}), tls,
-        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    cookies = urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+    t.CLIENT = https_client(tmp, container_port, cookies)
     for _ in range(60):
         try:
             return api("session")
@@ -174,91 +177,96 @@ def rejected(options, reason):
     assert p.returncode != 0 and reason in p.stdout, reason
 
 
-def client_args(*args):
+def client(token, *args):
     # The test credentials exist only inside this isolated fixture. Keep
     # them off docker's command line, logs and the project filesystem.
-    return ["docker", "exec", "-i", "--user", "10001:10001",
-        "-e", "AISSH_URL=" + ORIGIN, "-e", "SSL_CERT_FILE=/ssl/server.pem", NAME,
-        "sh", "-ec", 'read -r AISSH_TOKEN; export AISSH_TOKEN; exec aissh "$@"', "client", *args]
+    cmd = ["docker", "exec", "-i", "--user", "10001:10001",
+           "-e", "AISSH_URL=" + ORIGIN, "-e", "SSL_CERT_FILE=/ssl/server.pem", NAME,
+           "sh", "-ec", 'read -r AISSH_TOKEN; export AISSH_TOKEN; exec aissh "$@"', "client", *args]
+    return subprocess.check_output(cmd, input=token + "\n", text=True, timeout=20)
 
 
-def client(token, *args):
-    return subprocess.check_output(client_args(*args), input=token + "\n", text=True, timeout=20)
+def check_mcp(tmp, token, target):
+    # Reuse the fixture certificate and port mapping without the admin cookie jar.
+    opener = https_client(tmp, "8443")
+    protocol = "2025-06-18"
+    headers = {"Origin": ORIGIN, "Authorization": "Bearer " + token,
+               "Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    seq = 0
 
-
-def check_mcp(token, target):
-    with subprocess.Popen(client_args("mcp"), text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
-        proc.stdin.write(token + "\n")
-        seq = 0
-
-        def request(method, params):
-            nonlocal seq
+    def request(method, params):
+        nonlocal seq
+        rpc = dict(jsonrpc="2.0", method=method, params=params)
+        if method != "notifications/initialized":
             seq += 1
-            req = dict(jsonrpc="2.0", method=method, params=params)
-            if method != "notifications/initialized":
-                req["id"] = seq
-            proc.stdin.write(json.dumps(req) + "\n")
-            proc.stdin.flush()
-            if "id" in req:
-                assert select.select([proc.stdout], [], [], 15)[0], "MCP timeout"
-                response = json.loads(proc.stdout.readline())
-                assert response.get("id") == seq and "result" in response
-                return response["result"]
+            rpc["id"] = seq
+        req = urllib.request.Request(ORIGIN + "/mcp", json.dumps(rpc).encode(), headers)
+        with opener.open(req, timeout=15) as response:
+            assert "Mcp-Session-Id" not in response.headers and "Set-Cookie" not in response.headers
+            if "id" not in rpc:
+                assert response.status == 202 and not response.read(), method
+                return
+            assert response.status == 200 and response.headers.get_content_type() == "application/json", method
+            reply = json.load(response)
+        assert reply.get("jsonrpc") == "2.0" and reply.get("id") == seq and "result" in reply, method
+        return reply["result"]
 
-        def call(name, **args):
-            result = request("tools/call", dict(name=name, arguments=args))
-            assert not result.get("isError"), name
-            text = result["content"][0]["text"]
-            assert json.loads(text) == result["structuredContent"]
-            assert len(text.encode()) < 18000
-            return result["structuredContent"]
+    def call(name, **args):
+        result = request("tools/call", dict(name=name, arguments=args))
+        assert not result.get("isError"), name
+        text = result["content"][0]["text"]
+        assert json.loads(text) == result["structuredContent"]
+        assert len(text.encode()) < 18000
+        return result["structuredContent"]
 
-        init = request("initialize", dict(protocolVersion="2025-06-18", capabilities={},
-                                         clientInfo=dict(name="smoke", version="1")))
-        assert client(token, "version").strip() == "AiSSH " + init["serverInfo"]["version"]
-        request("notifications/initialized", {})
-        assert len(request("tools/list", {})["tools"]) == 5
-        assert [h["id"] for h in call("list_hosts")["hosts"]] == [target]
-        assert [h["id"] for h in call("list_hosts", query="DEV")["hosts"]] == [target]
-        assert call("list_hosts", query="Temporary")["hosts"] == []
-        job = call("run_command", target=target, command="printf mcp-ok")
-        assert job["source"] == "MCP" and job["target"] == target
+    init = request("initialize", dict(protocolVersion=protocol, capabilities={},
+                                     clientInfo=dict(name="smoke", version="1")))
+    assert init["protocolVersion"] == protocol and init["serverInfo"]["name"] == "aissh"
+    headers["MCP-Protocol-Version"] = init["protocolVersion"]
+    assert client(token, "version").strip() == "AiSSH " + init["serverInfo"]["version"]
+    request("notifications/initialized", {})
+    tools = request("tools/list", {})["tools"]
+    assert len(tools) == 5
+    assert {tool["name"] for tool in tools} == {"list_hosts", "run_command", "list_tasks", "get_task", "cancel_task"}
+    assert [h["id"] for h in call("list_hosts")["hosts"]] == [target]
+    assert [h["id"] for h in call("list_hosts", query="DEV")["hosts"]] == [target]
+    assert call("list_hosts", query="Temporary")["hosts"] == []
+    job = call("run_command", target=target, command="printf mcp-ok")
+    assert job["source"] == "MCP" and job["target"] == target
 
-        # Read every output page over the real stdio and HTTPS transports.
-        args = dict(target=target, command='python3 -c "print(chr(0x4e2d)*17201)"',
-                    request_id="fixture-" + secrets.token_hex(12))
-        number = call("run_command", **args)["id"]
-        assert call("run_command", **args)["id"] == number
-        output = bytearray()
-        for _ in range(100):
-            page = call("get_task", id=number, offset=len(output))
-            if page["state"] in ("queued", "running"):
-                time.sleep(.1)
-                continue
-            assert page["state"] == "success" and page["code"] == 0
-            output.extend(page["output"].encode())
-            if "next_offset" not in page:
-                break
-            assert page["next_offset"] == len(output)
-        assert output.decode() == "中" * 17201 + "\n"
-        assert call("list_tasks", before=number)["tasks"][0]["id"] == job["id"]
-        active = call("run_command", target=target, command="exec sleep 15")["id"]
-        for _ in range(2):
-            response = call("cancel_task", id=active)
-            assert response["id"] == active and response["state"] in ("canceling", "canceled")
-        for _ in range(60):
-            state = call("get_task", id=active)["state"]
-            if state == "canceled":
-                break
-            assert state == "canceling"
+    # Read every output page through separate HTTPS requests.
+    args = dict(target=target, command='python3 -c "print(chr(0x4e2d)*17201)"',
+                request_id="fixture-" + secrets.token_hex(12))
+    number = call("run_command", **args)["id"]
+    assert call("run_command", **args)["id"] == number
+    output = bytearray()
+    for _ in range(100):
+        page = call("get_task", id=number, offset=len(output))
+        if page["state"] in ("queued", "running"):
             time.sleep(.1)
-        assert state == "canceled"
-        matches = call("list_tasks", target=target, state="canceled", query="exec sleep")
-        assert [t["id"] for t in matches["tasks"]] == [active]
-        proc.stdin.close()
-        assert proc.wait(timeout=10) == 0
-        print("MCP task and cancel retries, UTF-8 output pages and history cursor passed.", flush=True)
-        return active
+            continue
+        assert page["state"] == "success" and page["code"] == 0
+        output.extend(page["output"].encode())
+        if "next_offset" not in page:
+            break
+        assert page["next_offset"] == len(output)
+    assert output.decode() == "中" * 17201 + "\n"
+    assert call("list_tasks", before=number)["tasks"][0]["id"] == job["id"]
+    active = call("run_command", target=target, command="exec sleep 15")["id"]
+    for _ in range(2):
+        response = call("cancel_task", id=active)
+        assert response["id"] == active and response["state"] in ("canceling", "canceled")
+    for _ in range(60):
+        state = call("get_task", id=active)["state"]
+        if state == "canceled":
+            break
+        assert state == "canceling"
+        time.sleep(.1)
+    assert state == "canceled"
+    matches = call("list_tasks", target=target, state="canceled", query="exec sleep")
+    assert [t["id"] for t in matches["tasks"]] == [active]
+    print("Remote MCP task and cancel retries, UTF-8 output pages and history cursor passed.", flush=True)
+    return active
 
 
 def check_tools():
@@ -372,7 +380,7 @@ done; echo isolated""") == "isolated"
     assert [x["id"] for x in json.loads(client(token, "hosts"))] == [a]
     ran = json.loads(client(token, "run", a, "printf cli-ok"))
     assert ran["source"] == "CLI"
-    canceled = check_mcp(token, a)
+    canceled = check_mcp(tmp, token, a)
     api("workspaces", token=token, expected=403)
     api("tasks", {"target": remote, "command": "pwd"}, token=token, expected=403)
     pending = api("tasks", {"target": b, "command": "pwd"}, token=limited)

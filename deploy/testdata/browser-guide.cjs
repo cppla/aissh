@@ -1,5 +1,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
+const downloads = 'https://github.com/cppla/aissh/releases/latest'
+const retiredMCP = /本地\s*MCP|\bstdio\b|aissh-local|AISSH_PROFILE|\.config\/aissh\/(codex|claude)\.json|\baissh["']?\s+mcp\b/
 
 module.exports = ({ login, url }) => {
   async function open(t, { denied = false, rows = [], ...options } = {}) {
@@ -40,9 +42,22 @@ module.exports = ({ login, url }) => {
       await button(name).click()
       const text = await p.evaluate(() => window.copied)
       assert.ok(text && !text.includes('fixture-'))
+      assert.doesNotMatch(text, retiredMCP)
       return text
     }
-    assert.equal(await g.locator('.clients [aria-pressed=true]').getAttribute('data-id'), 'remote')
+    const checkMode = async (mode, endpoint) => {
+      assert.equal(await g.locator('.clients [aria-pressed=true]').getAttribute('data-id'), mode)
+      assert.equal(await g.locator('.guide-address code').textContent(), endpoint)
+      assert.equal(await g.locator('.guide-tools').isVisible(), mode === 'remote')
+      assert.equal(await g.locator(`a[href="${downloads}"]`).count(), mode === 'cli' ? 1 : 0)
+      assert.equal(await button('复制安装命令').count(), mode === 'cli' ? 1 : 0)
+      const content = await g.locator('.guide-content').innerText()
+      assert.doesNotMatch(content, retiredMCP)
+      if (mode !== 'remote') assert.doesNotMatch(content, /mcp add|AISSH_MCP_TOKEN|\/mcp\b/)
+      if (mode !== 'cli') assert.doesNotMatch(content, /\.local\/bin|install -m 755/)
+      if (mode !== 'api') assert.doesNotMatch(content, /\/api\/doctor/)
+    }
+    await checkMode('remote', url + '/mcp')
     assert.equal(await copy('复制 MCP 地址'), url + '/mcp')
     const first = await copy('复制给 AI')
     assert.match(first, /list_hosts/)
@@ -60,23 +75,38 @@ module.exports = ({ login, url }) => {
     for (const tool of ['Codex', 'Claude Code']) {
       await button(tool).click()
       const register = await copy('复制注册命令')
+      assert.match(register, tool === 'Codex' ? /^codex mcp add aissh-remote --url / : /^claude mcp add --transport http aissh-remote /)
       assert.ok(register.includes(url + '/mcp') && register.includes('AISSH_MCP_TOKEN'))
       assert.equal(register, await g.locator('.guide-command code').first().textContent())
       assert.ok((await copy('复制给 AI')).includes(register))
     }
     await button('手动配置').click()
-    assert.match(await copy('复制给 AI'), /Streamable HTTP.*Bearer/)
+    await checkMode('remote', url + '/mcp')
+    const manual = await copy('复制给 AI')
+    assert.match(manual, /Streamable HTTP.*Bearer/)
+    assert.doesNotMatch(manual, /mcp add|AISSH_MCP_TOKEN/)
     assert.equal(await g.locator('.guide-command').count(), 0)
-    await button('本地 MCP').click()
-    assert.equal(await button('手动配置').count(), 0)
-    assert.match(await copy('复制注册命令'), /aissh-local.*AISSH_PROFILE=.*claude\.json/)
+    await button('Claude Code').click()
     await button('CLI').click()
-    assert.equal(await g.locator('.guide-links a').first().getAttribute('href'), 'https://github.com/cppla/aissh/releases/latest')
+    await checkMode('cli', url)
+    assert.equal(await g.locator('.guide-links a').first().getAttribute('href'), downloads)
     assert.match(await copy('复制安装命令'), /install -m 755 \.\/aissh/)
     assert.ok((await copy('复制登录命令')).includes(url))
+    const cli = await copy('复制给 AI')
+    assert.ok(cli.includes(downloads))
+    assert.doesNotMatch(cli, /mcp add|AISSH_MCP_TOKEN/)
     await button('API').click()
+    await checkMode('api', url + '/api/doctor')
     assert.equal(await copy('复制 API 地址'), url + '/api/doctor')
     assert.ok((await copy('复制自检命令')).includes(url + '/api/doctor'))
+    const api = await copy('复制给 AI')
+    assert.ok(api.includes(url + '/api/doctor'))
+    assert.doesNotMatch(api, /releases\/latest|\.local\/bin|mcp add|AISSH_MCP_TOKEN/)
+    await g.locator('.clients [data-id=remote]').click()
+    await checkMode('remote', url + '/mcp')
+    await button('Codex').click()
+    assert.equal(await copy('复制给 AI'), first)
+    assert.deepEqual(await g.locator('.clients button').evaluateAll(nodes => nodes.map(b => b.dataset.id)), ['remote', 'cli', 'api'])
   })
 
   test('connection guide can be reached directly below a long grant list', async (t) => {
@@ -90,6 +120,11 @@ module.exports = ({ login, url }) => {
       const r = el.getBoundingClientRect()
       return el === document.activeElement && r.top > 0 && r.bottom < innerHeight
     }))
+    for (const id of ['cli', 'api', 'remote']) {
+      await selected.press('ArrowRight')
+      assert.equal(await selected.getAttribute('data-id'), id)
+      assert.ok(await selected.evaluate(el => el === document.activeElement))
+    }
     assert.ok(await p.locator('#content').evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
   })
 
@@ -108,11 +143,19 @@ module.exports = ({ login, url }) => {
     await ai.click()
     await field.waitFor()
     assert.match(await field.inputValue(), /claude mcp add/)
-    for (const key of ['api', 'cli', 'local', 'remote', 'manual']) {
+    for (const key of ['api', 'cli', 'remote', 'manual']) {
       await g.locator('[data-id=' + key + ']').click()
       assert.equal(await field.isVisible(), false)
       assert.equal(await field.inputValue(), '')
       assert.ok(await g.evaluate((node) => node.scrollWidth <= node.clientWidth + 1))
+      await ai.click()
+      await field.waitFor()
+      const prompt = await field.inputValue()
+      assert.doesNotMatch(prompt, retiredMCP)
+      assert.equal(prompt.includes(downloads), key === 'cli')
+      assert.equal(prompt.includes(url + '/mcp'), key === 'remote' || key === 'manual')
+      assert.equal(prompt.includes(url + '/api/doctor'), key === 'api')
+      if (key === 'manual') assert.doesNotMatch(prompt, /mcp add|AISSH_MCP_TOKEN/)
     }
   })
 }

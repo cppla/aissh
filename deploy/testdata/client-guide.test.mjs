@@ -8,6 +8,12 @@ import { existsSync, readFileSync } from 'node:fs'
 const file = new URL('../../web/client-guide.js', import.meta.url)
 const { clientGuide } = await import('data:text/javascript;base64,' + readFileSync(file).toString('base64'))
 const site = 'https://ssh.example.com:8444'
+const downloads = 'https://github.com/cppla/aissh/releases/latest'
+const retiredMCP = /本地\s*MCP|\bstdio\b|aissh-local|AISSH_PROFILE|\.config\/aissh\/(codex|claude)\.json|\baissh["']?\s+mcp\b/
+
+test('unsupported modes do not generate connection instructions', () => {
+  assert.throws(() => clientGuide(site, 'unsupported'), RangeError)
+})
 
 test('the default is remote Codex, with a public endpoint and no local installation', () => {
   const g = clientGuide(site + '/')
@@ -30,15 +36,22 @@ test('a manual connection needs only a compatible client and a dedicated Bearer 
 })
 
 test('all guides expose separate copy actions and stop at missing authorization or confirmation', () => {
-  for (const mode of ['remote', 'local', 'cli', 'api']) {
-    for (const tool of ['codex', 'claude']) {
+  for (const mode of ['remote', 'cli', 'api']) {
+    for (const tool of mode === 'remote' ? ['codex', 'claude', 'manual'] : ['codex', 'claude']) {
       const g = clientGuide(site + '/?ignored=private#tasks/1', mode, tool)
       assert.doesNotMatch(JSON.stringify(g), /private|#tasks\/1/)
       assert.match(g.prompt, /未授权/)
       assert.match(g.prompt, /确认目标 ID/)
       assert.doesNotMatch(g.prompt, /read -rs|aissh" login/)
+      assert.doesNotMatch(g.prompt, retiredMCP)
+      assert.equal(g.prompt.includes(downloads), mode === 'cli')
+      if (mode !== 'cli') assert.doesNotMatch(JSON.stringify(g), /go install|\.local\/bin|releases\/latest/)
+      const register = mode === 'remote' && tool !== 'manual' ? [g.steps[0].command] : []
+      assert.deepEqual(g.steps.map(s => s.command).filter(cmd => cmd?.includes('mcp add')), register)
+      assert.deepEqual(g.prompt.split('\n').filter(line => line.includes('mcp add')), register)
       for (const s of g.steps) {
         assert.ok(s.title && s.hint)
+        assert.doesNotMatch([s.title, s.hint, s.command].join('\n'), retiredMCP)
         if (s.command) {
           assert.ok(s.label)
           assert.doesNotMatch(s.command, /[\r\n]/)
@@ -48,18 +61,9 @@ test('all guides expose separate copy actions and stop at missing authorization 
   }
 })
 
-test('local MCP forwards only its dedicated profile path, and CLI verifies with doctor', () => {
-  for (const tool of ['codex', 'claude']) {
-    const { steps: [install, login, add] } = clientGuide(site, 'local', tool)
-    const profile = `AISSH_PROFILE="$HOME/.config/aissh/${tool}.json"`
-    assert.ok(install.command.includes('install -m 755 ./aissh "$HOME/.local/bin/aissh"'))
-    assert.ok(clientGuide(site, 'local', tool).prompt.includes('https://github.com/cppla/aissh/releases/latest'))
-    assert.equal(login.command, `${profile} "$HOME/.local/bin/aissh" login '${site}'`)
-    assert.ok(add.command.includes(' aissh-local '))
-    assert.ok(add.command.endsWith(`--env ${profile} -- "$HOME/.local/bin/aissh" mcp`))
-    assert.doesNotMatch(add.command, /TOKEN|Bearer/)
-  }
+test('CLI installs the binary, logs in and verifies with doctor', () => {
   const { steps } = clientGuide(site, 'cli')
+  assert.ok(steps[0].command.includes('install -m 755 ./aissh "$HOME/.local/bin/aissh"'))
   assert.equal(steps[1].command, `"$HOME/.local/bin/aissh" login '${site}'`)
   assert.equal(steps[2].command, '"$HOME/.local/bin/aissh" doctor')
 })
@@ -91,12 +95,9 @@ for (const sh of ['/bin/bash', '/bin/zsh']) {
     }
     for (const tool of ['codex', 'claude']) {
       const [add, launch] = clientGuide(site, 'remote', tool).steps
-      const args = run(add.command)
-      assert.ok(args.includes('aissh-remote'))
-      const local = run(clientGuide(site, 'local', tool).steps[2].command)
-      assert.deepEqual(local.slice(-5), ['--env', `AISSH_PROFILE=/mock home/.config/aissh/${tool}.json`, '--', '/mock home/.local/bin/aissh', 'mcp'])
-      assert.ok(args.includes(site + '/mcp'))
-      assert.equal(args.at(-1), tool === 'claude' ? 'Authorization: Bearer ${AISSH_MCP_TOKEN}' : 'AISSH_MCP_TOKEN')
+      assert.deepEqual(run(add.command), tool === 'claude'
+        ? ['mcp', 'add', '--transport', 'http', 'aissh-remote', site + '/mcp', '--header', 'Authorization: Bearer ${AISSH_MCP_TOKEN}']
+        : ['mcp', 'add', 'aissh-remote', '--url', site + '/mcp', '--bearer-token-env-var', 'AISSH_MCP_TOKEN'])
       const start = run(launch.command)
       assert.ok(start.at(-1).includes('connected'))
       if (tool === 'codex') assert.equal(start.at(-2), 'shell_environment_policy.filters.AISSH_MCP_TOKEN="exclude"')

@@ -16,12 +16,13 @@ func TestAutomaticTaskSSHLoginKeepsSourceIP(t *testing.T) {
 	h.ID = "cloud"
 	s.cloud = &h
 	g := s.grant(h.ID, true)
-	for _, source := range []string{"CLI", "MCP"} {
+	// Only the internal MCP bridge can mark new events as MCP.
+	for _, tc := range []struct{ header, source string }{{"CLI", "CLI"}, {"MCP", "API"}} {
 		r := httptest.NewRequest(http.MethodPost, "http://localhost/api/tasks", bytes.NewReader(jsonBytes(TaskSpec{Target: h.ID, Command: "fixture"})))
 		r.Header.Set("Content-Type", "application/json")
 		r.RemoteAddr = "192.0.2.30:4321"
 		r.Header.Set("Authorization", "Bearer "+g.Token)
-		r.Header.Set("X-AiSSH-Client", source)
+		r.Header.Set("X-AiSSH-Client", tc.header)
 		w := httptest.NewRecorder()
 		s.handler.ServeHTTP(w, r)
 		var v Event
@@ -32,9 +33,9 @@ func TestAutomaticTaskSSHLoginKeepsSourceIP(t *testing.T) {
 		s.jobs.Wait()
 		var n int
 		must(t, s.db.QueryRow(`SELECT count(*) FROM events WHERE ip='192.0.2.30' AND owner=? AND source=?
- AND ((id=? AND kind='task') OR (parent=? AND kind='ssh'))`, g.ID, source, v.ID, v.ID).Scan(&n))
+ AND ((id=? AND kind='task') OR (parent=? AND kind='ssh'))`, g.ID, tc.source, v.ID, v.ID).Scan(&n))
 		if n != 2 {
-			t.Errorf("%s task and SSH login did not both retain the caller's IP", source)
+			t.Errorf("expected %s task and SSH login with the caller's IP for header %q", tc.source, tc.header)
 		}
 	}
 	if calls.Load() != 2 {

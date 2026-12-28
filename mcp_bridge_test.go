@@ -14,6 +14,12 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+func testMCPProfile(api http.Handler, token string) profile {
+	r := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", nil)
+	r.Header.Set("Authorization", "Bearer "+token)
+	return remoteMCPProfile(api, r, "http://localhost")
+}
+
 func bridgeSession(t *testing.T, server *mcp.Server) *mcp.ClientSession {
 	t.Helper()
 	left, right := mcp.NewInMemoryTransports()
@@ -39,19 +45,19 @@ func TestMCPBridgeTools(t *testing.T) {
 	outer.Header.Set("Authorization", "Bearer "+a.Token)
 	outer.RemoteAddr = "192.0.2.10:1234"
 	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != "[::1]:8022" || r.Header.Get("X-AiSSH-Client") != "MCP" || r.Header.Get("Content-Type") != "application/json" || len(r.Header) != 3 || r.Header.Get("Cookie") != "" || r.Header.Get("X-Real-IP") != "" {
+		if r.Host != "[::1]:8022" || r.Header.Get("X-AiSSH-Client") != "" || r.Header.Get("Content-Type") != "application/json" || len(r.Header) != 2 || r.Header.Get("Cookie") != "" || r.Header.Get("X-Real-IP") != "" {
 			t.Error("unexpected host or forwarded header")
 		}
 		s.handler.ServeHTTP(w, r)
 	})
 	// Reusing the outer request in this fixture must not change the first server.
 	t.Setenv("AISSH_TRUST_PROXY", "0")
-	first := remoteMCPServer(api, outer, origin)
+	first := remoteMCPProfile(api, outer, origin).mcpServer()
 	t.Setenv("AISSH_TRUST_PROXY", "1")
 	outer.Header.Set("X-Real-IP", "2001:db8::11")
 	outer.Header.Set("Authorization", "Bearer "+b.Token)
 	outer.RemoteAddr = "192.0.2.11:1234"
-	second := remoteMCPServer(api, outer, origin)
+	second := remoteMCPProfile(api, outer, origin).mcpServer()
 	outer.Header.Del("Authorization")
 	c, d := bridgeSession(t, first), bridgeSession(t, second)
 	tools, err := c.ListTools(t.Context(), nil)
@@ -110,17 +116,18 @@ func TestMCPBridgeTools(t *testing.T) {
 }
 
 func TestMCPBridgeContextAndRoutes(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
+	type toolKey struct{}
+	ctx, cancel := context.WithCancel(context.WithValue(t.Context(), toolKey{}, "fixture"))
 	defer cancel()
 	calls := 0
 	b := &mcpBridge{authorization: "Bearer ais_fixture", api: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		if r.Context() != ctx {
+		if r.Context().Done() != ctx.Done() || r.Context().Value(toolKey{}) != "fixture" || r.Context().Value(mcpRequestKey{}) != true {
 			t.Error("tool context lost")
 		}
 		cancel()
 	})}
-	p := profile{URL: "http://127.0.0.1:0", via: "MCP", bridge: b}
+	p := profile{URL: "http://127.0.0.1:0", bridge: b}
 	if err := p.request(ctx, "doctor", nil, &object{}); err == nil || calls != 0 {
 		t.Fatal("unexpected API route")
 	}
@@ -147,7 +154,7 @@ func TestMCPBridgeDisconnect(t *testing.T) {
 			t.Error("HTTP disconnect did not stop the API request")
 		}
 	})
-	client := bridgeSession(t, remoteMCPServer(api, req, "http://localhost"))
+	client := bridgeSession(t, remoteMCPProfile(api, req, "http://localhost").mcpServer())
 	for range 2 {
 		res, err := client.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_hosts", Arguments: object{}})
 		must(t, err)

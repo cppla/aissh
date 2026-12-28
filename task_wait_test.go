@@ -30,7 +30,7 @@ func TestCommandWaitAndRetry(t *testing.T) {
 	api := httptest.NewServer(s.handler)
 	defer api.Close()
 	defer unblock()
-	p := profile{URL: api.URL, Token: s.grant(h.ID, true).Token, via: "CLI"}
+	p := profile{URL: api.URL, Token: s.grant(h.ID, true).Token}
 	spec := TaskSpec{Target: h.ID, Command: "slow", RequestID: "one"}
 	var slow taskPage
 	var runErr error
@@ -93,7 +93,7 @@ func TestWaitingCommandRetainsServerOwnership(t *testing.T) {
 			defer api.Close()
 			defer unblock()
 			g := s.grant(h.ID, true)
-			p := profile{URL: api.URL, Token: g.Token, via: "MCP"}
+			p := profile{URL: api.URL, Token: g.Token}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			spec := TaskSpec{Target: h.ID, Command: "fixture", RequestID: "original"}

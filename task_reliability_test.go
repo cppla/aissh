@@ -57,9 +57,7 @@ func TestConcurrentCancelRetries(t *testing.T) {
 	var v Event
 	must(t, json.Unmarshal(s.call("POST", "tasks", TaskSpec{Target: "cloud", Command: "pwd"}, g.Token, 200), &v))
 	path := fmt.Sprintf("tasks/%d/cancel", v.ID)
-	p := cliServer(t, s.handler.ServeHTTP)
-	p.Token = g.Token
-	p.via = "MCP"
+	p := testMCPProfile(s.handler, g.Token)
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	for range 8 {

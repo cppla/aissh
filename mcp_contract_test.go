@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,16 +16,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// Speak MCP over stdio to the real command entry point. The child has only a
-// temporary server and grant in its environment, independent of local logins.
 func TestMCPContract(t *testing.T) {
-	if os.Getenv("AISSH_TEST_MCP_CHILD") == "1" {
-		if err := command([]string{"mcp"}); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		os.Exit(0) // Keep the test runner's PASS line off the JSON-RPC stream.
-	}
 	s, _ := workspaceServer(t)
 	space := s.space("Codex", 60)
 	cloud, logins := sshFixture(t)
@@ -37,26 +26,42 @@ func TestMCPContract(t *testing.T) {
 	must(t, json.Unmarshal(s.call("POST", "tokens", object{
 		"name": "MCP test", "days": 1, "hosts": []string{cloud.ID, space.ID},
 	}, "", 200), &g))
+	// Interrupt the API reply after the write succeeds, keeping the outer
+	// MCP transport intact so the client can read the recovery instructions.
 	var loseNext atomic.Bool
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "POST" && loseNext.Swap(false) {
-			s.handler.ServeHTTP(httptest.NewRecorder(), r)
-			// A successful HTTP status with an interrupted JSON response.
+	wrappedAPI := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && loseNext.Swap(false) {
+			rec := httptest.NewRecorder()
+			s.handler.ServeHTTP(rec, r)
+			if rec.Code != http.StatusOK {
+				t.Errorf("expected successful %s before dropping reply, got HTTP %d", r.URL.Path, rec.Code)
+			}
 			fmt.Fprint(w, `{"id":`)
 			return
 		}
 		s.handler.ServeHTTP(w, r)
-	}))
+	})
+	handler := s.mcpHandler(wrappedAPI)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
+		if s.authorizeMCP(w, r, "http://"+r.Host) {
+			handler.ServeHTTP(mcpResponseWriter{w}, r)
+		}
+	})
+	api := httptest.NewServer(mux)
 	defer api.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	transport := remoteMCPTransport(func(r *http.Request) (*http.Response, error) {
+		r = r.Clone(r.Context())
+		r.Header.Set("Authorization", "Bearer "+g.Token)
+		return api.Client().Transport.RoundTrip(r)
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	exe, err := os.Executable()
-	must(t, err)
-	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestMCPContract$")
-	cmd.Env = []string{"AISSH_TEST_MCP_CHILD=1", "GOMAXPROCS=2", "AISSH_URL=" + api.URL, "AISSH_TOKEN=" + g.Token}
-	cmd.Stderr = os.Stderr
 	client := mcp.NewClient(&mcp.Implementation{Name: "contract-test", Version: "1"}, nil)
-	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint: api.URL + "/mcp", HTTPClient: &http.Client{Transport: transport},
+		DisableStandaloneSSE: true, MaxRetries: -1,
+	}, nil)
 	must(t, err)
 	defer func() { must(t, session.Close()) }()
 
@@ -150,6 +155,11 @@ func TestMCPContract(t *testing.T) {
 	if !strings.Contains(msg, fmt.Sprintf(`get_task({"id":%d})`, pending.ID)) {
 		t.Fatalf("missing cancellation recovery instructions: %s", msg)
 	}
+	var observed Event
+	call("get_task", object{"id": pending.ID}, &observed)
+	if observed.ID != pending.ID || observed.State != "canceled" || observed.ReviewURL != "" {
+		t.Fatal("cancellation was not visible before retry")
+	}
 	call("cancel_task", object{"id": pending.ID}, &canceled)
 	if canceled.ID != pending.ID || canceled.State != "canceled" || canceled.ReviewURL != "" {
 		t.Fatalf("unexpected cancellation: %+v", canceled)
@@ -159,13 +169,14 @@ func TestMCPContract(t *testing.T) {
 	args = object{"target": cloud.ID, "command": "fixture"}
 	hint := call("run_command", args, nil)
 	var key string
-	must(t, s.db.QueryRow("SELECT nonce FROM events WHERE target=? AND kind='task'", cloud.ID).Scan(&key))
+	var acceptedID int64
+	must(t, s.db.QueryRow("SELECT id, nonce FROM events WHERE target=? AND kind='task'", cloud.ID).Scan(&acceptedID, &key))
 	if key == "" || !strings.Contains(hint, "request_id="+strconv.Quote(key)) || !strings.Contains(hint, "list_tasks") {
 		t.Fatalf("missing MCP recovery instructions: %q", hint)
 	}
 	args["request_id"] = key
 	call("run_command", args, &job)
-	if job.State != "pending" || job.Timeout != 900 || logins.Load() != 0 {
+	if job.ID != acceptedID || job.State != "pending" || job.Timeout != 900 || logins.Load() != 0 {
 		t.Fatalf("expected approval before execution: %+v", job)
 	}
 	s.call("POST", "tasks/"+strconv.FormatInt(job.ID, 10)+"/approve", object{}, "", 200)

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"net/http/httptest"
 	"sync"
 	"testing"
 )
@@ -12,14 +11,14 @@ func TestConcurrentTaskRetriesByToken(t *testing.T) {
 	host, logins := sshFixture(t)
 	host.ID = "cloud"
 	s.cloud = &host
-	api := httptest.NewServer(s.handler)
-	defer api.Close()
 
 	// Even agents with identical names, commands and request IDs are independent.
 	commands := []string{"pwd", "date", "pwd"}
 	agents := make([]profile, len(commands))
+	tokens := make([]string, len(agents))
 	for i := range agents {
-		agents[i] = profile{URL: api.URL, Token: s.grant("cloud", true).Token, via: "MCP"}
+		tokens[i] = s.grant("cloud", true).Token
+		agents[i] = testMCPProfile(s.handler, tokens[i])
 	}
 	specFor := func(i int) TaskSpec {
 		return TaskSpec{Target: "cloud", Command: commands[i], RequestID: "step-1"}
@@ -70,7 +69,7 @@ func TestConcurrentTaskRetriesByToken(t *testing.T) {
 		}
 		changed := specFor(i)
 		changed.Timeout = 30
-		s.call("POST", "tasks", changed, agent.Token, 409)
+		s.call("POST", "tasks", changed, tokens[i], 409)
 	}
 	s.jobs.Wait()
 	var count int

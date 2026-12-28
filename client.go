@@ -24,7 +24,6 @@ import (
 type profile struct {
 	URL    string `json:"url"`
 	Token  string `json:"token"`
-	via    string
 	bridge *mcpBridge
 }
 
@@ -47,7 +46,6 @@ func usage() {
   aissh task [-tail 行数 [-before offset]] ID
                                            查看状态、退出码与输出，offset 取自上次 -tail
   aissh cancel ID                          取消自己的任务，用 aissh task ID 确认结果
-  aissh mcp                                启动本地 MCP stdio 适配器
 
 使用 AISSH_PROFILE 指定配置文件，或同时设置 AISSH_URL 与 AISSH_TOKEN。
 `)
@@ -73,6 +71,7 @@ func (p profile) send(req *http.Request) (*http.Response, error) {
 	if p.bridge != nil {
 		return p.bridge.call(req)
 	}
+	req.Header.Set("X-AiSSH-Client", "CLI")
 	req.Header.Set("Authorization", "Bearer "+p.Token)
 	client := http.Client{Timeout: 30 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 	return client.Do(req)
@@ -89,7 +88,6 @@ func (p profile) request(ctx context.Context, path string, in, out any) error {
 	if e != nil {
 		return e
 	}
-	req.Header.Set("X-AiSSH-Client", p.via)
 	req.Header.Set("Content-Type", "application/json")
 	resp, e := p.send(req)
 	if e != nil {
@@ -169,11 +167,11 @@ func (p profile) run(ctx context.Context, input TaskSpec) (taskPage, error) {
 	// The server may already have executed the command. Never replay it
 	// automatically or echo an arbitrary caller-provided key.
 	list, key := "aissh tasks", "-key"
-	if p.via == "MCP" {
+	if p.bridge != nil {
 		list, key = "list_tasks", "request_id"
 	}
 	if generated {
-		if p.via == "MCP" {
+		if p.bridge != nil {
 			key += "=" + strconv.Quote(input.RequestID)
 		} else {
 			key += " " + input.RequestID
@@ -221,7 +219,7 @@ func (p profile) task(ctx context.Context, id int64, cancel bool) (Event, error)
 		return Event{}, err
 	}
 	check := fmt.Sprintf("aissh task %d", id)
-	if p.via == "MCP" {
+	if p.bridge != nil {
 		check = fmt.Sprintf("get_task({\"id\":%d})", id)
 	}
 	return Event{}, fmt.Errorf("无法确认任务 #%d 的取消结果（%w）。请用 %s 核对状态", id, err, check)
@@ -238,7 +236,7 @@ func profilePath() (string, error) {
 	return filepath.Join(home, ".config", "aissh", "profile.json"), nil
 }
 func login(url string) error {
-	p := profile{URL: strings.TrimRight(url, "/"), via: "CLI"}
+	p := profile{URL: strings.TrimRight(url, "/")}
 	if err := validateProfileURL(p.URL); err != nil {
 		return err
 	}
@@ -269,7 +267,7 @@ func login(url string) error {
 	return nil
 }
 func loadProfile() (profile, error) {
-	p := profile{URL: os.Getenv("AISSH_URL"), Token: os.Getenv("AISSH_TOKEN"), via: "CLI"}
+	p := profile{URL: os.Getenv("AISSH_URL"), Token: os.Getenv("AISSH_TOKEN")}
 	if p.URL == "" && p.Token == "" {
 		path, e := profilePath()
 		if e != nil {
@@ -370,10 +368,6 @@ func command(args []string) error {
 		if flags.NArg() != 0 {
 			return fmt.Errorf("请用 aissh %s -q 关键词 搜索", args[0])
 		}
-	case "mcp":
-		if len(args) != 1 {
-			return errors.New("用法: aissh mcp")
-		}
 	case "task", "cancel":
 		argv := args[1:]
 		if args[0] == "task" {
@@ -459,9 +453,6 @@ func command(args []string) error {
 		} else {
 			out, e = p.task(ctx, taskID, args[0] == "cancel")
 		}
-	case "mcp":
-		p.via = "MCP"
-		return p.mcp(ctx)
 	}
 	if e != nil {
 		return e

@@ -1,8 +1,8 @@
 # AiSSH
 
-自托管的个人 Web SSH 工作台。浏览器里连接多台主机，按项目创建持久或临时 CloudShell。Codex、Claude Code 可通过[远程 MCP](#远程-mcp-接入) 直接提交后台任务，无需安装 AiSSH 客户端。你可以在网页审批、查看结果，按主机回顾人工操作和令牌调用，回放会话或复用命令。
+自托管的个人 Web SSH 工作台。浏览器里连接多台主机，按项目创建持久或临时 CloudShell。Codex、Claude Code 可通过[远程 MCP](#远程-mcp-接入)直接提交后台任务，无需安装 AiSSH 客户端。你可以在网页审批、查看结果，按主机回顾人工操作和令牌调用，回放会话或复用命令。
 
-[远程 MCP 免安装接入](docs/ACCESS.md) · [下载命令行客户端](https://github.com/cppla/aissh/releases/latest) · [macOS 和 Linux 安装指南](docs/INSTALL.md) · [HTTP API](docs/API.md)
+[远程 MCP 免安装接入](docs/ACCESS.md) · [CLI 用法](docs/ACCESS.md#命令行) · [HTTP API](docs/API.md) · [下载 CLI](https://github.com/cppla/aissh/releases/latest) · [macOS 和 Linux 安装指南](docs/INSTALL.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/workspace-dark.png">
@@ -78,7 +78,7 @@ docker run -d \
 ### 管理员登录
 
 - `USER` 和 `PASSWORD` 仅用于单容器首次初始化。账号区分大小写，允许 1 至 64 个字母、数字或下划线，首字符后还可使用 `.`、`-` 和 `@`。密码至少 **12 个字符**，最多 256 字节，不能全为空白或包含回车、换行。首次部署只传一个变量或传入无效值都会阻止启动。
-- `root` 是示例 Web 管理员名称。CloudShell 仍以普通用户运行，CLI 和 MCP 仍需单独授权的令牌。管理员密码按 Argon2id 加盐存储。
+- `root` 是示例 Web 管理员名称。CloudShell 仍以普通用户运行。通过远程 MCP、CLI 或 HTTP API 提交 AI 任务需要单独授权的令牌。管理员密码按 Argon2id 加盐存储。
 - **已有账号优先**。在网页修改密码后，重启或重建会沿用数据库中的账号和密码。首次登录后即可在下次重建时移除这两项环境变量。已完成旧版初始化的实例继续使用原密码登录。
 - 命令行中的密码可能留在终端历史里。[Docker 会把环境变量保留在容器配置中](https://docs.docker.com/engine/cli/proxy/#configure-the-docker-client)。不想在 Docker 配置中保存密码时，首次部署同时省略 `USER` 和 `PASSWORD`，执行 `docker exec aissh aissh setup-code` 获取一次性初始化码，再去网页设置密码。两种方式都没有默认密码或公开注册。
 - 未使用的完整初始化码在重启后仍有效。首次写入中断导致文件为空或不完整时，重启后重新执行 `docker exec aissh aissh setup-code` 获取新码。管理员已创建后，重启不会重置密码。
@@ -236,25 +236,23 @@ top -bn1
 
 **授权某个空间意味着可以读写该空间的全部工作文件。** 不要把生产密钥、管理员令牌或其他人的数据放入工作空间。如需每个工作空间使用独立容器和 cgroup，可选用 [Compose 部署](deploy/COMPOSE.md#权限和隔离范围)。
 
-<a name="cli-与-mcp"></a>
-
 ### 远程 MCP 接入
 
-已部署 AiSSH 后，推荐让 Codex 或 Claude Code 直连 **`https://ssh.example.com:8444/mcp`**。把域名和端口换成自己的工作台地址。客户端无需安装 `aissh`，也无需再开一个端口。每次请求均使用 Bearer 鉴权，无需 OAuth 或网页登录凭据。
+Codex 和 Claude Code 通过 Streamable HTTP 直连工作台的 **`/mcp`**，例如 `https://ssh.example.com:8444/mcp`。请换成自己的域名和端口。每次请求使用 Bearer 令牌鉴权，无需额外开放端口。
 
 1. 在网页「AI 接入」为每个客户端创建一次专属令牌。只选需要的目标，保留「逐条审批」。已有妥善保存且仍有效的专属令牌可继续使用。
-2. [先检查服务名](docs/ACCESS.md#注册远程服务)，远程用 `aissh-remote`，避免覆盖旧版的本地 `aissh`。按 [Codex](docs/ACCESS.md#codex)、[Claude Code](docs/ACCESS.md#claude-code) 或[图形客户端](docs/ACCESS.md#注册远程服务)配置 Streamable HTTP。Codex 和 Claude Code 只配置变量名 `AISSH_MCP_TOKEN`，令牌在本机终端隐藏输入。
-3. 先让 AI 调用 `list_hosts` 检查授权。确认目标后再提交命令。遇到 `pending`，在网页核对完整命令并批准，随后按原任务号查结果。
+2. 按 [Codex](docs/ACCESS.md#codex)、[Claude Code](docs/ACCESS.md#claude-code) 或[图形客户端](docs/ACCESS.md#注册远程服务)的说明配置 `aissh-remote`。命令行注册时只填变量名 `AISSH_MCP_TOKEN`，在[启动客户端](docs/ACCESS.md#在终端启动客户端)时隐藏输入令牌。
+3. 先让 AI 调用 `list_hosts` 核对目标和 ID。确认目标和命令后再提交。遇到 `pending`，在网页核对完整命令并决定是否批准，随后按原任务号查结果。
 
 > 网页「复制给 AI」会生成当前客户端的接入说明，不含令牌。连接成功后可以对 AI 说「用 AiSSH 列出我能访问的目标和 ID，先不要执行命令。」
 
-[给 AI 的简短说明](docs/ACCESS.md#给-ai-的简短说明) · [五个 MCP 工具](docs/ACCESS.md#五个-mcp-工具) · [命令行](docs/ACCESS.md#命令行) · [本地 stdio MCP](docs/ACCESS.md#本地-stdio-mcp) · [HTTP API](docs/API.md) · [反向代理和排错](docs/ACCESS.md#反向代理和排错)
+[给 AI 的简短说明](docs/ACCESS.md#给-ai-的简短说明) · [五个 MCP 工具](docs/ACCESS.md#五个-mcp-工具) · [反向代理和排错](docs/ACCESS.md#反向代理和排错)
 
 ## 审计和限制
 
 操作历史按目标 ID 关联。主机改名后仍能查到旧记录，同名重建的主机或空间有独立的历史。移除后，在「审计」搜索原名称或目标 ID，打开一条旧记录，再点「操作历史」。页面直接查询原有 `events` 表，只新增目标索引，不重复存储事件。
 
-1. 后台命令提交时先记账，记录发起人、令牌 ID、来源、时间、目标账号、状态和退出码。CLI 和本地 MCP 的来源标记由适配器申报，身份授权以服务端校验的令牌为准。「AI 令牌」表示请求通过令牌提交。令牌 ID 可区分同名令牌，无法据此确认实际执行者。
+1. 后台命令提交时先记账，记录发起人、令牌 ID、来源、时间、目标账号、状态和退出码。服务端将经 `/mcp` 提交的任务标记为 `MCP`。使用令牌调用 HTTP API 时，默认来源为 `API`，`CLI` 标记由命令行客户端申报。「AI 令牌」表示使用令牌提交，权限以服务端核验的令牌为准。令牌 ID 可区分同名令牌，但来源和令牌 ID 都不能证明实际操作者的身份。
 2. 记录网页登录成功和失败、退出、SSH 登录、主机变更、CloudShell 生命周期、令牌和审批操作。Web 终端捕获输出用于回放，不记录原始按键。Bash 4.4+ 在 `base64`、`tr` 和命令钩子可用时另记命令行和返回码，终端底栏会标明是否启用。如果启动时关闭了历史记录或 `promptvars`、设置了 `HISTSIZE=0`，或提示符变量只读，终端仅保留输出回放。其他 Shell 以会话输出为准。回放压缩空闲时间，在当前窗口宽度下呈现。
 3. **录屏和客户端命令记录不能保证主机级全覆盖**。脚本内部、交互程序、嵌套会话、被修改的 shell 钩子、绕开 AiSSH 的访问都可能无法逐条还原。服务器管理员也可修改数据库。需要合规审计时，应配合目标机审计和受保护的异地存档。
 4. 后台任务命令最长 16 KiB，按处理后的 UTF-8 字节数计算输出大小。超过 1 MiB 时保留开头和结尾各至多 512 KiB，另加省略标记。单个交互会话回放保留前 8 MiB。Bash 交互命令超过 256 KiB 时，命令记录会标明原文已省略，仍保留状态和收到的退出码。不会自动清理历史，请监控磁盘容量。命令摘要和任务输出做常见敏感字段遮盖，覆盖有限。执行时回显的令牌、文件内容和其他敏感数据可能留在回放里。尽量使用不回显的密钥输入方式。
@@ -269,7 +267,7 @@ top -bn1
 
 ## 开发与验证
 
-在干净的源码目录可用 `python3 deploy/release-cli.py v1.2.0 dist/cli-v1.2.0` 生成五个命令行压缩包和 `SHA256SUMS`。需要 Python 3.9+ 和项目对应的 Go 工具链。输出目录应为空，版本号需与 `doctor.go` 一致。
+在干净的源码目录可用 `python3 deploy/release-cli.py v2.0.0 dist/cli-v2.0.0` 生成五个命令行压缩包和 `SHA256SUMS`。需要 Python 3.9+ 和项目对应的 Go 工具链。输出目录应为空，版本号需与 `doctor.go` 一致。
 
 ```sh
 go test -race ./...

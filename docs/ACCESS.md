@@ -1,8 +1,8 @@
 # 把 AiSSH 接入 Codex 或 Claude Code
 
-已部署[工作台](../README.md#快速开始)后，优先使用**远程 MCP**。把示例 `https://ssh.example.com:8444` 换成自己的 HTTPS 工作台地址，保留外部端口。远程 MCP 使用同一入口的 `/mcp`，无需安装 `aissh` 或启动本地服务。
+[部署工作台](../README.md#快速开始)后，Codex 和 Claude Code 可通过远程 MCP 直连，无需安装 AiSSH 命令行工具。将 `https://ssh.example.com:8444/mcp` 中的域名和端口换成自己的工作台域名和外部端口，保留末尾的 `/mcp`。
 
-[Codex](#codex) · [Claude Code](#claude-code) · [给 AI 的简短说明](#给-ai-的简短说明) · [命令行](#命令行) · [本地 stdio MCP](#本地-stdio-mcp) · [HTTP API](API.md) · [排错](#反向代理和排错)
+[Codex](#codex) · [Claude Code](#claude-code) · [图形客户端](#注册远程服务) · [给 AI 的简短说明](#给-ai-的简短说明) · [命令行](#命令行) · [HTTP API](API.md) · [排错](#反向代理和排错)
 
 ## 准备令牌
 
@@ -12,7 +12,7 @@
 
 ## 注册远程服务
 
-先在客户端的 MCP 服务列表检查同名配置。示例用 `aissh-remote`，避免覆盖旧版的本地 `aissh`。已有 `aissh-remote` 时先核对地址，确认是同一工作台后只更新原配置，无需重新注册。其他工作台请另取名称。
+以下示例使用服务名 `aissh-remote`。连接多个工作台时，为每个工作台分别设置服务名和令牌变量，注册前核对地址。
 
 **图形客户端**　选择 Streamable HTTP，名称填 `aissh-remote`，URL 填 `https://ssh.example.com:8444/mcp`，专用 Bearer Token 栏只填令牌本身。选择仅本次会话使用或由系统凭据库保管。
 
@@ -32,7 +32,7 @@ url = "https://ssh.example.com:8444/mcp"
 bearer_token_env_var = "AISSH_MCP_TOKEN"
 ```
 
-建议在同一文件中让 Codex 启动的 shell 排除该变量。已有 `filters` 时合并规则。如果同一层已用旧版 `exclude` 或 `include_only`，请沿用原写法，避免与 `filters` 混用。详见 [Codex MCP 配置](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)和 [shell 环境策略](https://learn.chatgpt.com/docs/config-file/config-advanced)。
+建议在同一文件中配置以下规则，防止 Codex 启动的 shell 继承令牌。已有 `filters` 时只需合并规则，避免与 `exclude` 或 `include_only` 混用。详见 [Codex MCP 配置](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)和 [shell 环境策略](https://learn.chatgpt.com/docs/config-file/config-advanced)。
 
 ```toml
 [shell_environment_policy.filters]
@@ -83,14 +83,21 @@ with_aissh_mcp() (
 )
 ```
 
-按需选择一行执行，在隐藏输入提示处粘贴该客户端的专属令牌并回车。已有密码管理器向客户端进程注入 `AISSH_MCP_TOKEN` 时，可直接启动客户端。
+按客户端选择下方一条命令执行，在隐藏输入提示处粘贴专属令牌并回车。若密码管理器已向客户端进程提供 `AISSH_MCP_TOKEN`，可直接启动客户端。
+
+**Codex**
 
 ```sh
 with_aissh_mcp codex -c 'shell_environment_policy.filters.AISSH_MCP_TOKEN="exclude"'
+```
+
+**Claude Code**
+
+```sh
 with_aissh_mcp claude
 ```
 
-在客户端用 `/mcp` 查看 `aissh-remote` 的连接，再让 AI 只调用 `list_hosts`。更换令牌后重新启动客户端。只在可信环境中运行客户端，避免打印环境变量或记录请求头。
+启动后，在客户端输入 `/mcp` 查看 `aissh-remote` 的连接状态，再让 AI 只调用 `list_hosts`。更换令牌后重新启动客户端。只在可信环境中运行客户端，避免打印环境变量或记录请求头。
 
 **子进程权限**　上面的 Codex 启动命令为本次运行设置变量过滤规则。Claude Code 启动的子进程可能继承令牌。环境支持时可用 `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 with_aissh_mcp claude` 开启[子进程凭据过滤](https://code.claude.com/docs/en/env-vars#what-the-subprocess-environment-scrub-removes)。在 Linux 上需满足客户端的隔离要求，包括 bubblewrap。过滤依赖变量名或值，无法保证移除所有凭据，也可能影响其他工具。
 
@@ -104,7 +111,7 @@ with_aissh_mcp claude
 
 ## 五个 MCP 工具
 
-远程 MCP 和本地 stdio MCP 共用相同的工具、授权范围、审批和[审计记录](../README.md#审计和限制)。令牌只能查看自己提交且目标仍在授权范围内的任务。
+远程 MCP 遵循工作台的授权、审批和[审计规则](../README.md#审计和限制)。使用令牌只能查看由该令牌提交、目标仍在授权范围内的任务。
 
 | 工具 | 参数和结果 |
 | --- | --- |
@@ -122,26 +129,33 @@ with_aissh_mcp claude
 
 ## 命令行
 
-只在需要 CLI 或本地 stdio MCP 的设备安装。[下载适合本机的 macOS 或 Linux 安装包](https://github.com/cppla/aissh/releases/latest)，按[安装指南](INSTALL.md)核对 SHA-256 并安装到 `~/.local/bin/aissh`。使用安装包无需 Go。安装完成后跳到下方的登录步骤。
+在终端使用 CLI 时，可[下载 macOS 或 Linux 安装包](https://github.com/cppla/aissh/releases/latest)，按[安装指南](INSTALL.md)校验并安装到 `~/.local/bin/aissh`，无需 Go。
 
-如需从源码安装，可用 Go 1.26 或更高版本执行以下命令。
+也可使用 Go 1.26 或更高版本从源码安装。
 
 ```sh
 GOBIN="$HOME/.local/bin" go install github.com/cppla/aissh@latest
 "$HOME/.local/bin/aissh" version
 ```
 
-也可在仓库根目录执行 `go build -trimpath -o "$HOME/.local/bin/aissh" .` 构建当前源码。登录使用工作台根地址，省略 `/mcp` 和 `/api`。首次登录在隐藏提示处输入令牌，已有有效配置时直接运行 `doctor`。
+需要构建当前检出的版本时，在仓库根目录执行 `go build -trimpath -o "$HOME/.local/bin/aissh" .`。
+
+首次登录使用工作台根地址，省略 `/mcp` 和 `/api`。单独执行下方命令，在隐藏提示处输入 CLI 专用令牌。已有有效配置可跳过登录。
 
 ```sh
 "$HOME/.local/bin/aissh" login https://ssh.example.com:8444
+```
+
+核对连接和授权目标。
+
+```sh
 "$HOME/.local/bin/aissh" doctor
 "$HOME/.local/bin/aissh" hosts
 ```
 
 **本地文件含明文令牌。** `login` 验证成功后把地址和令牌写入 `~/.config/aissh/profile.json`。新建目录权限为 `0700`，文件为 `0600`，对组或其他用户开放的配置文件会被拒绝。不要同步、提交或分享文件。同一系统账号运行的其他程序仍可能读取它。使用 `AISSH_PROFILE` 可指定独立文件。若不希望保存明文，可跳过 `login`，由密码管理器向进程同时提供 `AISSH_URL` 和 `AISSH_TOKEN`。这两个变量优先于文件，不能只设置其中一个。
 
-`doctor` 检查版本、授权目标数、审批方式和有效期，不连接 SSH 或提交命令。旧服务端会回退到读取目标列表，可能更新令牌的上次使用时间。升级本地工具后，重启使用它的 stdio 客户端。
+`doctor` 只读检查版本、授权目标数、审批方式和有效期，不连接 SSH 或提交命令。
 
 下面以已授权的默认空间和任务 `123` 为例。按需逐条运行，替换为自己的目标和编号。命令行也支持唯一的完整目标名和中文状态。
 
@@ -157,29 +171,9 @@ GOBIN="$HOME/.local/bin" go install github.com/cppla/aissh@latest
 
 `run` 可加 `-no-wait`。`-key` 对应 `request_id`。未指定时，如客户端提示提交结果不明，请记下提示里的自动生成值。`task 123` 返回全部已保存输出，`task -tail 50 -before 4096 123` 中的 `4096` 换成上页的 `offset`。确需取消时执行 `"$HOME/.local/bin/aissh" cancel 123`，随后查原任务。
 
-## 本地 stdio MCP
-
-适用于只支持 stdio 的客户端或尚未提供 `/mcp` 的旧工作台。先[安装命令行](#命令行)。选择对应的一组命令，登录与注册时指向同一份专属配置。MCP 配置只保存程序和配置文件路径。已有有效文件时跳过登录。使用文件前确保当前环境未设置 `AISSH_URL` 和 `AISSH_TOKEN`。
-
-**Codex**
-
-```sh
-AISSH_PROFILE="$HOME/.config/aissh/codex.json" "$HOME/.local/bin/aissh" login https://ssh.example.com:8444
-codex mcp add aissh-local --env AISSH_PROFILE="$HOME/.config/aissh/codex.json" -- "$HOME/.local/bin/aissh" mcp
-```
-
-**Claude Code**
-
-```sh
-AISSH_PROFILE="$HOME/.config/aissh/claude.json" "$HOME/.local/bin/aissh" login https://ssh.example.com:8444
-claude mcp add --env AISSH_PROFILE="$HOME/.config/aissh/claude.json" --transport stdio aissh-local -- "$HOME/.local/bin/aissh" mcp
-```
-
-同一客户端连接同一工作台时只启用一种接入方式，避免看到两套同名工具。不要让两个客户端轮流覆盖同一个默认配置文件。
-
 ## 反向代理和排错
 
 - [单容器](../README.md#快速开始)自带 HTTPS。使用 [Compose 反向代理](../deploy/COMPOSE.md#https-部署) 时，在可信代理终止 TLS，`AISSH_ORIGIN` 填外部 HTTPS 地址和端口，不带路径。把 `/mcp` 与 `/api/` 原路径转发给同一工作台，保留外部 `Host` 和非默认端口、`Authorization`、`Content-Type`、`Accept` 和 MCP 协议头。请求若有 `Origin`，应原样转发并与工作台同源。不要把令牌写入代理日志。
-- **401**　检查客户端是否拿到对应的环境变量，代理是否转发 Bearer 头，令牌是否过期或已撤销。远程 MCP 读取 `AISSH_MCP_TOKEN`，CLI 和本地适配器使用独立配置或 `AISSH_URL` 与 `AISSH_TOKEN`。
+- **401**　核对令牌有效期、撤销状态和代理转发的 Bearer 头。远程 MCP 使用客户端的令牌栏或 `AISSH_MCP_TOKEN`，CLI 使用配置文件或成对的 `AISSH_URL` 和 `AISSH_TOKEN`。
 - **403**　核对目标授权、外部域名、端口、`Host`、`Origin` 和 `AISSH_ORIGIN`。证书错误请检查证书链、域名和有效期，保留证书校验。
-- **连接失败或未发现工具**　确认服务已升级，地址以 `/mcp` 结尾，客户端支持 Streamable HTTP。可用 [`GET /api/doctor`](API.md#最小请求) 核对令牌和服务版本。直接用浏览器打开 `/mcp` 无法验证工具调用。
+- **连接失败或未发现工具**　确认客户端支持 Streamable HTTP，服务地址以 `/mcp` 结尾且不带查询参数。可用 [`GET /api/doctor`](API.md#最小请求) 核对令牌和服务版本。直接用浏览器打开 `/mcp` 无法验证工具调用。

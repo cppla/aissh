@@ -256,8 +256,10 @@ func (a *App) authenticate(r *http.Request) (Actor, error) {
 		}
 		u.IP = remote(r)
 		u.Source = "API"
-		if src := r.Header.Get("X-AiSSH-Client"); src == "CLI" || src == "MCP" {
-			u.Source = src
+		if r.Context().Value(mcpRequestKey{}) == true {
+			u.Source = "MCP"
+		} else if r.Header.Get("X-AiSSH-Client") == "CLI" {
+			u.Source = "CLI"
 		}
 		if _, err = a.db.ExecContext(r.Context(), "UPDATE tokens SET used=? WHERE id=? AND used<?", now(), u.ID, now()-30000); err != nil {
 			return Actor{}, err

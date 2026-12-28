@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func cliServer(t *testing.T, h http.HandlerFunc) profile {
@@ -26,6 +28,26 @@ func cliServer(t *testing.T, h http.HandlerFunc) profile {
 		t.Fatal(err)
 	}
 	return p
+}
+
+func TestCLINoLocalMCP(t *testing.T) {
+	// A directory instead of a profile makes accidental configuration loading visible.
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for _, args := range []string{"--help", "mcp", "mcp --help"} {
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestNativeCommandArgs$")
+		cmd.Env = []string{"GOMAXPROCS=2", "AISSH_TEST_NATIVE_CMD=" + args, "AISSH_PROFILE=" + dir}
+		data, err := cmd.CombinedOutput()
+		out := strings.TrimSpace(string(data))
+		if args == "--help" {
+			if err != nil || !strings.Contains(out, "aissh hosts") || strings.Contains(out, "aissh mcp") || strings.Contains(out, "stdio") {
+				t.Error("expected CLI help without a local MCP command")
+			}
+		} else if err == nil || out != "未知命令，请查看 aissh help" {
+			t.Errorf("%q should be rejected before loading a profile, got %q, %v", args, out, err)
+		}
+	}
 }
 
 func TestCLIRejectsInvalidArgumentsBeforeRequest(t *testing.T) {
@@ -119,8 +141,7 @@ func TestLostTaskResponseCanBeRetriedOnce(t *testing.T) {
 
 func TestTaskSubmissionResponseValidation(t *testing.T) {
 	for _, body := range []string{"", "null", "{}", `{"id":0}`, `{"id":1,"kind":"task","state":"pending","target":"other"}`} {
-		p := cliServer(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, body) })
-		p.via = "MCP"
+		p := testMCPProfile(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, body) }), "ais_test")
 		spec := TaskSpec{Target: "cloud", Command: "pwd"}
 		if v, err := p.run(t.Context(), spec); err == nil || !strings.Contains(err.Error(), "list_tasks") ||
 			!strings.Contains(err.Error(), "request_id=") || v.ID != 0 {
@@ -157,7 +178,7 @@ func TestCLIProfileSources(t *testing.T) {
 		t.Error("missing HOME picked up a profile from the current directory")
 	}
 	t.Setenv("AISSH_PROFILE", path)
-	if p, err := loadProfile(); err != nil || p.Token != "ais_file" || p.via != "CLI" {
+	if p, err := loadProfile(); err != nil || p.Token != "ais_file" || p.bridge != nil {
 		t.Errorf("explicit profile failed: %v", err)
 	}
 	t.Setenv("AISSH_URL", "/")

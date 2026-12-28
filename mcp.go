@@ -183,10 +183,6 @@ func (p profile) readOutput(ctx context.Context, in outputQuery) (taskPage, erro
 	return page, nil
 }
 
-func (p profile) mcp(ctx context.Context) error {
-	return p.mcpServer().Run(ctx, &mcp.StdioTransport{})
-}
-
 // The five tool schemas are static. Servers and their credentials are not shared.
 var mcpToolSchemas = mcp.NewSchemaCache()
 

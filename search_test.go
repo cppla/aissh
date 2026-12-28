@@ -125,14 +125,14 @@ func TestAgentTaskSearchBeforePaging(t *testing.T) {
 	must(t, err)
 	must(t, tx.Commit())
 	var calls atomic.Int32
-	p := cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		if r.Method != "GET" {
 			t.Error("unexpected mutation")
 		}
 		s.handler.ServeHTTP(w, r)
 	})
-	p.Token, p.via = g.Token, "MCP"
+	p := testMCPProfile(api, g.Token)
 	in := taskQuery{State: "failed", Target: a.ID, Query: "build + 7 & #5"}
 	page, err := p.mcpTasks(t.Context(), in)
 	must(t, err)
@@ -152,13 +152,13 @@ func TestAgentTaskSearchBeforePaging(t *testing.T) {
 	if list == nil || len(list) != 0 {
 		t.Fatal("before must exclude the specified ID")
 	}
-	p.via = "CLI"
-	list, err = p.tasks(t.Context(), taskQuery{Target: a.Name, State: "FAILED"})
+	cli := cliServer(t, api)
+	cli.Token = g.Token
+	list, err = cli.tasks(t.Context(), taskQuery{Target: a.Name, State: "FAILED"})
 	must(t, err)
 	if len(list) != 1 || list[0].ID != id {
 		t.Fatal("CLI failed to resolve workspace name")
 	}
-	p.via = "MCP"
 	var count int
 	in = taskQuery{Target: b.ID, State: "failed"}
 	for {
@@ -185,10 +185,11 @@ func TestAgentTaskSearchBeforePaging(t *testing.T) {
 
 func TestAgentFilterValidation(t *testing.T) {
 	var calls atomic.Int32
-	p := cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		_ = reply(w, []Event{{ID: 1, Kind: "task", Target: "other", State: "success"}})
 	})
+	cliServer(t, api)
 	for _, args := range [][]string{{"tasks", "-state", "error"}, {"hosts", "-group", "  "}, {"tasks", "-q", strings.Repeat("大", 257)}, {"hosts", "-q", string([]byte{0xff})}, {"doctor", "extra"}, {"version", "extra"}} {
 		if err := command(args); err == nil {
 			t.Errorf("expected rejection for %s", args[0])
@@ -197,7 +198,7 @@ func TestAgentFilterValidation(t *testing.T) {
 	if calls.Load() != 0 {
 		t.Fatal("invalid search performed an HTTP request")
 	}
-	p.via = "MCP"
+	p := testMCPProfile(api, "ais_test")
 	for _, in := range []taskQuery{{State: "pending"}, {Target: "cloud"}} {
 		if _, err := p.mcpTasks(t.Context(), in); err == nil {
 			t.Fatal("ignored filter was reported as a correct result")
@@ -208,7 +209,7 @@ func TestAgentFilterValidation(t *testing.T) {
 // Early servers interpreted "#123" as literal text in a command. They can
 // still return a single authorized task by ID.
 func TestExactTaskSearch(t *testing.T) {
-	p := cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/tasks":
 			_ = reply(w, []Event{{ID: 56, Kind: "task", Target: "cloud", State: "success", Detail: "echo '#42'"}})
@@ -218,7 +219,7 @@ func TestExactTaskSearch(t *testing.T) {
 			writeError(w, fail(404, "找不到任务"))
 		}
 	})
-	p.via = "MCP"
+	p := testMCPProfile(api, "ais_test")
 	result, err := p.mcpTasks(t.Context(), taskQuery{Query: "#42"})
 	must(t, err)
 	if len(result.Tasks) != 1 || result.Tasks[0].ID != 42 || result.Tasks[0].Output != "" {
@@ -246,8 +247,7 @@ func TestHistorySearchWithinFields(t *testing.T) {
 	must(t, err)
 	second, err := s.event(actor, "task", h, "id root 100%_done Straße ẞ İST K 测试", "success", 0)
 	must(t, err)
-	p := cliServer(t, s.handler.ServeHTTP)
-	p.Token, p.via = g.Token, "MCP"
+	p := testMCPProfile(s.handler, g.Token)
 	both := []int64{second, first}
 	for _, tc := range []struct {
 		q    string
