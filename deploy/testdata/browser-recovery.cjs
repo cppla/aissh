@@ -617,6 +617,7 @@ test('quick connect prefers the full name and never matches a hidden ID fragment
     { ...ssh, id: shared, name: 'a-db-backup', address: 'backup.example' },
     { id: space, name: 'a-space', address: space, user: 'shell', port: 2222, workspace: { state: 'running' } },
     api, db,
+    { ...ssh, id: 'west', name: 'İzmir [Web] 🚀', address: 'west.example' },
     { ...ssh, id: 'other', name: shared, address: 'other.example' },
   ])
   await p.keyboard.press('Control+k')
@@ -628,6 +629,8 @@ test('quick connect prefers the full name and never matches a hidden ID fragment
     assert.equal(await options.count(), 0)
     await search.press('Enter')
   }
+  await search.fill('[web] 🚀')
+  assert.equal(await selected.locator('mark').textContent(), '[Web] 🚀')
   await search.fill(api.id)
   assert.equal(await selected.getAttribute('data-id'), api.id)
   assert.equal(await selected.locator('mark').textContent(), api.id)
@@ -762,6 +765,14 @@ test('returning from history after a workspace stops requires choosing a termina
   await p.locator('.side-toggle').click()
   await p.locator('[data-act=clear]').click()
   await stillPaused()
+  // The visible fallback is not a target the user chose for a new job.
+  await p.locator('.tools [data-act=newtask]').click()
+  const target = p.locator('#form [name=target]')
+  assert.equal(await target.inputValue(), '')
+  assert.equal(await target.evaluate((el) => el.validity.valueMissing), true)
+  assert.ok(await p.locator('#task-expiry').isVisible())
+  await p.keyboard.press('Escape')
+  await stillPaused()
   await p.locator('#tabs [data-act=activate]').click()
   await focused.waitFor({ state: 'attached' })
   assert.equal(await focused.evaluate((el) => el.tabIndex), 0)
@@ -769,6 +780,8 @@ test('returning from history after a workspace stops requires choosing a termina
   await p.keyboard.press('y')
   assert.deepEqual(connections, ['cloud', b.id])
   assert.deepEqual(await firstKey, ['cloud', 'y'])
+  await p.locator('.tools [data-act=newtask]').click()
+  assert.equal(await target.inputValue(), 'cloud')
 })
 
 test('quick connect releases the old terminal before the next frame', async (t) => {
@@ -856,3 +869,4 @@ require('./browser-guide.cjs')({ login, url })
 require('./browser-tasks.cjs')({ login, url, id })
 require('./browser-interactions.cjs')({ login, targetFixture, url })
 require('./browser-organizer.cjs')({ login, targetFixture, url })
+require('./browser-highlight.cjs')({ login, targetFixture, id })

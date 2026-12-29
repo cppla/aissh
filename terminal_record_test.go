@@ -123,6 +123,7 @@ func TestTerminalRecordingReadback(t *testing.T) {
 	s := testServer(t)
 	const path = "recordings/41"
 	s.call("GET", path, nil, "", 401)
+	s.call("GET", path+"?offset=1", nil, "", 401)
 	s.setup()
 	if got := bytes.TrimSpace(s.call("GET", path, nil, "", 200)); !bytes.Equal(got, []byte("[]")) {
 		t.Fatalf("empty playback: %s", got)
@@ -152,6 +153,19 @@ func TestTerminalRecordingReadback(t *testing.T) {
 	}
 	if frames[0].MS < 1000 || frames[1].MS < frames[0].MS {
 		t.Fatalf("unexpected frame times: %d, %d", frames[0].MS, frames[1].MS)
+	}
+	// Offsets count frames in this session only, even when another session
+	// wrote a frame between two flushes.
+	lastMS := frames[1].MS
+	must(t, json.Unmarshal(s.call("GET", path+"?offset=1", nil, "", 200), &frames))
+	if len(frames) != 1 || frames[0].MS != lastMS || !bytes.Equal(frames[0].Data, last) {
+		t.Fatal("the final read did not return just the new frame")
+	}
+	if got := bytes.TrimSpace(s.call("GET", path+"?offset=2", nil, "", 200)); !bytes.Equal(got, []byte("[]")) {
+		t.Fatalf("unexpected data at the end of the recording: %s", got)
+	}
+	for _, query := range []string{"?offset=-1", "?offset=", "?offset=1&offset=2", "?offset=abc"} {
+		s.call("GET", path+query, nil, "", 400)
 	}
 	// A misplaced frame must fail the whole response before any output is sent.
 	_, err = s.db.Exec("UPDATE frames SET session=41 WHERE session=42")

@@ -274,8 +274,10 @@ func (s *streamAudit) flush() error {
 	}
 	return e
 }
-func (a *App) recording(ctx context.Context, w http.ResponseWriter, id int64) error {
-	rows, e := a.db.history.QueryContext(ctx, "SELECT ms,data FROM frames WHERE session=? ORDER BY id", id)
+func (a *App) recording(ctx context.Context, w http.ResponseWriter, id int64, offset int) error {
+	// Frames are append-only. Skip the portion already displayed before
+	// loading and decoding the final flush of a previously active session.
+	rows, e := a.db.history.QueryContext(ctx, "SELECT ms,data FROM frames WHERE session=? ORDER BY id LIMIT -1 OFFSET ?", id, offset)
 	if e != nil {
 		return e
 	}

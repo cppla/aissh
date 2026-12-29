@@ -1,5 +1,6 @@
-import { $, active, advancesRecord, api, btn, date, dismiss, h, hostOptions, findHost, i, modal, search, status, toast } from './app.js'
+import { $, active, advancesRecord, api, btn, date, dismiss, h, hostOptions, findHost, i, modal, search, searchRange, status, toast } from './app.js'
 import { fit, pasteDestination, singleLine } from './term.js'
+import { showCode } from './highlight.js'
 
 function reusable(v) {
   return (v.kind === 'command' || v.kind === 'task') && v.state !== 'pending' && v.state !== 'rejected' &&
@@ -46,10 +47,10 @@ export async function matchingFavorite(checks, id, filters) {
 // Show the match even in the middle of a very long command. Only insert
 // escaped text, never interpret a command, host label or query as HTML.
 function snippet(text, query) {
-  const index = query ? text.toLowerCase().indexOf(query.toLowerCase()) : -1
-  const clip = (s) => h(s.slice(0, 130).replace(/[\r\n\t]+/g, ' ')) + (s.length > 130 ? '…' : '')
-  if (index === -1) return clip(text)
-  const end = index + query.length
+  const clip = (s) => h(s.replace(/^(.{130}).+$/su, '$1…').replace(/[\r\n\t]+/g, ' '))
+  const match = searchRange(text, query)
+  if (!match) return clip(text)
+  const [index, end] = match
   // Truncate the surrounding context independently at the available width.
   return '<span>' + clip(text.slice(0, index)) + '</span><mark>' + clip(text.slice(index, end)) +
     '</mark><span>' + clip(text.slice(end)) + '</span>'
@@ -100,6 +101,7 @@ function commandActions(v, destination, confirm = false) {
       ${confirm ? pasteReview(v, destination) : ''}
       <div class="command-links">
         <button type="button" data-act="detail" data-id="${v.id}">详情 #${v.id}${i('ArrowUpRight', 14)}</button>
+        <span class="copy-result" role="status"></span>
         <span class="command-hint${cross ? ' different' : ''}">${hint}</span>
       </div>
       ${confirm ? '<button type="button" class="btn" data-cancel-fill>取消</button>'
@@ -353,8 +355,8 @@ export function commandBrowser(saved) {
       error.hidden = true
       if (expanded) return
       button.setAttribute('aria-expanded', 'true')
-      row.insertAdjacentHTML('beforeend', `<div class="command-preview"><pre id="command-value"></pre>${commandActions(v, destination)}</div>`)
-      $('#command-value', row).textContent = v.detail
+      row.insertAdjacentHTML('beforeend', `<div class="command-preview"><pre id="command-value" role="region" tabindex="0" aria-label="命令内容"></pre>${commandActions(v, destination)}</div>`)
+      showCode($('#command-value', row), v.detail)
       row.scrollIntoView({ block: 'nearest' })
     } else if (button.matches('[data-fill], [data-cancel-fill]') && reusable(v)) {
       if (e.detail > 1) return

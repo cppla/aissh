@@ -1,4 +1,5 @@
 import { device } from './brand.js'
+import { TerminalHighlight } from './highlight.js'
 import { $, i, ib, h, hosts, page, api, currentHost, toast, standalone, sshLabel, ready } from './app.js'
 export const tabs = []
 let sequence = 0,
@@ -28,7 +29,7 @@ const palettes = {
 const palette = () => palettes[document.documentElement.dataset.theme]
 document.addEventListener('appearancechange', () => {
   for (const t of tabs) t.term.options.theme = palette()
-  if (player) player.term.options.theme = palette()
+  if (player?.term) player.term.options.theme = palette()
 })
 export let fontSize = 14
 try {
@@ -56,6 +57,12 @@ function terminal(readOnly = false) {
   })
 }
 const current = () => tabs.find((t) => t.uid === chosen)
+
+// A tab exposed by a passive close is visible but was never chosen as
+// the destination for a new command, including a background task.
+export function selectedTerminalTarget() {
+  return inputNotice ? '' : current()?.host.id || ''
+}
 
 // Bind the offer to the exact session visible when history was opened.
 // A reconnect can keep the same tab and host ID but replace the socket.
@@ -139,6 +146,18 @@ export function inAlternateScreen(target) {
   const t = current()
   return t?.node.contains(target) && t.term.buffer.active.type === 'alternate'
 }
+function updateScrollButton(t) {
+  if (chosen !== t.uid || t.state !== 'open') return
+  const buffer = t.term.buffer.active
+  const hide = buffer.type !== 'normal' || buffer.viewportY >= buffer.baseY
+  const button = document.getElementById('to-bottom')
+  if (button && button.hidden !== hide) button.hidden = hide
+}
+export function scrollBottom(uid) {
+  const t = current()
+  if (t?.uid === uid && t.state === 'open' && t.term.buffer.active.type === 'normal')
+    t.term.scrollToBottom()
+}
 function status() {
   const t = current(),
     bar = $('#statusbar')
@@ -157,9 +176,17 @@ function status() {
  <span class="path" title="${h(destination)}">${h(destination)}</span>
  ${remoteOpen(t) ? '<span class="latency" role="status" aria-live="off"></span>' : ''}
  ${lost && ready(t.host) ? `<button data-act="reconnect" data-id="${t.uid}" aria-description="${h(t.reason)}">${i('RefreshCw', 13)}重新连接</button>` : ''}
- <span class="spacer"></span>${t.record ? `<span class="audit-type" title="${t.tracked ? 'Bash 命令与终端输出' : '当前仅记录终端输出，后台任务始终逐条记录'}">${t.tracked ? 'Bash 命令' : '仅输出'} · ${t.limited ? '回放已满' : '回放'}</span>` : ''}${t.record ? `<button data-act="detail" title="查看终端记录" data-id="${h(t.record)}">${i('FileClock', 14)} 记录 #${h(t.record)}</button>` : ''}
+ <span class="spacer"></span>
+ ${online ? `<button id="to-bottom" data-act="bottom" data-id="${t.uid}" title="回到底部" aria-label="回到底部" hidden>${i('ChevronsDown', 16)}<span>回到底部</span></button>` : ''}
+ ${t.record ? `<span class="audit-type" title="${t.tracked ? 'Bash 命令与终端输出' : '当前仅记录终端输出，后台任务始终逐条记录'}">${t.tracked ? 'Bash 命令' : '仅输出'} · ${t.limited ? '回放已满' : '回放'}</span>` : ''}${t.record ? `<button data-act="detail" title="查看终端记录" data-id="${h(t.record)}">${i('FileClock', 14)} 记录 #${h(t.record)}</button>` : ''}
  <span class="size">${t.term.cols} × ${t.term.rows}</span><span class="encoding">UTF-8</span>`
   if (remoteOpen(t)) showLatency(t)
+  if (online) {
+    // Keep existing terminal focus on mouse clicks, without focusing a
+    // passive tab or opening the on-screen keyboard on touch devices.
+    $('#to-bottom', bar).onmousedown = (e) => e.preventDefault()
+    updateScrollButton(t)
+  }
   if (focused) {
     const button = $('button[data-act="' + focused.act + '"]', bar)
     if (button?.dataset.id === focused.id) button.focus({ preventScroll: true })
@@ -291,7 +318,13 @@ function keepCursorVisible(t) {
 function fitTerminal(t) {
   const size = t.fit.proposeDimensions()
   if (!size || !Number.isFinite(size.cols) || !Number.isFinite(size.rows)) return
-  t.term.resize(Math.min(500, Math.max(10, size.cols)), Math.min(200, Math.max(3, size.rows)))
+  const cols = Math.min(500, Math.max(10, size.cols))
+  const rows = Math.min(200, Math.max(3, size.rows))
+  if (cols !== t.term.cols || rows !== t.term.rows) {
+    const view = captureTerminalView(t)
+    t.term.resize(cols, rows)
+    if (view) restoreTerminalView(t, view)
+  }
   if (size.rows < 3) {
     t.followCursor ??= t.term.onRender(() => keepCursorVisible(t))
     keepCursorVisible(t)
@@ -479,6 +512,7 @@ export function openTerminal(host) {
   const t = { uid: String(++sequence), host, node, term, fit: addon, state: 'connecting' }
   term.loadAddon(addon)
   term.open(node)
+  term.loadAddon(new TerminalHighlight())
   // Clicking the terminal itself also chooses it for input.
   term.textarea.addEventListener('focus', () => {
     if (!inputNotice || t !== current() || page !== 'terminal') return
@@ -504,6 +538,8 @@ export function openTerminal(host) {
     if (t.state === 'open' && t.socket?.readyState === 1) t.socket.send(JSON.stringify(size))
     if (current() === t) status()
   })
+  term.onScroll(() => updateScrollButton(t))
+  term.buffer.onBufferChange(() => updateScrollButton(t))
   tabs.push(t)
   activate(t.uid)
   attach(t)
@@ -559,7 +595,8 @@ export function disposeReplay() {
   if (player) {
     clearTimeout(player.timer)
     clearTimeout(player.refit)
-    player.resize.disconnect()
+    player.controller.abort()
+    player.resize?.disconnect()
     player.term?.dispose()
     player = null
   }
@@ -571,48 +608,142 @@ function decodeFrame(data) {
   for (let j = 0; j < raw.length; j++) bytes[j] = raw.charCodeAt(j)
   return bytes
 }
-// A change in width changes physical row numbers. Count logical lines from
-// the end so that trimming old scrollback doesn't move the reading position.
-function replayAnchor(term) {
-  const buffer = term.buffer.active
-  if (buffer.viewportY === buffer.baseY) return
-  let below = 0, start = buffer.viewportY
-  for (let y = start + 1; y < buffer.length; y++) if (!buffer.getLine(y).isWrapped) below++
-  while (start > 0 && buffer.getLine(start).isWrapped) start--
-  return { below, column: (buffer.viewportY - start) * term.cols }
+// A resize can evict just the beginning of a wrapped line. Count logical
+// lines and terminal cells from their ends so surviving text keeps its place.
+function lineEnds(buffer, { through = 0, count = Infinity }) {
+  let last = buffer.length - 1
+  const cursor = buffer.baseY + buffer.cursorY
+  while (last > cursor && !buffer.getLine(last).translateToString(true)) last--
+  const ends = []
+  for (let y = last; y >= through && ends.length < count; y--)
+    if (y === last || !buffer.getLine(y + 1).isWrapped) ends.push(y)
+  return ends
 }
-function restoreReplayAnchor(term, { below, column }) {
-  const buffer = term.buffer.active
-  let y = buffer.length - 1
-  for (; y > 0; y--) {
-    if (buffer.getLine(y).isWrapped) continue
-    if (!below) break
-    below--
+function usedWidth(term, y) {
+  const row = term.buffer.active.getLine(y)
+  let width = Math.min(row.length, term.cols), cell
+  while (width > 0) {
+    cell = row.getCell(width - 1, cell)
+    if (cell.getWidth() === 0 || cell.getChars()) break
+    width--
   }
-  while (column >= term.cols && buffer.getLine(y + 1)?.isWrapped) {
-    column -= term.cols
-    y++
+  return width
+}
+function wrappedWidth(term, y) {
+  const buffer = term.buffer.active
+  const last = buffer.getLine(y).getCell(term.cols - 1)
+  // A double-width glyph can leave one unused cell at the right edge.
+  return last?.getWidth() === 1 && !last.getChars() && buffer.getLine(y + 1).getCell(0)?.getWidth() === 2
+    ? term.cols - 1 : term.cols
+}
+function captureTerminalView(t) {
+  const { term, reflow } = t
+  const buffer = term.buffer.active
+  // Output also fires onScroll. A marker follows the row through ordinary
+  // scrollback trimming, but we only need it between two resizes.
+  const topColumn = reflow?.marker.line === buffer.viewportY ? reflow.x : 0
+  if (reflow) {
+    reflow.marker.dispose()
+    t.reflow = null
+  }
+  if (buffer.type !== 'normal') return
+  const scrolled = buffer.viewportY !== buffer.baseY
+  const selection = term.getSelectionPosition()
+  if (!scrolled && !selection) return
+  // Stop at the oldest row we need. Reading a few lines back should not
+  // walk the entire scrollback on every resize.
+  const through = selection ? Math.min(buffer.viewportY, selection.start.y) : buffer.viewportY
+  const ends = lineEnds(buffer, { through })
+  function anchor(y, x = 0) {
+    const line = ends.findLastIndex((end) => end >= y)
+    if (line < 0) return
+    let offset = usedWidth(term, ends[line]) - x
+    for (; y < ends[line]; y++) offset += wrappedWidth(term, y)
+    return { line, offset }
+  }
+  const view = { count: ends.length, scrolled, top: scrolled && anchor(buffer.viewportY, topColumn) }
+  if (selection) {
+    const { start, end } = selection
+    view.selection = {
+      start: anchor(start.y, start.x), end: anchor(end.y, end.x), text: term.getSelection(),
+      visible: start.y >= buffer.viewportY && start.y < buffer.viewportY + term.rows,
+    }
+  }
+  return view
+}
+function restoreTerminalView(t, { count, scrolled, top, selection }) {
+  const { term } = t
+  const buffer = term.buffer.active
+  if (buffer.type !== 'normal') return
+  const ends = lineEnds(buffer, { count })
+  function point(anchor) {
+    if (!anchor || ends[anchor.line] == null) return
+    let y = ends[anchor.line], x = usedWidth(term, y) - anchor.offset
+    while (x < 0 && y > 0 && buffer.getLine(y).isWrapped) x += wrappedWidth(term, --y)
+    if (x >= 0) return { x: Math.min(x, term.cols), y }
+  }
+  const first = point(top)
+  let y = scrolled ? Math.min(buffer.baseY, first?.y ?? 0) : buffer.baseY
+  if (selection) {
+    const start = point(selection.start), end = point(selection.end)
+    const length = start && end ? (end.y - start.y) * term.cols + end.x - start.x : 0
+    if (length > 0) term.select(start.x, start.y, length)
+    if (length <= 0 || term.getSelection() !== selection.text) term.clearSelection()
+    else if (selection.visible && (start.y < y || start.y >= y + term.rows))
+      y = Math.min(buffer.baseY, start.y)
   }
   term.scrollToLine(y)
+  if (buffer.viewportY !== y) {
+    // xterm scrolls relative to the old pixel range until its first scroll
+    // event. If the move was clamped, start from the top of the new range.
+    term.scrollLines(-term.options.scrollback)
+    term.scrollToLine(y)
+  }
+  // Carry the exact cell across successive wraps during a window drag.
+  if (first?.y === y && first.x && y < buffer.baseY)
+    t.reflow = { x: first.x, marker: term.registerMarker(y - buffer.baseY - buffer.cursorY) }
 }
-export async function playRecording(id) {
+export function playRecording(id) {
   const root = $('#player')
+  const p = (player = { controller: new AbortController(), frames: [] })
   root.innerHTML = '<small>正在读取会话输出…</small>'
-  let data
-  try {
-    data = await api('recordings/' + id)
-  } catch (err) {
-    if (!root.isConnected) return
-    root.innerHTML = `<div class="record-error" role="alert">${i('Unplug')}<span>${h(err.message)}</span>
-      <button class="btn" id="retry-recording">重试</button></div>`
-    $('#retry-recording', root).onclick = () => playRecording(id)
-    return
+  async function read() {
+    if (player !== p) return
+    const offset = p.frames.length
+    const retry = $('#retry-recording', root)
+    if (retry) retry.disabled = true
+    let frames
+    try {
+      const path = 'recordings/' + id + (offset ? '?offset=' + offset : '')
+      frames = await api(path, null, 'GET', p.controller.signal)
+    } catch (err) {
+      if (player !== p) return
+      const message = offset ? '未能加载最后的输出，已保留之前的回放。' : err.message
+      if (!offset) root.replaceChildren()
+      $('.record-error', root)?.remove()
+      root.insertAdjacentHTML('beforeend', `<div class="record-error" role="alert">${i('Unplug')}<span>${h(message)}</span>
+        <button class="btn" id="retry-recording">重试</button></div>`)
+      $('#retry-recording', root).onclick = refresh
+      return
+    }
+    if (player !== p) return
+    $('.record-error', root)?.remove()
+    if (frames.length) {
+      if (!offset) mountReplay(root, p)
+      p.append(frames)
+    } else if (!offset) root.innerHTML = '<p class="explain">暂时没有终端输出</p>'
   }
-  if (!root.isConnected) return
-  if (!data.length) {
-    root.innerHTML = '<p class="explain">暂时没有终端输出</p>'
-    return
+  // A terminal can close while its initial snapshot is still in flight.
+  // Wait for that read before asking once for the final, committed tail.
+  let request = read()
+  function refresh() {
+    request = request.then(read)
   }
+  root.addEventListener('recordend', refresh, { once: true })
+  return request
+}
+function mountReplay(root, p) {
+  const data = p.frames
   root.innerHTML = `<div class="replay-bar">
     <div class="replay-actions">
       <button type="button" class="btn" id="replay"></button>
@@ -629,31 +760,31 @@ export async function playRecording(id) {
     clearTimeout(p.refit)
     p.refit = setTimeout(() => {
       if (player !== p || !surface.clientWidth) return
-      const { cols, rows } = term
-      const anchor = replayAnchor(term)
+      const size = fit.proposeDimensions()
+      if (!size || !Number.isFinite(size.cols) || !Number.isFinite(size.rows) ||
+          (size.cols === term.cols && size.rows === term.rows)) return
+      const view = captureTerminalView(p)
       fit.fit()
-      if (term.cols === cols && term.rows === rows) return
       // Rebuild once after rotation. xterm can truncate the cursor line on shrink.
       draw(position, true)
-      if (anchor) term.write('', () => {
-        if (player === p) restoreReplayAnchor(term, anchor)
+      if (view) term.write('', () => {
+        if (player === p) restoreTerminalView(p, view)
       })
     }, 120)
   })
-  const p = (player = { term, resize })
+  p.term = term
+  p.resize = resize
   term.loadAddon(fit)
   term.open(surface)
+  term.loadAddon(new TerminalHighlight())
   term.textarea.tabIndex = -1
   fit.fit()
   resize.observe(surface)
   // Compress idle time like the original replay. Seeking backwards must
   // reapply the byte stream, including escape sequences and split UTF-8.
   let duration = 0
-  for (const [index, frame] of data.entries()) {
-    if (index) duration += Math.max(10, Math.min(1200, frame.ms - data[index - 1].ms))
-    frame.time = duration
-    frame.data = decodeFrame(frame.data)
-  }
+  const actions = $('.replay-actions', root)
+  const buttons = [...actions.children]
   const toggle = $('#replay', root)
   const range = $('input', root)
   const clock = $('.replay-time', root)
@@ -669,13 +800,6 @@ export async function playRecording(id) {
     while (next < data.length && data[next].time <= ms) term.write(data[next++].data)
     position = ms
   }
-  // Open on the full transcript. A one-frame recording is a static snapshot.
-  draw(duration)
-  if (!duration) {
-    $('.replay-actions', root).textContent = '终端输出'
-    return
-  }
-  range.max = duration
   range.title = '拖动定位，长停顿已压缩'
   function progress(ms) {
     range.value = ms
@@ -731,6 +855,23 @@ export async function playRecording(id) {
     const index = e.key === 'ArrowLeft' ? Math.max(0, next - 2) : Math.min(next, data.length - 1)
     seek(data[index].time, false)
   }
-  progress(duration)
-  controls()
+  p.append = (frames) => {
+    // Follow the end, but leave an earlier playhead or an active drag alone.
+    const follow = !seeking && position === duration
+    for (const frame of frames) {
+      if (data.length) duration += Math.max(10, Math.min(1200, frame.ms - data.at(-1).ms))
+      frame.time = duration
+      frame.data = decodeFrame(frame.data)
+      data.push(frame)
+    }
+    if (follow) draw(duration)
+    if (!duration) {
+      actions.textContent = '终端输出'
+      return
+    }
+    if (!range.isConnected) actions.replaceChildren(...buttons)
+    range.max = duration
+    progress(seeking ? range.valueAsNumber : position)
+    controls()
+  }
 }

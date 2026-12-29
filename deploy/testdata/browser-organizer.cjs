@@ -339,6 +339,13 @@ module.exports = ({ targetFixture, login, url }) => {
   test('organizer: stale results, IME, pagination, private command summaries and cross-host paste', async (t) => {
     const { p, firstKey } = await targetFixture(t, [host('east')])
     const queries = []
+    const job = { ...command(96, 'review'), kind: 'task', state: 'pending' }
+    // The shared test server can already have an unrelated completed event
+    // with this ID. Keep the status poll on the same fixture as the list.
+    const watch = '**/api/counts?watch=*'
+    await p.route(watch, (r) => r.fulfill({ json: {
+      pending: 1, running: 0, states: [{ id: job.id, state: job.state }],
+    } }))
     let release
     const held = new Promise((resolve) => { release = resolve })
     await p.route('**/api/events?**', async (r) => {
@@ -347,7 +354,7 @@ module.exports = ({ targetFixture, login, url }) => {
       queries.push(q)
       if (text === 'old') await held
       const list = [command(100, 'line1\nline2'), command(99, 'token=••••••'), command(98, 'echo\tterminal'),
-        command(97, 'echo <tag> & test', 'east'), { ...command(96, 'review'), kind: 'task', state: 'pending' }]
+        command(97, 'echo <tag> & test', 'east'), job]
       const json = q.has('before') ? [command(50, 'older')] : text ? [command(101, text)] :
         [...list, ...Array.from({ length: 45 }, (_, i) => command(95 - i, 'test-' + i))]
       await r.fulfill({ json })
@@ -360,6 +367,9 @@ module.exports = ({ targetFixture, login, url }) => {
     await row(50).waitFor()
     assert.equal(queries.at(-1).get('before'), '51')
     assert.equal(queries.at(-1).get('kind'), 'commands')
+    const [poll] = await Promise.all([p.waitForResponse(watch),
+      p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))])
+    assert.equal(new URL(poll.url()).searchParams.get('watch'), JSON.stringify([job.id]))
     await search.dispatchEvent('compositionstart')
     await search.evaluate((el) => {
       el.value = 'pin'
@@ -439,12 +449,16 @@ module.exports = ({ targetFixture, login, url }) => {
   test('organizer: narrow results show the match inside a long command and keep the host legible', async (t) => {
     const { p } = await targetFixture(t, [])
     const term = '查询日志'
-    const text = 'docker compose ' + '备份集群'.repeat(16) + term + ' /srv/app'
+    // Lowercasing İ adds a combining dot. The rocket crosses the preview's
+    // 130-code-unit boundary, before the literal match in the original text.
+    const text = 'docker compose İ'.padEnd(129, '备') + '🚀 ' + term + ' /srv/app'
     const item = { ...command(101, text, 'us15'), actor: '第一组运维自动化指令服务' }
     await p.route('**/api/events?**', (r) => r.fulfill({ json: [item] }))
     await action(p, 'commands').click()
     await p.locator('#command-search').fill(term)
     await p.locator('.command-summary mark').waitFor()
+    assert.equal(await p.locator('.command-summary mark').textContent(), term)
+    assert.ok((await p.locator('.command-summary > code').textContent()).includes('🚀…'))
     for (const width of [320, 390, 820]) {
       await p.setViewportSize({ width, height: 700 })
       const shown = await p.locator('.command-summary').evaluate((row) => {
@@ -737,6 +751,41 @@ module.exports = ({ targetFixture, login, url }) => {
     assert.equal(await p.textContent('#command-value'), item(70).detail)
   })
 
+  test('organizer: canceling IME search keeps new favorites and previously loaded pages', async (t) => {
+    const { p } = await targetFixture(t, [host('east')])
+    const item = (id) => ({ ...command(id, 'echo ' + id, 'east'), favorite: true })
+    const reads = []
+    await p.route('**/api/events?**', (r) => {
+      const q = new URL(r.request().url()).searchParams
+      if (!q.has('favorites')) return r.fulfill({ json: [] })
+      reads.push([q.get('target'), q.get('q'), q.get('before'), q.get('id')])
+      const start = Number(q.get('before') || 101) - 1
+      const json = q.has('id') ? [item(Number(q.get('id')))] : Array.from({ length: 50 }, (_, i) => item(start - i))
+      return r.fulfill({ json })
+    })
+    await action(p, 'history', 'east').click()
+    await p.selectOption('#kind', 'favorites')
+    await action(p, 'more').click()
+    await p.locator('#rows .record[data-id="1"]').waitFor()
+    const query = p.locator('#query')
+    await query.focus()
+    await query.dispatchEvent('compositionstart')
+    await query.evaluate((el) => {
+      el.value = 'fabu'
+      el.dispatchEvent(new InputEvent('input', { isComposing: true }))
+    })
+    await notifyStar(p, 101)
+    await query.evaluate((el) => {
+      el.value = ''
+      el.dispatchEvent(new CompositionEvent('compositionend'))
+    })
+    await action(p, 'more').waitFor()
+    await action(p, 'detail', 101).waitFor()
+    assert.equal(await p.locator('#rows .record').count(), 101)
+    assert.ok(await query.evaluate((el) => document.activeElement === el))
+    assert.deepEqual(reads, [['east', '', null, null], ['east', '', '51', null], ['east', '', null, '101']])
+  })
+
   test('organizer: paged host favorites ignore a late result after a newer unstar', async (t) => {
     const { p } = await targetFixture(t, [host('east')])
     const at = Date.now()
@@ -778,6 +827,37 @@ module.exports = ({ targetFixture, login, url }) => {
     await notifyStar(p, 102, false)
     await action(p, 'detail', 102).waitFor({ state: 'detached' })
     assert.ok(await focused.evaluate((el) => document.activeElement === el))
+  })
+
+  test('organizer: unstarring commands on both sides of a pending page keeps both removed', async (t) => {
+    const { p } = await targetFixture(t, [host('east')])
+    let list = Array.from({ length: 54 }, (_, i) => ({
+      ...command(100 - i, 'echo ' + (100 - i), 'east'), favorite: true,
+    }))
+    let release
+    const hold = new Promise((resolve) => { release = resolve })
+    await p.route('**/api/events?**', async (r) => {
+      const q = new URL(r.request().url()).searchParams
+      if (!q.has('favorites')) return r.fulfill({ json: [] })
+      const before = Number(q.get('before')) || Infinity
+      const rows = list.filter((v) => v.id < before).slice(0, 50)
+      if (q.has('before')) await hold
+      return r.fulfill({ json: rows })
+    })
+    await action(p, 'history', 'east').click()
+    await p.selectOption('#kind', 'favorites')
+    try {
+      await Promise.all([p.waitForRequest(/\/api\/events\?.*\bbefore=51\b/), action(p, 'more').click()])
+      list = list.filter((v) => v.id !== 100 && v.id !== 50)
+      await notifyStar(p, 100, false)
+      await action(p, 'detail', 100).waitFor({ state: 'detached' })
+      await notifyStar(p, 50, false)
+    } finally {
+      release()
+    }
+    await action(p, 'detail', 47).waitFor()
+    const ids = await p.locator('#rows .record').evaluateAll((rows) => rows.map((r) => Number(r.dataset.id)))
+    assert.deepEqual(ids, list.map((v) => v.id))
   })
 
   test('organizer: a star cannot replace a failed favorites page with a partial list', async (t) => {

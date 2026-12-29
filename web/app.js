@@ -1,6 +1,8 @@
 import { historyEntry, historyIdentity, historyPage } from './history.js'
 import { closeHostMenu, focusSidebar, hostMenu, hostNote, hostTitle, pinHost } from './host-tools.js'
 import { commandBrowser, favoriteButton, matchingFavorite, paintFavorite } from './commands.js'
+import { captureCodeView, showCode } from './highlight.js'
+import { outputMode } from './syntax.js'
 import { logo } from './brand.js'
 import { mountGuide } from './guide.js'
 import icons from './vendor/icons.js'
@@ -8,6 +10,7 @@ import {
   openTerminal,
   tabs,
   activate,
+  selectedTerminalTarget,
   pauseInput,
   leaveTerminal,
   closeTab,
@@ -15,6 +18,7 @@ import {
   sendSize,
   fontSize,
   clearTerminal,
+  scrollBottom,
   full,
   inAlternateScreen,
   reconnect,
@@ -27,6 +31,24 @@ import {
 
 export const $ = (s, root = document) => root.querySelector(s)
 const all = (s, root = document) => [...root.querySelectorAll(s)]
+// Locate a case-insensitive match in the original text. Lowercasing e.g.
+// İ expands one character to two, shifting every subsequent offset.
+export function searchRange(text, query) {
+  if (!query) return
+  const lower = text.toLowerCase()
+  const needle = query.toLowerCase()
+  const start = lower.indexOf(needle)
+  if (start < 0) return
+  const end = start + needle.length
+  if (lower.length === text.length) return [start, end]
+  let from = 0, to = 0, offset = 0
+  for (const ch of text) {
+    offset += ch.toLowerCase().length
+    to += ch.length
+    if (offset <= start) from = to
+    if (offset >= end) return [from, to]
+  }
+}
 export const h = (s = '') =>
   String(s ?? '').replace(
     /[&<>"']/g,
@@ -343,10 +365,17 @@ dialog.addEventListener('cancel', (e) => {
   e.preventDefault()
   closeDialog()
 })
-// Repeated Escape may produce a non-cancelable native dialog close. Keep
-// the draft in the editor until the user explicitly chooses to discard it.
 dialog.addEventListener('keydown', (e) => {
-  if (!dialog.classList.contains('host-note') || e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return
+  if (e.isComposing || e.keyCode === 229) return
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'a' &&
+      e.target.matches('.log-panel pre, .command-preview pre')) {
+    e.preventDefault()
+    getSelection().selectAllChildren(e.target)
+    return
+  }
+  // Repeated Escape may produce a non-cancelable native dialog close. Keep
+  // the draft in the editor until the user explicitly chooses to discard it.
+  if (!dialog.classList.contains('host-note') || e.key !== 'Escape') return
   e.preventDefault()
   if (!e.repeat) closeDialog()
 })
@@ -378,27 +407,57 @@ function confirmAction(title, text, label, fn) {
   )
   $('#form').dataset.wait = '正在' + label + '…'
 }
-async function copy(text, button) {
+// Only the most recent copy can show a result. In particular, a second
+// attempt may be denied while the first one's check mark is still visible.
+let copyRequest = 0, copyTimer
+function clearCopyResult() {
+  clearTimeout(copyTimer)
+  const done = $('[data-copied]')
+  if (done) {
+    done.removeAttribute('data-copied')
+    done.querySelector('.icon').innerHTML = icons.Copy
+  }
+  for (const el of all('.copy-result, .setup-command [role=status]')) el.textContent = ''
+}
+function copyPosition() {
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = getSelection()
+  return [document.activeElement, anchorNode, anchorOffset, focusNode, focusOffset]
+}
+async function copyCode(id, button) {
+  clearCopyResult()
+  const request = ++copyRequest
   const version = dialogVersion
+  const current = () => request === copyRequest && button.isConnected && version === dialogVersion
   const owner = button.closest('dialog') || root
-  const hint = $('#copy-hint', owner)
+  const source = id ? document.getElementById(id) : button.parentNode
+  const text = id ? source.textContent : source.textContent.trim()
+  const hint = $('.copy-result, .setup-command [role=status]', button.parentNode)
+  const position = copyPosition()
   const message = '浏览器不允许自动复制，请选中内容手动复制'
   try {
     await navigator.clipboard.writeText(text)
   } catch {
-    if (button.isConnected && version === dialogVersion) {
-      if (hint) {
-        hint.textContent = message
-        hint.hidden = false
-        hint.scrollIntoView({ block: 'nearest' })
-      } else showError(owner, Error(message))
-    }
-    return false
+    if (!current()) return
+    // A previous manual copy may still be selected. Replace that selection
+    // unless the user moved it or switched controls during the permission prompt.
+    const changed = id && source.textContent !== text
+    if (hint?.classList.contains('copy-result')) {
+      hint.textContent = changed ? '内容已更新，请重试' : '请手动复制'
+      if (!changed && copyPosition().every((part, index) => part === position[index])) {
+        getSelection().selectAllChildren(source)
+        button.parentNode.scrollIntoView({ block: 'nearest' })
+      }
+    } else showError(owner, Error(message))
+    return
   }
-  if (!button.isConnected || version !== dialogVersion) return false
-  const error = hint || $('.error', owner)
+  if (!current()) return
+  const error = $('.error', owner)
   if (error?.textContent === message) error.hidden = true
-  return true
+  if (hint) hint.textContent = source.textContent === text ? '已复制' : '已复制，内容有更新'
+  else if (owner !== dialog) toast('已复制')
+  button.dataset.copied = ''
+  button.querySelector('.icon').innerHTML = icons.Check
+  copyTimer = setTimeout(clearCopyResult, 1600)
 }
 
 const composeSetup = {
@@ -695,6 +754,7 @@ window.addEventListener('popstate', () => { queuedViewLink = '' })
 window.addEventListener('hashchange', openLinkedView)
 function refreshWorkspace() {
   if (document.hidden || !loggedIn) return
+  refreshTokenExpiry()
   if (!countRefreshPending) updateCounts()
   if (spaceLimit && !spaceRefreshPending) syncSpaces().catch(() => {})
 }
@@ -925,6 +985,9 @@ function refreshTargets() {
     filter.innerHTML = '<option value="">全部目标</option>' + hostOptions(id)
     if (id && !findHost(id)) filter.add(new Option('已移除的目标', id, true, true))
   }
+  refreshTaskTargets()
+}
+function refreshTaskTargets() {
   // Preserve the target of a draft. A disappearing server must never
   // cause the browser to select the first available server instead.
   const target = $('select[name=target]', dialog)
@@ -1073,9 +1136,9 @@ function palette() {
     const query = value.toLowerCase()
     const connected = new Set(tabs.filter((t) => t.state === 'open').map((t) => t.host.id))
     const highlight = (text) => {
-      const start = query ? text.toLowerCase().indexOf(query) : -1
-      if (start < 0) return h(text)
-      const end = start + query.length
+      const match = searchRange(text, query)
+      if (!match) return h(text)
+      const [start, end] = match
       return h(text.slice(0, start)) + '<mark>' + h(text.slice(start, end)) + '</mark>' + h(text.slice(end))
     }
     // Enter opens the first result. A workspace's address is also its
@@ -1187,6 +1250,7 @@ async function syncSpaces() {
   })
   if (seq !== spaceVersion || !loggedIn) return
   serverOffset = data.now - Date.now()
+  refreshTokenExpiry()
   applySpaces(data.items)
   return true
 }
@@ -1210,15 +1274,28 @@ function applySpaces(items) {
     renderSpaces()
     $('#cloud .current')?.scrollIntoView({ block: 'nearest' })
   }
+  // A temporary space can expire while its last server record still
+  // says running. Only refresh the controls whose visible data changed.
+  let labelsChanged = false, availabilityChanged = false
   for (const x of items) {
     const sub = $('#cloud [data-host="' + x.id + '"] small')
     if (sub) {
       const label = spaceLabel(x.workspace)
-      sub.textContent = label
-      sub.closest('button').title = x.name + ' · ' + label
-      $('.cloud-glyph', sub.closest('button')).classList.toggle('online', ready(x))
+      const button = sub.closest('button')
+      if (sub.textContent !== label) {
+        labelsChanged = true
+        sub.textContent = label
+        button.title = x.name + ' · ' + label
+      }
+      const icon = $('.cloud-glyph', button)
+      if (icon.classList.contains('online') !== ready(x)) {
+        availabilityChanged = true
+        icon.classList.toggle('online', ready(x))
+      }
     }
   }
+  if (!changed && labelsChanged) $('#jump-search')?.dispatchEvent(new Event('targetschange'))
+  if (!changed && availabilityChanged) refreshTaskTargets()
   const restart = $('form[data-restart-space]', dialog)
   if (restart) checkRestart(restart, restart.hasAttribute('aria-busy'))
   const summary = $('.space-summary', dialog)
@@ -1611,7 +1688,7 @@ function taskForm(previous) {
     return
   }
   // Don't silently redirect a draft to an unrelated host.
-  const requested = previous?.target || activeTarget
+  const requested = previous?.target || selectedTerminalTarget()
   const target = ready(findHost(requested)) ? requested : ''
   // Retrying a timed-out POST must never trigger a second execution.
   const attempts = new Map()
@@ -1621,14 +1698,17 @@ function taskForm(previous) {
   timeouts[timeout] ??= timeout + ' 秒'
   formModal(
     '后台执行',
-    `${field('执行目标', `<select name="target" required>${taskTargets(target)}</select>`)}
- <div id="task-expiry" hidden></div>
+    `${field('执行目标', `<select name="target" required>${taskTargets(target)}</select>`, '<code id="task-endpoint" hidden></code>')}
+ <div id="task-expiry" role="status" hidden></div>
  ${field('命令', `<textarea name="command" class="cmd" rows="5" spellcheck="false" placeholder="例如 df -h" required>${h(previous?.detail || '')}</textarea>`)}
  ${field('超时时间', `<select name="timeout">${options(timeouts, String(timeout))}</select>`)}
  ${info('在独立 SSH 会话中执行，关闭浏览器不影响任务。不继承终端的当前目录和环境变量。请勿把密钥或密码写进命令。', 'Clock3')}`,
     '提交任务',
     async (data, form) => {
-      if (!ready(findHost(data.target))) throw Error('执行目标已不可用，请重新选择')
+      if (!ready(findHost(data.target))) {
+        refreshTaskTargets()
+        throw Error('执行目标已不可用，请重新选择')
+      }
       const content = JSON.stringify(data)
       if (!attempts.has(content)) attempts.set(content, newRequestID())
       const v = await api('tasks', {
@@ -1653,9 +1733,13 @@ function taskForm(previous) {
   )
   $('#form').dataset.wait = '正在提交…'
   const select = $('[name=target]')
-  let hadTarget = !!requested
+  const endpoint = $('#task-endpoint')
+  let hadTarget = !!(previous?.target || activeTarget)
   select.onchange = () => {
     const selected = findHost(select.value)
+    endpoint.textContent = selected && !selected.workspace && selected.id !== 'cloud' ? sshLabel(selected) : ''
+    endpoint.hidden = !endpoint.textContent
+    select.title = selected?.name || ''
     if (selected) hadTarget = true
     if (!ready(selected) && hadTarget) {
       $('#task-expiry').hidden = false
@@ -1824,9 +1908,6 @@ async function refreshRows(quiet = false, button, keyActivation = false) {
     rows.innerHTML = loading('正在读取记录…')
     $('.more').hidden = true
   }
-  // Preserve rows already changed by a detail action. A late page may
-  // append older rows, but a refresh must not undo that change.
-  const snapshot = records
   const revision = recordRevision
   const scroll = more && $('#content').scrollTop
   const stale = () => seq !== requestNumber || !rows.isConnected
@@ -1834,10 +1915,9 @@ async function refreshRows(quiet = false, button, keyActivation = false) {
     rowController = new AbortController()
     const list = await api((jobs ? 'tasks?' : 'events?') + q, null, 'GET', rowController.signal)
     if (stale()) return
-    // Re-read a refresh that raced a detail update. Dropping the entire
-    // response would lose unrelated new rows. An append cannot overwrite
-    // existing rows, but a direct task link may finish before its row appears.
-    if (revision !== recordRevision && (!more || records === snapshot)) {
+    // A task or favorite can change on either side of the cursor while
+    // this page is in flight. Re-read only that page, keeping earlier rows.
+    if (revision !== recordRevision) {
       loadingRows = false
       return refreshRows(quiet, button, keyActivation)
     }
@@ -2004,11 +2084,15 @@ async function readDetail(id, collection = 'events') {
 async function showDetail(id, collection = 'events', button) {
   if (collection !== 'tasks') resetTaskLink()
   const request = ++dialogVersion
-  // Search, paging and preview selection can change inside the same dialog.
-  // A detached preview must never open its old record over the new search.
+  // A refresh or resize can replace the button without changing what the
+  // user is viewing. Match the list filters or the specific terminal record.
   const preview = button?.closest('.command-preview')
+  const filters = button?.closest('#rows') && filterKey
+  const bar = button?.closest('#statusbar')
   const origin = preview ? {} : null
-  const stale = () => request !== dialogVersion || (preview && !preview.isConnected)
+  const stale = () => request !== dialogVersion || (preview && !preview.isConnected) ||
+    (filters && (filterKey !== filters || listFilters().toString() !== filters)) ||
+    (bar && $('[data-act=detail]', bar)?.dataset.id !== id)
   const listed = listedRecord(id)
   const decision = taskRequests.get(Number(id))
   try {
@@ -2039,9 +2123,6 @@ async function showDetail(id, collection = 'events', button) {
     showError(root, e)
   }
 }
-function outputPosition(el) {
-  return el.scrollHeight - el.scrollTop - el.clientHeight < 4 ? null : el.scrollTop
-}
 function detailLine(v) {
   const duration = !active(v) && v.state !== 'pending' && v.updated > v.at
     ? `<span>${i('Clock3', 14)}${v.kind === 'task' ? '总耗时 ' : ''}${seconds(v.updated - v.at)}</span>`
@@ -2052,8 +2133,10 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
   const id = v.id
   const summary = commandOrigin?.events.get(id)
   if (summary) Object.assign(summary, { state: v.state, updated: v.updated, favorite: v.favorite })
-  const position = previousOutput ? outputPosition(previousOutput) : v.state === 'success' ? 0 : null
+  const outputView = captureCodeView(previousOutput, true) || { top: v.state === 'success' ? 0 : null }
+  const commandView = previousOutput && captureCodeView($('#cmdview', dialog))
   const dialogTop = previousOutput ? dialog.scrollTop : 0
+  const focused = previousOutput && $('.log-panel :focus', dialog)
   const job = v.kind === 'task',
     term = v.kind === 'terminal'
   const pending = v.state === 'pending'
@@ -2073,19 +2156,18 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
     `<div class="body">
  ${detailLine(v)}
  ${dl([['目标', v.label || v.target || '工作台', page !== 'history' && v.target], ['发起方', v.actor + ' · ' + v.source], ...(v.owner && v.owner !== 'admin' && v.owner !== 'system' ? [['令牌 ID', v.owner]] : []), ['来源 IP', v.ip || '—'], ...(v.timeout ? [['执行超时', v.timeout + ' 秒']] : []), ...(v.code != null ? [['退出码', v.code]] : [])])}
- ${pending ? info(decision ? '正在确认审批结果，请稍候。' : '请核对目标和完整命令。批准后将立即提交执行。', 'TriangleAlert') : ''}
+ ${pending ? info(decision ? '正在确认审批结果，请稍候。' : '请核对目标和完整命令，批准后即提交执行。', 'TriangleAlert') : ''}
  ${command ? `<div class="log-panel">
    <div class="log-section">
-     <div class="log-heading">${i('Terminal', 16)}${pending ? '待审批命令' : rejected ? '未执行的命令' : '执行命令'}${incomplete ? '' : favoriteButton(v)}${ib('Copy', '复制命令', 'copycode', 'cmdview')}</div>
-     <pre id="cmdview"></pre>
+     <div class="log-heading">${i('Terminal', 16)}${pending ? '待审批命令' : rejected ? '未执行的命令' : '执行命令'}<span class="copy-result" role="status"></span>${incomplete ? '' : favoriteButton(v)}${ib('Copy', '复制命令', 'copycode', 'cmdview')}</div>
+     <pre id="cmdview" role="region" tabindex="0" aria-label="命令内容"></pre>
    </div>
    ${job && !pending && !rejected ? `<div class="log-section">
-     <div class="log-heading">${i('AlignLeft', 16)}执行输出${ib('Copy', '复制执行输出', 'copycode', 'output')}</div>
-     <pre class="output" id="output" data-empty="${incomplete ? '正在重新读取输出…' : active(v) ? '等待输出…' : '暂无输出'}"></pre>
+     <div class="log-heading">${i('AlignLeft', 16)}执行输出<span class="copy-result" role="status"></span>${ib('Copy', '复制执行输出', 'copycode', 'output')}</div>
+     <pre class="output" id="output" role="region" tabindex="0" aria-label="执行输出" data-empty="${incomplete ? '正在重新读取输出…' : active(v) ? '等待输出…' : '暂无输出'}"></pre>
    </div>` : ''}
- </div><div id="copy-hint" class="note" role="status" hidden></div>` : term ? `<div class="record-summary" id="cmdview"></div>` :
+ </div>` : term ? `<div class="record-summary" id="cmdview"></div>` :
  `<div class="snippet"><pre id="cmdview"></pre>${ib('Copy', '复制内容', 'copycode', 'cmdview')}</div>`}
- ${v.message ? info(h(v.message), 'TriangleAlert') : ''}
  ${term ? '<div id="player"></div>' : ''}
  ${v.parent ? btn('ArrowUpRight', '关联记录 #' + v.parent, 'detail', v.parent) : ''}
  ${errorBox}</div><footer>${commandOrigin ? btn('ArrowLeft', commandOrigin.favorites ? '返回收藏' : '返回历史', 'close') : btn('', '关闭', 'close')}${action()}</footer>`,
@@ -2093,13 +2175,31 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
     kindIcons[v.kind],
   )
   const cmd = $('#cmdview', dialog)
-  if (cmd) cmd.textContent = v.review || v.detail
+  // Restore only the same log control. Footer actions change with task state.
+  if (focused) {
+    const next = focused.id ? document.getElementById(focused.id) : all('.log-panel button', dialog)
+      .find((b) => b.dataset.act === focused.dataset.act && b.dataset.id === focused.dataset.id)
+    next?.focus({ preventScroll: true })
+  }
+  if (command) showCode(cmd, v.review || v.detail || '', 'command', commandView)
+  else cmd.textContent = v.detail
+  function showMessage({ state, message }) {
+    if (!message) return
+    // Only plain, successful exits are routine. Keep any additional reason,
+    // including a truncated recording, visible above the player.
+    if (term && state === 'success' && (message === '终端已退出' || message === '终端已关闭')) {
+      cmd.textContent = [v.detail, message].filter(Boolean).join(' · ')
+      return
+    }
+    const anchor = $('#player, [data-act=detail], .error', dialog)
+    anchor.insertAdjacentHTML('beforebegin', info(h(message), 'TriangleAlert'))
+  }
+  showMessage(v)
   const output = $('#output', dialog)
   const copyOutput = $('[data-act=copycode][data-id=output]', dialog)
   if (output) {
-    output.textContent = v.output || ''
+    showCode(output, v.output || '', outputMode(v.detail), outputView)
     copyOutput.hidden = !v.output
-    output.scrollTop = position ?? output.scrollHeight
     dialog.scrollTop = dialogTop
   }
   if ((term || v.kind === 'command') && active(v)) {
@@ -2114,10 +2214,10 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
       if (detail) updateRecords([detail])
       $('.detail-line', dialog).outerHTML = detailLine({ ...v, ...final })
       if (final.code != null) $('dl', dialog).insertAdjacentHTML('beforeend', '<dt>退出码</dt><dd>' + h(final.code) + '</dd>')
-      // Counts omit the reason a session ended. Read it once, never the recording.
+      if (term) $('#player', dialog).dispatchEvent(new Event('recordend'))
+      // Counts omit the reason a session ended.
       const full = detail ? await api('events/' + id).catch(() => null) : final
-      if (cmd.isConnected && full?.id === id && full.message)
-        $('.error', dialog).insertAdjacentHTML('beforebegin', info(h(full.message), 'TriangleAlert'))
+      if (cmd.isConnected && full?.id === id) showMessage(full)
     })
   }
   if (term) await playRecording(v.id)
@@ -2143,10 +2243,8 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
           return displayDetail(b, output)
         }
         if (output && b.output && b.output !== output.textContent) {
-          const top = outputPosition(output)
-          output.textContent = b.output
+          showCode(output, b.output, outputMode(b.detail), captureCodeView(output, true))
           copyOutput.hidden = false
-          output.scrollTop = top ?? output.scrollHeight
         }
       } catch (e) {
         // Keep the reader's scroll position and any unrelated action error.
@@ -2168,7 +2266,7 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
       lockTaskActions()
       $('.detail-line .status', dialog).outerHTML = status(row.state)
       if (pending) {
-        cmd.textContent = v.detail
+        showCode(cmd, v.detail)
         $('.note.warning div', dialog).textContent = '任务状态已变化，正在重新读取详情。'
       }
       check()
@@ -2280,6 +2378,17 @@ async function taskAction(action, id) {
   }
   await verify()
 }
+function refreshTokenExpiry() {
+  if (page !== 'tokens') return
+  const now = Date.now() + serverOffset
+  for (const el of all('.token-mode [data-expires]')) {
+    const expires = Number(el.dataset.expires)
+    const expired = expires <= now
+    if (expired === el.classList.contains('expired')) continue
+    el.classList.toggle('expired', expired)
+    el.textContent = expired ? '已过期' : date(expires).slice(0, 10) + ' 到期'
+  }
+}
 function tokenRow(t, expanded) {
   const expired = t.expires <= Date.now() + serverOffset
   const targets = t.hosts.map((id) => {
@@ -2293,7 +2402,7 @@ function tokenRow(t, expanded) {
     <div class="token-name"><strong>${h(t.name)}</strong><small>ID · <code>${h(t.id)}</code></small></div>
     <div class="token-mode">
       <span class="permission${t.auto ? ' auto' : ''}">${i(t.auto ? 'Zap' : 'ShieldCheck', 15)}${t.auto ? '自动执行' : '逐条审批'}</span>
-      <small class="${expired ? 'expired' : ''}" title="${date(t.expires)}">${expired ? '已过期' : date(t.expires).slice(0, 10) + ' 到期'}</small>
+      <small data-expires="${h(t.expires)}" class="${expired ? 'expired' : ''}" title="${date(t.expires)}">${expired ? '已过期' : date(t.expires).slice(0, 10) + ' 到期'}</small>
     </div>
     <div class="last-use">上次调用<small title="${date(t.used)}">${t.used ? compact(t.used) : '未使用'}</small></div>
     <button type="button" class="btn danger" data-act="revoke" data-id="${h(t.id)}"
@@ -2633,7 +2742,7 @@ function settings() {
  <div class="field"><span>外观</span>${appearance(true)}</div>
  <div class="type-setting">
    ${field('终端字号', `<select id="size">${options(Object.fromEntries([12, 13, 14, 15, 16, 18, 20].map((x) => [x, x + ' px'])), String(fontSize))}</select>`)}
-   <div class="type-sample" aria-label="终端字号预览"><code><span>shell@aissh</span> <b>~</b> $ <i></i></code></div>
+   <div class="type-sample" aria-label="终端字号预览"><code></code><i aria-hidden="true"></i></div>
  </div>
  <div class="shortcuts"><span>${i('Search', 15)}快速连接</span><kbd>${jumpKey}</kbd><span>${i('Minimize', 15)}离开专注模式</span><kbd>Esc</kbd></div>
  ${btn('LogOut', '退出登录', 'logout')}</div>`,
@@ -2641,6 +2750,7 @@ function settings() {
     'Settings',
   )
   const sample = $('.type-sample', dialog)
+  showCode($('code', sample), 'ops@web:~$ ls -l', '')
   sample.style.fontSize = fontSize + 'px'
   $('#size').onchange = (e) => {
     sendSize(e.target.value)
@@ -2700,8 +2810,11 @@ function favoriteChanged({ id, favorite }) {
   recordRevision++
   const row = listedRecord(id)
   if (!row) {
+    // Canceling an edit preserves the old pages without another list read.
+    // Match new stars against their committed filters, never the IME text.
+    const editing = !rowController && records.length > 0
     if (favorite && $('#kind')?.value === 'favorites' && (!nextCursor || id >= nextCursor) &&
-      (!loadingRows || rowButton?.dataset.act === 'more')) addFavoriteRow(id)
+      (!loadingRows || editing || rowButton?.dataset.act === 'more')) addFavoriteRow(id)
     return
   }
   row.favorite = favorite
@@ -2772,24 +2885,12 @@ const actions = {
     input.dispatchEvent(new Event('input'))
   },
   composefile: (id, el) => {
+    copyRequest++
+    clearCopyResult()
     for (const b of all('button', el.parentNode)) b.setAttribute('aria-pressed', b === el)
     $('#setup-compose').textContent = composeSetup[id]
-    $('[role=status]', el.closest('.setup-command')).textContent = ''
   },
-  copycode: async (id, el) => {
-    const text = id ? document.getElementById(id).textContent : el.parentNode.textContent.trim()
-    if (await copy(text, el)) {
-      const status = $('.setup-command [role="status"]', el.parentNode)
-      if (status && document.getElementById(id).textContent === text) status.textContent = '已复制'
-      else toast('已复制')
-      const label = el.textContent
-      el.innerHTML = i('Check') + h(label)
-      setTimeout(() => {
-        if (status) status.textContent = ''
-        if (el.isConnected) el.innerHTML = i('Copy') + h(label)
-      }, 1400)
-    }
-  },
+  copycode: copyCode,
   sidebar: () => {
     if (page !== 'terminal') go('terminal')
     $('.shell').classList.toggle(compactScreen.matches ? 'mobile-open' : 'collapsed')
@@ -2809,6 +2910,7 @@ const actions = {
   closetab: (id) => closeTab(id, true),
   reconnect,
   clear: clearTerminal,
+  bottom: scrollBottom,
   full,
   addhost: () => hostForm(''),
   hostmenu: hostMenu,

@@ -119,6 +119,31 @@ module.exports = ({ login }) => {
       assert.equal(await p.getByRole('button', { name: new RegExp('撤销.*' + row.name + '.*' + row.id) }).count(), 1)
   })
 
+  test('the open token list marks expiry in place even without workspace management', async (t) => {
+    const now = Date.now()
+    let reads = 0
+    const grant = { id: 'demo', name: '临时授权', hosts: ['cloud'], expires: now + 90000 }
+    const p = await login(t, { direct: false, prepare: async (page) => {
+      await page.clock.install({ time: now })
+      await page.route('**/api/workspaces', r => r.fulfill({ json: { enabled: false, now, items: [] } }))
+      await page.route('**/api/tokens', r => {
+        reads++
+        return r.fulfill({ json: [grant] })
+      })
+    } })
+    await p.locator('nav [data-id=tokens]').click()
+    const stamp = p.locator('.token-mode small')
+    const toggle = p.locator('.grants summary')
+    await toggle.click()
+    await toggle.focus()
+    assert.match(await stamp.textContent(), /到期/)
+    await p.clock.fastForward(100000)
+    assert.equal(await stamp.textContent(), '已过期')
+    assert.equal(await p.locator('.grants[open]').count(), 1)
+    assert.ok(await toggle.evaluate(el => el === document.activeElement))
+    assert.equal(reads, 1)
+  })
+
   test('grant picker tracks temporary workspace time without a host change', async (t) => {
     const now = Date.now()
     let offset = 0

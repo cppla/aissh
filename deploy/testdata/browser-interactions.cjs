@@ -2,6 +2,81 @@ const { test } = require('node:test')
 const assert = require('node:assert/strict')
 
 module.exports = ({ login, targetFixture, url }) => {
+  test('mobile approval gives a long SSH target its own line above the history action', async (t) => {
+    const { p } = await targetFixture(t, [])
+    const job = { id: 4901, actor: 'demo', target: 'east', source: 'MCP', at: Date.now(), detail: 'df -h',
+      kind: 'task', state: 'pending', label: '预发布集群 · deploy@staging-east-01.internal.example.org:2222' }
+    await p.route('**/api/tasks?**', (r) => r.fulfill({ json: [job] }))
+    await p.route('**/api/events/' + job.id, (r) => r.fulfill({ json: job }))
+    await p.locator('nav [data-id=tasks]').click()
+    await p.locator('#rows .record[data-id="4901"]').click()
+    const target = p.locator('.detail-target')
+    assert.equal(await target.locator('span').textContent(), job.label)
+    for (const width of [320, 390, 430]) {
+      await p.setViewportSize({ width, height: 700 })
+      assert.ok(await target.evaluate((el) => {
+        const address = el.querySelector('span').getBoundingClientRect()
+        const history = el.querySelector('button').getBoundingClientRect()
+        return address.width >= el.clientWidth - 1 && history.top >= address.bottom
+      }), 'target is squeezed beside history at ' + width)
+    }
+  })
+
+  test('task drafts drop an expired space and show the selected SSH endpoint without losing text', async (t) => {
+    const now = Date.now()
+    const space = { id: 'cs-temp', name: '测试空间', workspace: { state: 'running', expires: now + 120000 } }
+    const ssh = { id: 'east', name: '预发布集群'.repeat(10), address: '2001:db8::1', port: 2200, user: 'ops' }
+    const { p, connections } = await targetFixture(t, [space, ssh])
+    let offset = 0
+    await p.route('**/api/workspaces', r => r.fulfill({ json: { enabled: true, limit: 8, now: now + offset, items: [space] } }))
+    await p.locator('#sidebar [data-act=connect][data-id=cs-temp]').click()
+    await p.locator('.tab.active .dot.open').waitFor()
+    await p.setViewportSize({ width: 320, height: 568 })
+    await p.locator('.tools [data-act=newtask]').click()
+    const target = p.locator('select[name=target]')
+    const command = p.locator('textarea[name=command]')
+    await command.fill('echo draft')
+    assert.equal(await target.inputValue(), space.id)
+    offset = 125000
+    await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await p.locator('[data-host=cs-temp] small').filter({ hasText: '已到期' }).waitFor({ state: 'attached' })
+    assert.equal(await target.inputValue(), '')
+    assert.ok(await target.locator('option[value=cs-temp]').evaluate((el) => el.matches(':disabled') && !el.selected))
+    assert.equal(await command.inputValue(), 'echo draft')
+    assert.ok(await command.evaluate(el => el === document.activeElement))
+    assert.match(await p.locator('#task-expiry').textContent(), /不可用/)
+    await target.selectOption('east')
+    assert.equal(await p.locator('#task-endpoint').textContent(), 'ops@[2001:db8::1]:2200')
+    assert.ok(await p.locator('dialog').evaluate(el => el.scrollWidth <= el.clientWidth))
+    await target.selectOption('cloud')
+    assert.equal(await p.locator('#task-endpoint').isVisible(), false)
+    assert.deepEqual(connections, ['cloud', space.id])
+  })
+
+  test('quick connect tracks time-only workspace updates without changing the selection', async (t) => {
+    const now = Date.now()
+    const space = { id: 'cs-temp', name: '临时空间', workspace: { state: 'running', expires: now + 90000 } }
+    const { p, connections } = await targetFixture(t, [space])
+    let offset = 0
+    await p.route('**/api/workspaces', r => r.fulfill({ json: { enabled: true, limit: 8, now: now + offset, items: [space] } }))
+    await p.keyboard.press('Control+k')
+    const search = p.locator('#jump-search')
+    const current = p.locator('#jump-results [aria-selected=true]')
+    await search.press('ArrowDown')
+    assert.equal(await current.getAttribute('data-id'), space.id)
+    for (const [elapsed, label] of [[60000, '剩余 1 分钟'], [95000, '已到期']]) {
+      offset = elapsed
+      await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+      await p.locator('[data-host=cs-temp] small').filter({ hasText: label }).waitFor({ state: 'attached' })
+      assert.ok((await current.textContent()).includes(label))
+      assert.equal(await current.getAttribute('data-id'), space.id)
+    }
+    assert.equal(await p.locator('#jump-action').textContent(), '管理空间')
+    await search.press('Enter')
+    await p.locator('.space-summary[data-state=expired]').waitFor()
+    assert.deepEqual(connections, ['cloud'])
+  })
+
   test('host editor reports a conflict before the host list finishes refreshing', async (t) => {
     const host = { id: 'east', name: 'East', user: 'demo', port: 22, address: 'east.example', auth: 'password',
       fingerprint: 'demo', revision: 'one' }

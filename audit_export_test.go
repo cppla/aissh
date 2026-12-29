@@ -116,7 +116,7 @@ func TestHistoryReadsCommittedEventsDuringWrite(t *testing.T) {
 		t.Fatalf("mirror and history disagree: %+v", batch)
 	}
 	replay := httptest.NewRecorder()
-	must(t, s.recording(ctx, replay, 1))
+	must(t, s.recording(ctx, replay, 1, 0))
 	if replay.Body.String() != "[]\n" {
 		t.Fatal("playback exposed an uncommitted frame")
 	}

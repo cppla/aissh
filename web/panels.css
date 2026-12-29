@@ -28,6 +28,8 @@ dialog::backdrop {
 @keyframes appear {
   from { opacity: 0; transform: translateY(6px) scale(.987); }
 }
+/* Keep log scroll offsets and terminal cells on their final pixel grid. */
+dialog:is(.detail, .large)[open] { animation-name: dialog-fade; }
 /* Keep the insertion point stationary as the touch keyboard opens. */
 @media (any-pointer: coarse), (max-width: 820px) {
   dialog[open] { animation-name: dialog-fade; }
@@ -83,6 +85,7 @@ dialog footer {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 .addr { grid-template-columns: 1fr 106px; }
+#task-endpoint { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 #credentials { gap: 15px; }
 #pin:empty, #warning:empty, #pin:not(:empty) + .note { display: none; }
 .note, .pin, .error {
@@ -136,9 +139,7 @@ dialog footer {
   border-radius: 10px;
   padding: 0 15px;
 }
-.type-sample span { color: var(--success); font-weight: 600; }
-.type-sample b { color: var(--info); }
-.type-sample i { display: inline-block; width: .57em; height: 1.24em; vertical-align: -.25em; background: var(--bright); }
+.type-sample i { width: .57em; height: 1.24em; background: var(--bright); }
 .shortcuts {
   display: grid;
   grid-template-columns: 1fr auto;
@@ -258,10 +259,6 @@ dialog.palette[open] { display: flex; flex-direction: column; }
 @media (any-pointer: coarse) {
   .detail-target button { min-height: 34px; }
 }
-@media (max-width: 370px) {
-  .detail-target { flex-wrap: wrap; gap: 5px; }
-  .detail-target button { margin-left: -6px; }
-}
 .log-panel {
   border: 1px solid var(--line);
   border-radius: 12px;
@@ -282,6 +279,17 @@ dialog.palette[open] { display: flex; flex-direction: column; }
 }
 .log-section + .log-section { border-top: 1px solid var(--line); }
 .log-heading > .icon { color: var(--accent); }
+.copy-result { color: var(--warn); font-size: 12px; }
+.copy-result:empty { display: none; }
+.command-links .copy-result { margin-right: auto; }
+/* Keep a few lines of the selection next to a manual copy prompt. */
+.log-heading { scroll-margin-block-end: 4em; }
+.command-actions:has(.copy-result:not(:empty)) { scroll-margin-block-start: 4em; }
+:is(.log-heading, .command-actions):has([data-copied]) .copy-result, [data-copied] { color: var(--success); }
+.log-panel pre:focus-visible, .command-preview pre:focus-visible {
+  outline: 2px solid var(--bright);
+  outline-offset: -2px;
+}
 .log-heading .ib { margin-left: auto; height: 29px; width: 29px; border-radius: 7px; }
 .log-heading .ib .icon { width: 15px; }
 .log-panel pre {
@@ -914,6 +922,9 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 }
 @media (max-width: 549px) {
   .detail dl, .large dl { grid-template-columns: 62px minmax(0, 1fr); }
+  .detail-target { flex-wrap: wrap; gap: 5px 12px; }
+  .detail-target span { flex: auto; }
+  .detail-target button { margin-inline: -6px 0; }
 }
 @media (max-width: 420px) {
   dialog footer .btn, .palette-actions .btn { padding-inline: 9px; }

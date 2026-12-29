@@ -284,7 +284,7 @@ func TestServerExportFlushError(t *testing.T) {
 func TestServerEmbeddedWeb(t *testing.T) {
 	handler := (&App{}).router()
 	for _, name := range []string{
-		"index.html", "app.js", "term.js", "history.js", "guide.js", "client-guide.js",
+		"index.html", "app.js", "term.js", "highlight.js", "syntax.js", "history.js", "guide.js", "client-guide.js",
 		"style.css", "panels.css", "history.css", "guide.css",
 		"vendor/icons.js", "vendor/xterm.js",
 	} {

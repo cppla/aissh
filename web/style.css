@@ -31,6 +31,8 @@
   --warn-bg: #fff3d9;
   --info: #1a61af;
   --info-bg: #eaf3ff;
+  --syntax-flag: #056e87;
+  --syntax-value: #8544a2;
   --scroll: #cecfce;
   --shade: #14161924;
   --ring: #ff631f27;
@@ -84,6 +86,8 @@
   --warn-bg: #3d2c16;
   --info: #8ebdf8;
   --info-bg: #1c2c44;
+  --syntax-flag: #83d9e9;
+  --syntax-value: #cfb3ff;
   --scroll: #484a51;
   --shade: #00000080;
   --ring: #ff692823;
@@ -1209,6 +1213,18 @@ summary small { flex: none; font-weight: 400; font-size: 11px; padding: 0 2px; m
 .screen, .replay { box-sizing: content-box; overflow: hidden; }
 /* Avoid a black seam around the DOM renderer at fractional pixel scales. */
 .xterm .xterm-viewport { background-color: var(--console); }
+/* Keep the same glyph metrics and cell widths as the original terminal. */
+[data-hl] { font-weight: inherit; }
+[data-hl=host], [data-hl=exec], [data-hl=string], [data-hl=success] { color: var(--success); }
+[data-hl=path], [data-hl=key] { color: var(--info); }
+[data-hl=flag] { color: var(--syntax-flag); }
+[data-hl=value], [data-hl=operator] { color: var(--syntax-value); }
+[data-hl=time], [data-hl=comment] { color: var(--muted); }
+[data-hl=warn] { color: var(--warn); }
+[data-hl=error] { color: var(--danger); }
+[data-hl=command], [data-hl=host], [data-hl=error], [data-hl=warn], [data-hl=success] {
+  text-shadow: .035em 0 currentColor;
+}
 #statusbar {
   min-height: calc(35px + env(safe-area-inset-bottom));
   flex: none;
@@ -1231,6 +1247,13 @@ summary small { flex: none; font-weight: 400; font-size: 11px; padding: 0 2px; m
 }
 #statusbar button:hover { color: var(--accent); background: var(--active); }
 #statusbar [data-act='reconnect'] { color: var(--accent); font-weight: 560; }
+#statusbar #to-bottom {
+  flex: none;
+  color: var(--accent);
+  font-weight: 550;
+  margin-inline: 0;
+  gap: 3px;
+}
 .path { color: var(--text); }
 .size, .path, .encoding { font: 11.5px var(--mono); }
 .size { white-space: nowrap; }
@@ -1382,6 +1405,8 @@ summary small { flex: none; font-weight: 400; font-size: 11px; padding: 0 2px; m
 }
 @media (max-width: 460px) {
   .tools > .ib:not(.focus-mode) { display: none; }
+  #statusbar #to-bottom { width: 32px; background: var(--active); }
+  #to-bottom span { display: none; }
 }
 @media (max-width: 420px) {
   .tabbar:has(.tab-picker) .tools .btn { padding: 0; width: 34px; }
@@ -1408,7 +1433,7 @@ summary small { flex: none; font-weight: 400; font-size: 11px; padding: 0 2px; m
   .tab > button:first-child { gap: 5px; padding-inline: 7px; }
   .tab-picker { font-size: 12px; gap: 4px; padding-inline: 7px 2px; }
   #statusbar { gap: 6px; padding-inline: 9px; }
-  #statusbar:has(.connection.open) button .icon { display: none; }
+  #statusbar:has(.connection.open) [data-act='detail'] .icon { display: none; }
 }
 @media (max-width: 319px) {
   .top { padding-inline: 6px; }

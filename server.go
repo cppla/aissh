@@ -232,7 +232,14 @@ func (a *App) router() http.Handler {
 		if err != nil {
 			return err
 		}
-		return a.recording(r.Context(), w, id)
+		var offset int
+		if values, ok := r.URL.Query()["offset"]; ok {
+			offset, err = strconv.Atoi(values[0])
+			if err != nil || offset < 0 || len(values) != 1 {
+				return fail(400, "无效的回放起始位置")
+			}
+		}
+		return a.recording(r.Context(), w, id, offset)
 	})
 	admin("GET /api/counts", func(w http.ResponseWriter, r *http.Request, u Actor) error {
 		var pending, running int
