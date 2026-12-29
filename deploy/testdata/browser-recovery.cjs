@@ -684,6 +684,33 @@ test('quick connect retires an automatic choice when a tag becomes ambiguous or 
   assert.deepEqual(connections, ['cloud', 'primary'])
 })
 
+test('quick connect reveals an offscreen choice before a separate Enter can open it', async (t) => {
+  const hosts = Array.from({ length: 18 }, (_, n) => ({
+    id: 'host' + n, name: n ? 'api-' + n : 'api', address: 'api-' + n + '.example', user: 'ops', port: 22,
+  }))
+  const { p, connections } = await targetFixture(t, hosts)
+  await p.keyboard.press('Control+k')
+  const search = p.locator('#jump-search')
+  await search.fill('api')
+  const choice = p.locator('#jump-results [aria-selected=true]')
+  const visible = () => choice.evaluate((el) => {
+    const r = el.getBoundingClientRect(), list = el.closest('.matches').getBoundingClientRect()
+    return r.top >= list.top - 1 && r.bottom <= list.bottom + 1
+  })
+  await p.locator('.matches').evaluate((el) => { el.scrollTop = el.scrollHeight })
+  assert.equal(await visible(), false)
+  await p.keyboard.down('Enter')
+  await p.keyboard.down('Enter')
+  await p.keyboard.up('Enter')
+  assert.ok(await p.locator('#jump-hint').isVisible())
+  assert.equal(await visible(), true)
+  assert.equal(await choice.getAttribute('data-id'), 'host0')
+  assert.deepEqual(connections, ['cloud'])
+  await search.press('Enter')
+  await p.locator('#statusbar .connection.open + .path').filter({ hasText: 'api-0.example' }).waitFor()
+  assert.deepEqual(connections, ['cloud', 'host0'])
+})
+
 test('quick connect keeps a moved selection visible and never replaces a removed one', async (t) => {
   const host = { address: 'demo.example', user: 'ops', port: 22 }
   const backup = { ...host, name: 'db-backup', id: 'backup' }

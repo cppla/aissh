@@ -21,18 +21,33 @@ function paint(el, text, ranges, base = 0, first = 0) {
   el.replaceChildren(fragment)
 }
 
-// A poll can repaint a single log or replace the whole task dialog. Save
-// offsets in the original text because the new token boundaries can differ.
+// Save text offsets, not DOM nodes. A poll or a return from a nested
+// detail can replace the whole dialog and change token boundaries.
+function textOffset(el, range) {
+  const prefix = range.cloneRange()
+  prefix.setStart(el, 0)
+  prefix.setEnd(range.startContainer, range.startOffset)
+  return prefix.toString().length
+}
+function textPoint(el, offset, end = false) {
+  const nodes = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+  for (let node; (node = nodes.nextNode()); offset -= node.length)
+    if (offset < node.length || (end && offset === node.length)) return [node, offset]
+}
 export function captureCodeView(el, follow = false) {
   if (!el) return
   const view = { top: el.scrollTop, left: el.scrollLeft }
+  if (!follow && view.top && readers.has(el)) {
+    // The phone can rotate while the command preview is closed.
+    rememberLine(el)
+    const { point, ...reading } = readers.get(el)
+    if (point) reading.index = textOffset(el, point)
+    view.reading = reading
+  }
   const selection = window.getSelection()
   const range = selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0)
   if (range && el.contains(range.commonAncestorContainer)) {
-    const prefix = range.cloneRange()
-    prefix.setStart(el, 0)
-    prefix.setEnd(range.startContainer, range.startOffset)
-    view.start = prefix.toString().length
+    view.start = textOffset(el, range)
     view.excerpt = range.toString()
     view.backwards = selection.anchorNode === range.endContainer && selection.anchorOffset === range.endOffset
     // WebKit can leave a partial selection after the old nodes are removed.
@@ -42,23 +57,97 @@ export function captureCodeView(el, follow = false) {
 }
 
 function restoreCodeView(el, text, view) {
-  const { start, excerpt, backwards } = view
+  const { start, excerpt, backwards, reading } = view
   if (excerpt && text.startsWith(excerpt, start)) {
-    const nodes = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
-    const end = start + excerpt.length
-    let offset = 0, first
-    for (let node; (node = nodes.nextNode()); offset += node.length) {
-      if (!first && start < offset + node.length) first = [node, start - offset]
-      if (end > offset + node.length) continue
-      const last = [node, end - offset]
-      const [anchor, focus] = backwards ? [last, first] : [first, last]
-      window.getSelection().setBaseAndExtent(...anchor, ...focus)
-      break
-    }
+    const first = textPoint(el, start)
+    const last = textPoint(el, start + excerpt.length, true)
+    const [anchor, focus] = backwards ? [last, first] : [first, last]
+    window.getSelection().setBaseAndExtent(...anchor, ...focus)
   }
   el.scrollLeft = view.left || 0
-  el.scrollTop = view.top ?? el.scrollHeight
+  if (reading && (el.clientWidth !== reading.width || el.clientHeight !== reading.height)) {
+    const spot = reading.index != null && textPoint(el, reading.index)
+    if (spot) {
+      reading.point = document.createRange()
+      reading.point.setStart(...spot)
+    }
+    alignLine(el, reading)
+  } else el.scrollTop = view.top ?? el.scrollHeight
 }
+
+// Wrapped logs can gain thousands of pixels on rotation. Track a visible
+// character instead of estimating its position from the old scrollTop.
+const readers = new WeakMap()
+const contentHeight = (el) => el.scrollHeight - 2 * parseFloat(getComputedStyle(el).paddingTop)
+function rememberLine(el) {
+  const view = readers.get(el)
+  // A scroll event caused by the layout itself can precede ResizeObserver.
+  if (!view || view.width !== el.clientWidth || view.height !== el.clientHeight) return
+  view.top = el.scrollTop
+  view.tail = view.top > 0 && el.scrollHeight - el.clientHeight - view.top < 2
+  view.point = null
+  view.fraction = 0
+  const box = el.getBoundingClientRect()
+  const selection = getSelection()
+  if (selection && !selection.isCollapsed && el.contains(selection.anchorNode) && el.contains(selection.focusNode)) {
+    const range = selection.getRangeAt(0).cloneRange()
+    // Selecting a whole colored word can put the boundary on its wrapper.
+    const child = range.startContainer.childNodes[range.startOffset]
+    if (child) range.setStart(child.firstChild || child, 0)
+    range.collapse(true)
+    const rect = range.getBoundingClientRect()
+    if (rect.height && rect.top >= box.top && rect.bottom <= box.bottom) {
+      view.point = range
+      view.selected = true
+      view.offset = rect.top - box.top
+      return
+    }
+  }
+  if (!view.top || view.tail) return
+  // If the dialog itself hides the first line, fall back to the progress
+  // through the text, independent of the viewport height and padding.
+  view.fraction = view.top / contentHeight(el)
+  const style = getComputedStyle(el)
+  const x = box.left + parseFloat(style.paddingLeft) + 2
+  const y = box.top + parseFloat(style.lineHeight) / 2
+  const caret = document.caretPositionFromPoint?.(x, y)
+  const range = caret ? document.createRange() : document.caretRangeFromPoint?.(x, y)
+  if (caret) range.setStart(caret.offsetNode, caret.offset)
+  if (!range || !el.contains(range.startContainer)) return
+  const rect = range.getBoundingClientRect()
+  if (rect.height) {
+    view.point = range
+    view.selected = false
+    view.offset = rect.top - box.top - parseFloat(style.paddingTop)
+  }
+}
+function alignLine(el, view) {
+  if (view.point) {
+    const offset = view.point.getBoundingClientRect().top - el.getBoundingClientRect().top
+    const inset = view.selected ? 0 : parseFloat(getComputedStyle(el).paddingTop)
+    el.scrollTop += offset - Math.min(view.offset + inset, el.clientHeight - 24)
+  } else if (view.tail) el.scrollTop = el.scrollHeight
+  else el.scrollTop = view.fraction ? view.fraction * contentHeight(el) : 0
+}
+document.addEventListener('selectionchange', () => {
+  const node = getSelection()?.anchorNode
+  const el = (node?.parentElement || node)?.closest?.('pre')
+  if (el && readers.has(el)) rememberLine(el)
+})
+const reflow = new ResizeObserver((entries) => {
+  for (const { target: el } of entries) {
+    if (!el.isConnected) {
+      reflow.unobserve(el)
+      continue
+    }
+    const view = readers.get(el)
+    if (view.width === el.clientWidth && view.height === el.clientHeight) continue
+    view.width = el.clientWidth
+    view.height = el.clientHeight
+    alignLine(el, view)
+    view.top = el.scrollTop
+  }
+})
 
 // Keep large task results cheap to refresh. Always preserve the entire
 // text, including blank lines and any unstyled middle, for review and copy.
@@ -87,6 +176,16 @@ export function showCode(el, text = '', mode = 'command', view) {
   if (ranges.length > 2048) ranges.splice(1024, ranges.length - 2048)
   paint(el, text, ranges)
   if (view) restoreCodeView(el, text, view)
+  if (el.matches('pre')) {
+    if (!readers.has(el)) {
+      el.addEventListener('scroll', () => {
+        if (readers.get(el).top !== el.scrollTop) rememberLine(el)
+      })
+      reflow.observe(el)
+    }
+    readers.set(el, { width: el.clientWidth, height: el.clientHeight })
+    rememberLine(el)
+  }
 }
 
 // A single write can scroll the entire prompt out of view. Bound the

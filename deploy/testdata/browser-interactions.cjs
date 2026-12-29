@@ -53,6 +53,74 @@ module.exports = ({ login, targetFixture, url }) => {
     assert.deepEqual(connections, ['cloud', space.id])
   })
 
+  test('identical host names remain distinct across task, history, connection and grant choices', async (t) => {
+    const base = { name: 'api', user: 'ops', port: 22, address: 'east.example' }
+    const hosts = [{ ...base, id: 'east' }, { ...base, id: 'west', address: '2001:db8::2', port: 2222 },
+      { ...base, id: 'same-a', name: '同名' }, { ...base, id: 'same-b', name: '同名' }]
+    const { p, connections } = await targetFixture(t, hosts)
+    await p.locator('.tools [data-act=newtask]').click()
+    const target = p.locator('select[name=target]')
+    const labels = await target.locator('option').allTextContents()
+    assert.equal(labels[0], 'CloudShell')
+    assert.match(labels[1], /ops@east.example:22/)
+    assert.ok(labels[2].includes('ops@[2001:db8::2]:2222'))
+    assert.ok(labels[3].includes('same-a') && labels[4].includes('same-b'))
+    await target.selectOption('same-b')
+    assert.match(await p.locator('#task-endpoint').textContent(), /same-b/)
+    await p.keyboard.press('Escape')
+    await p.locator('[data-act=commands]').click()
+    assert.deepEqual((await p.locator('#command-target option').allTextContents()).slice(1), labels)
+    await p.keyboard.press('Escape')
+    await p.keyboard.press('Control+k')
+    await p.locator('#jump-search').fill('同名')
+    assert.equal(await p.locator('#jump-results [aria-selected=true]').count(), 0)
+    assert.match(await p.locator('#jump-results [data-id=same-b]').textContent(), /same-b/)
+    await p.keyboard.press('Escape')
+    await p.locator('nav [data-id=tokens]').click()
+    await p.locator('[data-act=newtoken]').click()
+    assert.match(await p.locator('.checks label:has([value=same-b]) small').textContent(), /same-b/)
+    assert.deepEqual(connections, ['cloud'])
+  })
+
+  test('sidebar and terminal labels distinguish SSH ports and identical entries', async (t) => {
+    const host = { name: 'api', user: 'ops', address: 'east.example', port: 22 }
+    const { p, connections } = await targetFixture(t, [
+      { ...host, id: 'east' }, { ...host, id: 'west', port: 2222 },
+      { ...host, id: 'same-a', name: '归档' }, { ...host, id: 'same-b', name: '归档' },
+    ])
+    const connect = (id) => p.locator('#sidebar [data-act=connect][data-id="' + id + '"]')
+    const expected = { east: 'api:22', west: 'api:2222', 'same-a': 'same-a', 'same-b': 'same-b' }
+    for (const [id, hint] of Object.entries(expected)) {
+      assert.ok((await connect(id).textContent()).includes(hint))
+      await connect(id).click()
+      await p.locator('#statusbar .connection.open').waitFor()
+      assert.ok((await p.locator('#tabs .active span').textContent()).includes(hint))
+    }
+    assert.deepEqual(connections, ['cloud', ...Object.keys(expected)])
+    assert.match(await p.locator('#statusbar .path').textContent(), /same-b/)
+    await p.setViewportSize({ width: 390, height: 844 })
+    const tabs = await p.locator('.tab-picker option').allTextContents()
+    assert.ok(tabs[3].includes('same-a') && tabs[4].includes('same-b'))
+  })
+
+  test('quick connect retires a disconnected badge without switching the choice', async (t) => {
+    let socket
+    const p = await login(t, { direct: false, prepare: (page) =>
+      page.routeWebSocket('**/api/terminal/**', (ws) => {
+        socket = ws
+        ws.send(JSON.stringify({ state: 'open', message: '1' }))
+      }) })
+    await p.locator('.connection.open').waitFor()
+    await p.keyboard.press('Control+k')
+    const selected = p.locator('#jump-results [aria-selected=true]')
+    const badge = selected.locator('.live-session')
+    assert.equal(await badge.count(), 1)
+    await socket.close()
+    await p.locator('.connection.closed').waitFor({ state: 'attached' })
+    assert.equal(await badge.count(), 0)
+    assert.equal(await selected.getAttribute('data-id'), 'cloud')
+  })
+
   test('quick connect tracks time-only workspace updates without changing the selection', async (t) => {
     const now = Date.now()
     const space = { id: 'cs-temp', name: '临时空间', workspace: { state: 'running', expires: now + 90000 } }

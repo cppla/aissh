@@ -91,10 +91,11 @@ function pasteReview(v, destination) {
 function commandActions(v, destination, confirm = false) {
   const copy = reusable(v)
   const oneLine = copy && singleLine(v.detail)
-  const fill = destination && oneLine
+  const fill = oneLine && destination?.available()
   const cross = fill && v.target !== destination.id
   const hint = !copy ? '此记录仅供查看' : !oneLine ? '仅支持填入单行命令'
-    : !destination ? '选择已连接的终端后可填入' : cross && !confirm ? '跨主机需再次确认' : '填入后需手动回车'
+    : !destination ? '选择已连接的终端后可填入' : !fill ? '当前终端暂不可填入'
+    : cross && !confirm ? '跨主机需再次确认' : '填入后需手动回车'
   const target = fill && h(destination.name)
   const review = confirm ? `data-confirm aria-describedby="paste-review" aria-label="确认填入 ${target}"` : ''
   return `<div class="command-actions">
@@ -138,7 +139,24 @@ export function commandBrowser(saved) {
     if (id && !findHost(id)) target.add(new Option('已移除的目标', id, true, true))
   }
   targets(saved?.target)
-  input.addEventListener('targetschange', () => targets(target.value))
+  // A disconnect, a rename or an editor taking over the terminal retires
+  // an open confirmation. Never bind it to a different socket on refresh.
+  function refreshDestination() {
+    const preview = $('.command-preview', box)
+    if (!preview || !destination) return
+    const v = events.get(Number(preview.parentElement.dataset.event))
+    if (!v || !reusable(v) || !singleLine(v.detail)) return
+    if (!!$('[data-fill]', preview) === !!destination.available()) return
+    const actions = $('.command-actions', preview)
+    const focused = actions.contains(document.activeElement)
+    actions.outerHTML = commandActions(v, destination)
+    if (focused) $('#command-value', preview).focus({ preventScroll: true })
+  }
+  box.addEventListener('terminalchange', refreshDestination)
+  input.addEventListener('targetschange', () => {
+    targets(target.value)
+    refreshDestination()
+  })
   // Only keep summaries while the nested detail is open. Never put a search,
   // a terminal reference or a command in the URL or browser storage.
   input.addEventListener('remember', ({ detail }) => {
@@ -332,6 +350,17 @@ export function commandBrowser(saved) {
     if (next) $('button', next)?.focus()
     else if (e.key === 'ArrowUp') input.focus()
   }
+  function expand(row, v, view) {
+    $('.command-summary', row).setAttribute('aria-expanded', 'true')
+    row.insertAdjacentHTML('beforeend', `<div class="command-preview"><pre id="command-value" role="region" tabindex="0" aria-label="命令内容"></pre>${commandActions(v, destination)}</div>`)
+    showCode($('#command-value', row), v.detail, 'command', view)
+  }
+  // Chromium clears an excerpt on mouse down, before the detail request.
+  box.onmousedown = (e) => {
+    if (e.button !== 0 || !e.target.closest('[data-act=detail]')) return
+    const selection = getSelection()
+    if (!selection.isCollapsed && $('#command-value', box)?.contains(selection.anchorNode)) e.preventDefault()
+  }
   box.onclick = (e) => {
     const button = e.target.closest('button')
     if (!button || button.getAttribute('aria-disabled') === 'true') return
@@ -354,9 +383,7 @@ export function commandBrowser(saved) {
       }
       error.hidden = true
       if (expanded) return
-      button.setAttribute('aria-expanded', 'true')
-      row.insertAdjacentHTML('beforeend', `<div class="command-preview"><pre id="command-value" role="region" tabindex="0" aria-label="命令内容"></pre>${commandActions(v, destination)}</div>`)
-      showCode($('#command-value', row), v.detail)
+      expand(row, v)
       row.scrollIntoView({ block: 'nearest' })
     } else if (button.matches('[data-fill], [data-cancel-fill]') && reusable(v)) {
       if (e.detail > 1) return
@@ -391,7 +418,7 @@ export function commandBrowser(saved) {
   const next = remaining.find((id) => id <= saved.id) ?? remaining.at(-1)
   const row = next && $(`[data-event="${next}"]`, box)
   // Rebuild the preview so a previous cross-host confirmation cannot carry over.
-  if (next === saved.id) $('.command-summary', row).click()
+  if (next === saved.id) expand(row, events.get(next), saved.view)
   box.scrollTop = saved.top
   if (row) {
     // Removing a star can remove the original row. Focus its neighbor, but

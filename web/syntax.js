@@ -19,8 +19,11 @@ function matchPrompt(text, inFile) {
 }
 
 export function outputMode(command = '') {
-  if (/[|;&<>]/.test(command)) return ''
-  const cmd = command.trim().replace(/^(?:(?:sudo|command|env|[A-Za-z_]\w*=\S*)\s+|\/(?:usr\/)?bin\/)+/, '')
+  return command.length <= 4096 ? shell(command, 0) : ''
+}
+
+function programMode(command) {
+  const cmd = command.trimEnd().replace(/^\/(?:usr\/)?bin\//, '')
   if (/^(?:ls|ll|la)(?:\s|$)/.test(cmd)) return 'list'
   if (/^systemctl(?:\s|$)/.test(cmd)) return 'service'
   if (/^ping6?\s/.test(cmd)) return 'ping'
@@ -40,8 +43,10 @@ export function contextHint(text) {
   if (script.test(text)) return 'shell'
 }
 
-function shell(text, start, add) {
-  let first = true
+// Use the same tokens for the command colors and the following output.
+// In "sudo -u app cat file", app is the option's value, not the program.
+function shell(text, start, add = () => {}) {
+  let first = true, wrapper = '', argument = false, program
   const words = /"(?:\\.|[^"\\])*"?|'[^']*'?|[|&;()<>]+|(?:\\.|[^\s"'|&;()<>\\])+/g
   words.lastIndex = start
   for (let match; (match = words.exec(text));) {
@@ -52,7 +57,16 @@ function shell(text, start, add) {
     }
     if (/^[|&;()<>]/.test(word)) {
       add(at, words.lastIndex, 'operator')
-      if (!/[<>]/.test(word)) first = true
+      if (!/[<>]/.test(word)) {
+        first = true
+        wrapper = ''
+        argument = false
+      }
+      continue
+    }
+    if (argument) {
+      add(at, words.lastIndex, /^['"]/.test(word) ? 'string' : 'value')
+      argument = false
       continue
     }
     const assignment = first && word.match(/^[A-Za-z_]\w*=/)
@@ -61,6 +75,9 @@ function shell(text, start, add) {
       continue
     }
     if (/^--?[\w-]/.test(word)) {
+      if (wrapper === 'sudo') argument = /^(?:-[ughpCDRT]|--(?:user|group|host|prompt|chdir|chroot|command-timeout))$/.test(word)
+      if (wrapper === 'env') argument = /^(?:-u|--unset|-C|--chdir)$/.test(word)
+      if (wrapper === 'command' && /^-[vV]$/.test(word)) first = false
       const end = at + word.split('=', 1)[0].length
       add(at, end, 'flag')
       if (text[end] === '=' && text[end + 1] === '/') add(end + 1, words.lastIndex, 'path')
@@ -69,11 +86,19 @@ function shell(text, start, add) {
     const kind = /^['"]/.test(word) ? 'string' : word.startsWith('$') ? 'value'
       : first ? 'command' : /^(?:~|\.{0,2}\/)/.test(word) ? 'path' : ''
     if (kind) add(at, words.lastIndex, kind)
-    first = first && (text[at - 1] === '=' || /^(?:sudo|env|command|exec|then|do|else|if)$/.test(word))
+    if (!first || text[at - 1] === '=') continue
+    const name = word.replace(/^\/(?:usr\/)?bin\//, '')
+    wrapper = /^(?:sudo|env|command|exec)$/.test(name) ? name : ''
+    first = !!wrapper || /^(?:then|do|else|if)$/.test(name)
+    if (!first) program ??= at
   }
+  if (program == null || /[|;&<>\r\n]/.test(text.slice(start))) return ''
+  return programMode(text.slice(program))
 }
 
 function level(word) {
+  if (/^info$/i.test(word)) return 'key'
+  if (/^(debug|trace)$/i.test(word)) return 'comment'
   if (/^warn/i.test(word) || word === '警告') return 'warn'
   if (/^(ok|success|成功)$/i.test(word)) return 'success'
   return 'error'
@@ -81,7 +106,8 @@ function level(word) {
 
 function config(text, add) {
   // Consume clocks and endpoints before interpreting a colon as a field separator.
-  const tokens = /"(?:\\.|[^"\\])*"?|'[^']*'?|#[^\n]*|(?:\w+:\/\/|[~.]?\/|\.\.\/)[^\s,;"'{}\[\]]*|\d\d:\d\d:\d\d|(?:\d{1,3}\.){3}\d{1,3}:\d+|[\p{L}\p{M}\p{N}_.-]+/gu
+  const tokens = /"(?:\\.|[^"\\])*"?|'[^']*'?|#[^\n]*|(?:\w+:\/\/|~?\/|[\p{L}\p{M}\p{N}_.-]+(?::\d+)?\/)[^\s,;"'{}\[\]]*|\d\d:\d\d:\d\d|(?:\d{1,3}\.){3}\d{1,3}:\d+|[\p{L}\p{M}\p{N}_.-]+/gu
+  const media = /^(?:content-type|accept):/i.test(text)
   const directive = /^\s*[\w.-]+\s.*[;{]\s*$/.test(text) ? text.search(/\S/) : -1
   let severity = false
   for (const { 0: word, index } of text.matchAll(tokens)) {
@@ -90,10 +116,10 @@ function config(text, add) {
     const value = quoted ? word.slice(1, -1) : word
     let kind = ''
     if (word[0] === '#') kind = 'comment'
-    else if (!quoted && word.includes('/')) kind = 'path'
+    else if (!quoted && word.includes('/')) kind = media ? 'value' : 'path'
     else if (!quoted && word.includes(':')) kind = /^\d\d:/.test(word) ? 'time' : 'value'
     else if (index === directive || /^\s*[:=]/.test(text.slice(end))) kind = 'key'
-    else if (severity && value.match(levels)?.[0] === value) kind = level(value)
+    else if (severity && (value.match(levels)?.[0] === value || /^(?:info|debug|trace)$/i.test(value))) kind = level(value)
     else if (quoted) kind = 'string'
     else if (/^(?:true|false|null|-?\d+(?:\.\d+)?)$/.test(word)) kind = 'value'
     severity = kind === 'key' && /^(?:level|severity|status)$/i.test(value)
@@ -175,8 +201,26 @@ function output(text, mode, add) {
     }
     return
   }
+  // An access log can contain arbitrary level names in its URL, referrer
+  // or user agent. Only the response code describes this request.
+  const http = text.match(/^\s*(?:< )?HTTP\/\d(?:\.\d)?\s+([1-5]\d\d)(?=\s|$)/)
+  const access = !http && text.match(/\[\d{2}\/[A-Za-z]{3}\/\d{4}:\d\d:\d\d:\d\d [+-]\d{4}\] "[A-Z]+ [^"]+ HTTP\/\d(?:\.\d)?" ([1-5]\d\d)(?=\s|$)/)
+  const response = http || access
+  if (response) {
+    const end = response.index + response[0].length
+    const code = Number(response[1])
+    if (access) add(access.index, text.indexOf(']', access.index) + 1, 'time')
+    add(end - 3, end, code >= 500 ? 'error' : code >= 400 ? 'warn' : code >= 200 && code < 300 ? 'success' : 'key')
+    return
+  }
   const time = text.match(timestamp)
-  if (time) add(0, time[0].length, 'time')
+  const position = time?.[0].length || 0
+  if (time) add(0, position, 'time')
+  const label = text.slice(position).match(/^\s*\[?(INFO|DEBUG|TRACE)(?=[\s\]]|$)/)
+  if (label) {
+    const end = position + label[0].length
+    add(end - label[1].length, end, level(label[1]))
+  }
   for (const match of text.matchAll(levels)) {
     const word = match[1] || match[0]
     const end = match.index + match[0].length, index = end - word.length
@@ -194,7 +238,7 @@ export function scanLine(text, mode = '') {
   const add = (start, end, kind) => ranges.push([start, end, kind])
   if (text.length > 4096) return { ranges, mode }
   const prefix = mode !== 'command' && matchPrompt(text, mode === 'shell' || mode === 'config')
-  const failure = mode !== 'command' && utility.test(text) && text.match(diagnostic)
+  const failure = mode !== 'command' && (utility.test(text) ? text.match(diagnostic) : text.match(/^curl: \([1-9]\d*\)/))
   if (prefix) {
     const [full, intro, host, path] = prefix
     if (host) {
@@ -202,8 +246,7 @@ export function scanLine(text, mode = '') {
       add(intro.length, end, 'host')
       if (path) add(end + 1, end + 1 + path.length, 'path')
     }
-    shell(text, full.length, add)
-    mode = outputMode(text.slice(full.length))
+    mode = shell(text, full.length, add)
   } else if (failure) {
     add(failure.index, failure.index + failure[0].length, 'error')
   } else if (mode === 'command' || mode === 'shell' || script.test(text)) {

@@ -157,6 +157,25 @@ module.exports = ({ login, targetFixture, id }) => {
     assert.ok((await tokens('path')).includes('/srv/data'))
   })
 
+  test('highlight: wrapped access logs use the response status and keep native colors', async (t) => {
+    const { p } = await targetFixture(t, [])
+    await resizeTerminal(p, 390, 844)
+    const lines = [
+      prompt + 'sudo -u app cat /etc/api.env', 'PORT=8080',
+      prompt + 'tail access.log',
+      '192.0.2.1 - - [29/Dec/2026:09:40:01 +0800] "GET /?q=ERROR HTTP/1.1" 200 91',
+      'HTTP/2 503', 'HTTP/2 \x1b[36m502\x1b[0m', prompt,
+    ]
+    await write(p, '\x1bc' + lines.join('\r\n'))
+    const screen = p.locator(rows)
+    const text = (name) => screen.locator('[data-hl=' + name + ']').allTextContents()
+    assert.ok((await text('command')).includes('cat'))
+    assert.deepEqual(await text('key'), ['PORT'])
+    assert.equal((await text('success')).join(''), '200')
+    assert.deepEqual(await text('error'), ['503'])
+    assert.equal(await screen.locator('.xterm-fg-6').textContent(), '502')
+  })
+
   test('highlight: resizing a live terminal keeps the log line and its selected text', async (t) => {
     const { p } = await targetFixture(t, [])
     const lines = Array.from({ length: 160 }, (_, n) =>
@@ -277,23 +296,65 @@ module.exports = ({ login, targetFixture, id }) => {
   test('highlight: seeking a recording rebuilds colors from the original split frames', async (t) => {
     const p = await login(t, { direct: false })
     const chunks = [prompt + 'cat app.yaml\r\nport: 8080', '\r\n' + prompt + 'tail app.log\r\nER', 'ROR network']
+    const times = [0, 1200, 1210]
     await p.route('**/api/recordings/*', (r) => r.fulfill({ json: chunks.map((text, i) =>
-      ({ ms: i * 200, data: Buffer.from(text).toString('base64') })) }))
+      ({ ms: times[i], data: Buffer.from(text).toString('base64') })) }))
     await p.locator('#statusbar [data-act=detail]').click()
     const error = p.locator('#player [data-hl=error]')
     await error.waitFor()
     assert.equal(await error.textContent(), 'ERROR')
     assert.equal(await p.locator('#player [data-hl=key]').textContent(), 'port')
     const progress = p.locator('#player input[type=range]')
+    const end = await p.locator('.replay-time').textContent()
     await progress.press('ArrowLeft')
     // A backward seek queues a reset before it repaints the target frame.
     // The empty reset screen also has no ERROR, so wait for the actual text.
     await p.locator('#player .xterm-rows').filter({ hasText: /ER\s*$/ }).waitFor()
     assert.equal(await error.count(), 0)
+    assert.notEqual(await p.locator('.replay-time').textContent(), end)
+    assert.match(await progress.getAttribute('aria-valuetext'), /第 2 帧，共 3 帧/)
     await progress.press('ArrowRight')
     await error.waitFor()
+    assert.equal(await p.locator('.replay-time').textContent(), end)
+    await progress.press('ArrowDown')
+    assert.equal(await progress.inputValue(), '1200')
+    await progress.press('ArrowUp')
+    assert.equal(await progress.inputValue(), '1210')
     await p.keyboard.press('Escape')
     await p.locator('#player').waitFor({ state: 'detached' })
+  })
+
+  test('highlight: rotating a task log follows the tail or holds a selected error in place', async (t) => {
+    const task = { id, kind: 'task', state: 'failed', at: 1, actor: 'demo', target: 'cloud', detail: 'tail app.log',
+      output: Array.from({ length: 160 }, (_, n) =>
+        '09:40:01 ' + (n === 76 ? 'ERROR' : 'INFO') + ' GET /v1/orders/' + n + ' ' + 'x'.repeat(42)).join('\n') }
+    const p = await login(t, { prepare: async (page) => {
+      await page.route(/\/api\/tasks\?/, (r) => r.fulfill({ json: [task] }))
+      await page.route('**/api/{events,tasks}/' + id, (r) => r.fulfill({ json: task }))
+    } })
+    const output = p.locator('#output')
+    const frame = () => p.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    const resize = async (width, height) => {
+      await p.setViewportSize({ width, height })
+      await frame()
+    }
+    await output.locator('[data-hl=error]').waitFor()
+    await resize(390, 844)
+    assert.ok(await output.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight < 2))
+    await resize(1240, 720)
+    await output.evaluate((el) => {
+      const error = el.querySelector('[data-hl=error]')
+      el.scrollTop += error.getBoundingClientRect().top - el.getBoundingClientRect().top - 45
+      getSelection().selectAllChildren(error)
+    })
+    await frame()
+    for (const [w, h] of [[320, 700], [844, 390], [1240, 720]]) {
+      await resize(w, h)
+      const [text, offset] = await output.evaluate((el) => [getSelection().toString(),
+        el.querySelector('[data-hl=error]').getBoundingClientRect().top - el.getBoundingClientRect().top])
+      assert.equal(text, 'ERROR')
+      assert.ok(Math.abs(offset - 45) < 2, 'selected row at ' + offset + 'px')
+    }
   })
 
   test('highlight: live task updates preserve a selected log excerpt only while its text matches', async (t) => {
@@ -460,6 +521,35 @@ module.exports = ({ login, targetFixture, id }) => {
     await p.locator('#output [data-hl=error]').evaluate((el) => getSelection().selectAllChildren(el))
     await refuse()
     assert.equal(await p.evaluate(() => getSelection().toString()), 'ERROR')
+  })
+
+  test('highlight: a growing log flags omissions outside the copied text and retires a stale checkmark', async (t) => {
+    const task = { id, kind: 'task', state: 'running', at: 1, actor: 'demo', target: 'cloud',
+      detail: 'tail app.log', output: 'first\n' }
+    const p = await login(t, { viewport: { width: 320, height: 568 }, prepare: async (page) => {
+      await page.clock.install()
+      await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 500))
+      await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText: async (text) => { window.copied = text } },
+      }))
+      await page.route(/\/api\/tasks\?/, (r) => r.fulfill({ json: [task] }))
+      await page.route('**/api/{tasks,events}/' + id, (r) => r.fulfill({ json: task }))
+    } })
+    const copy = p.getByRole('button', { name: '复制执行输出' })
+    const notice = p.getByText('中段已省略')
+    await copy.click()
+    await p.locator('.log-heading [data-copied]').waitFor()
+    assert.equal(await notice.isVisible(), false)
+    task.output += '\n[中间输出已省略，保留开头和结尾各 512 KiB]\nlast\n'
+    task.middle_omitted = true
+    await p.clock.fastForward(1500)
+    await notice.waitFor()
+    assert.equal(await copy.getAttribute('data-copied'), null)
+    assert.equal(await copy.getAttribute('aria-describedby'), await notice.getAttribute('id'))
+    await copy.click()
+    await p.locator('.log-heading [data-copied]').waitFor()
+    assert.equal(await p.evaluate(() => window.copied), task.output)
+    assert.equal(await p.locator('#output').textContent(), task.output)
   })
 
   test('highlight: a delayed copy distinguishes the requested output from newer log lines', async (t) => {

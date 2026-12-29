@@ -982,6 +982,7 @@ button.avatar:hover > span { color: var(--accent); }
 }
 /* Keep identifying suffixes visible on hosts with a shared name prefix. */
 .host-main > span:last-child,
+.host-main small.host-endpoint,
 #hostlist summary span {
   min-width: 0;
   white-space: normal;

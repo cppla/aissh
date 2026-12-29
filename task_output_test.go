@@ -130,3 +130,32 @@ func TestLogPageUtilization(t *testing.T) {
 		}
 	}
 }
+
+func TestTaskOutputOmissionDetails(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	s.cloud = &Host{ID: "cloud", Name: "CloudShell"}
+	owner := s.grant("cloud", false)
+	actor, err := s.tokenActor(t.Context(), "id", owner.ID)
+	must(t, err)
+	var output limitedOutput
+	_, err = output.Write([]byte(strings.Repeat("row\n", outputHalf/2)))
+	must(t, err)
+	for _, omitted := range []bool{false, true} {
+		if omitted {
+			_, err = output.Write([]byte("last\n"))
+			must(t, err)
+		}
+		saved, _ := output.snapshot(-1)
+		id, err := s.event(actor, "task", *s.cloud, "print rows", "running", 0)
+		must(t, err)
+		must(t, s.finish(id, "success", "", nil, saved))
+		for _, endpoint := range []string{"events/%d", "tasks/%d", "tasks/%d?offset=0", "tasks/%d?tail=1"} {
+			var result taskPage
+			must(t, json.Unmarshal(s.call("GET", fmt.Sprintf(endpoint, id), nil, "", 200), &result))
+			if result.MiddleOmitted != omitted || !strings.Contains(endpoint, "?") && result.Output != string(saved) {
+				t.Fatalf("wrong output or omission flag on %s (omitted=%t)", endpoint, omitted)
+			}
+		}
+	}
+}

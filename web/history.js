@@ -1,4 +1,4 @@
-import { btn, date, h, i, ib, kindIcons, kinds, options, search, sshLabel, states, status } from './app.js'
+import { btn, date, h, i, ib, kindIcons, kinds, options, search, targetDetail, states, status } from './app.js'
 import { favoriteButton } from './commands.js'
 
 const initiators = {
@@ -16,7 +16,7 @@ function identityParts(host) {
   }
   if (host.workspace) return ['Cloud', host.name, 'CloudShell', host.id]
   if (host.id === 'cloud') return ['Cloud', host.name, '默认空间', host.user]
-  return ['Server', host.name, host.group, sshLabel(host)]
+  return ['Server', host.name, host.group, targetDetail(host)]
 }
 
 export function historyIdentity(host) {

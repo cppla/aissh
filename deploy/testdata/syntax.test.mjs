@@ -186,3 +186,54 @@ test('configuration keys support Unicode and file timestamps stay outside filena
   assert.deepEqual(parts('-rwxr-xr-x 1 demo demo 273 2026-12-29 10:54:03.121 +0800 deploy.sh', 'list'),
     [['deploy.sh', 'exec']])
 })
+
+test('HTTP outcomes use the status field, not words in a URL or a user agent', () => {
+  const stamp = '[29/Dec/2026:09:40:01 +0800]'
+  const log = '2001:db8::3 - - ' + stamp + ' "GET /search?q=ERROR HTTP/1.1" 200 91 "-" "WARN"'
+  assert.deepEqual(parts(log), [[stamp, 'time'], ['200', 'success']])
+  for (const [code, kind] of [['101', 'key'], ['204', 'success'], ['304', 'key'], ['429', 'warn'], ['502', 'error']]) {
+    assert.deepEqual(parts('HTTP/2 ' + code), [[code, kind]])
+    assert.deepEqual(parts('< HTTP/1.1 ' + code + ' reason'), [[code, kind]])
+  }
+  assert.deepEqual(parts('HTTP/2 5020'), [])
+  assert.deepEqual(parts('request took 503 ms'), [])
+  assert.deepEqual(parts('curl: (28) Operation timed out'), [['curl: (28)', 'error']])
+  assert.deepEqual(parts('message: "HTTP/2 502"', 'config'), [['message', 'key'], ['"HTTP/2 502"', 'string']])
+})
+
+test('informational levels stay subtle and only mark a log label', () => {
+  assert.deepEqual(parts('09:40:05 INFO  正在连接'), [['09:40:05', 'time'], ['INFO', 'key']])
+  assert.deepEqual(parts('[DEBUG] request'), [['DEBUG', 'comment']])
+  assert.deepEqual(parts('2026-12-29T09:40:05Z [INFO] ready'), [['2026-12-29T09:40:05Z', 'time'], ['INFO', 'key']])
+  assert.deepEqual(parts('INFO.txt debug.log /etc/info'), [])
+  assert.deepEqual(parts('see INFO for details'), [])
+  assert.deepEqual(parts('DEBUG: false', 'config'), [['DEBUG', 'key'], ['false', 'value']])
+})
+
+test('sudo arguments and environment wrappers keep the actual command and output type', () => {
+  const cmd = 'sudo -n -u app cat /etc/service.env'
+  assert.deepEqual(parts(cmd, 'command'), [['sudo', 'command'], ['-n', 'flag'], ['-u', 'flag'],
+    ['app', 'value'], ['cat', 'command'], ['/etc/service.env', 'path']])
+  for (const [text, mode] of [
+    [cmd, 'config'], ['sudo --user=root /bin/df -h', 'disk'], ['sudo -E systemctl status api', 'service'],
+    ['/usr/bin/env -u DEBUG LANG=C /bin/ls -l', 'list'], ["sudo --user 'app' cat .env", 'config'],
+    ['env LOG_LEVEL=debug sudo -n ping -c 2 host', 'ping'], ['sudo -u cat echo OK', ''],
+    ['command -v ls', ''], ['sudo -u web cat x.sh | head', ''],
+  ]) {
+    assert.equal(outputMode(text), mode, text)
+    assert.equal(scanLine('$ ' + text).mode, mode, text)
+    assert.equal(contextHint('$ ' + text), mode, text)
+  }
+  assert.deepEqual(parts('/usr/bin/env LANG=C /bin/ls -la', 'command'),
+    [['/usr/bin/env', 'command'], ['LANG', 'key'], ['/bin/ls', 'command'], ['-la', 'flag']])
+})
+
+test('configuration values keep relative paths and media types in one piece', () => {
+  assert.deepEqual(parts('path: 日志/api/server.log', 'config'), [['path', 'key'], ['日志/api/server.log', 'path']])
+  assert.deepEqual(parts('Content-Type: application/json'), [['Content-Type', 'key'], ['application/json', 'value']])
+  assert.deepEqual(parts('image: registry.example.org:5000/team/api:2.0', 'config'),
+    [['image', 'key'], ['registry.example.org:5000/team/api:2.0', 'path']])
+  assert.deepEqual(parts('level: INFO', 'config'), [['level', 'key'], ['INFO', 'key']])
+  assert.deepEqual(parts('{"level":"DEBUG","message":"INFO"}'),
+    [['"level"', 'key'], ['"DEBUG"', 'comment'], ['"message"', 'key'], ['"INFO"', 'string']])
+})

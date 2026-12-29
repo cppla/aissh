@@ -222,8 +222,9 @@ func (a *App) router() http.Handler {
 		}
 		return reply(w, struct {
 			Event
-			Review string `json:"review,omitempty"`
-		}{v, v.review})
+			Review        string `json:"review,omitempty"`
+			MiddleOmitted bool   `json:"middle_omitted,omitempty"`
+		}{Event: v, Review: v.review, MiddleOmitted: strings.Contains(v.Output, outputGap)})
 	}
 	authenticated("GET /api/tasks/{id}", single)
 	admin("GET /api/events/{id}", single)

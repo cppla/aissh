@@ -1,6 +1,6 @@
 import { device } from './brand.js'
 import { TerminalHighlight } from './highlight.js'
-import { $, i, ib, h, hosts, page, api, currentHost, toast, standalone, sshLabel, ready } from './app.js'
+import { $, i, ib, h, hosts, page, api, currentHost, toast, standalone, sshLabel, tabName, targetDetail, ready } from './app.js'
 export const tabs = []
 let sequence = 0,
   chosen = '',
@@ -75,7 +75,7 @@ export function pasteDestination() {
     tab.term.buffer.active.type !== 'alternate'
   if (!available()) return
   return {
-    id: tab.host.id, name,
+    id: tab.host.id, name, available,
     endpoint: tab.host.workspace ? tab.host.id : tab.host.id === 'cloud' ? '' : sshLabel(tab.host),
     paste(text) {
       if (!available()) throw Error('终端已切换、断开或正在使用全屏程序。请重新选择终端。')
@@ -158,6 +158,11 @@ export function scrollBottom(uid) {
   if (t?.uid === uid && t.state === 'open' && t.term.buffer.active.type === 'normal')
     t.term.scrollToBottom()
 }
+function terminalPath(host) {
+  if (host.workspace) return host.name + ' · ' + (host.workspace.network ? '允许联网' : '网络关闭')
+  if (host.id === 'cloud') return standalone ? 'CloudShell · ' + host.user : sshLabel(host)
+  return targetDetail(host)
+}
 function status() {
   const t = current(),
     bar = $('#statusbar')
@@ -169,9 +174,7 @@ function status() {
   const focused = $('button:focus', bar)?.dataset
   const online = t.state === 'open',
     lost = t.state === 'closed'
-  const destination = t.host.workspace
-    ? t.host.name + ' · ' + (t.host.workspace.network ? '允许联网' : '网络关闭')
-    : standalone && t.host.id === 'cloud' ? 'CloudShell · ' + t.host.user : sshLabel(t.host)
+  const destination = terminalPath(t.host)
   bar.innerHTML = `<span class="connection ${t.state}"><b></b>${online ? '已连接' : lost ? '已断开' : '连接中'}</span>
  <span class="path" title="${h(destination)}">${h(destination)}</span>
  ${remoteOpen(t) ? '<span class="latency" role="status" aria-live="off"></span>' : ''}
@@ -219,7 +222,7 @@ function revealTab() {
   active.scrollIntoView({ block: 'nearest', inline: 'nearest' })
 }
 const tabTitle = (host) =>
-  host.id === 'cloud' || host.workspace ? host.name : host.name + ' · ' + sshLabel(host)
+  host.id === 'cloud' || host.workspace ? tabName(host) : host.name + ' · ' + targetDetail(host)
 const tabLabel = (t, j) => {
   const state = t.state === 'open' ? '已连接' : t.state === 'closed' ? '已断开' : '连接中'
   return `${j + 1}. ${tabTitle(t.host)} · ${state}`
@@ -237,7 +240,9 @@ function connectionChanged(t) {
   }
   if (select && index >= 0) select.options[index].text = tabLabel(t, index)
   currentHost(current()?.host.id || '')
+  $('#jump-search')?.dispatchEvent(new Event('targetschange'))
   if (current() !== t) return
+  $('#command-results')?.dispatchEvent(new Event('terminalchange'))
   const marker = $('.tab-picker .dot')
   if (marker) marker.className = 'dot ' + t.state
   status()
@@ -260,8 +265,8 @@ export function layout() {
   bar.innerHTML = tabs
     .map(
       (t, j) => `<div class="tab ${chosen === t.uid ? 'active' : ''}">
- <button data-act="activate" aria-pressed="${chosen === t.uid}" aria-label="${h(tabLabel(t, j))}" data-id="${t.uid}" title="${h(tabTitle(t.host))}">${i(t.host.id === 'cloud' || t.host.workspace ? 'Cloud' : 'SquareTerminal', 16)}<span>${h(t.host.name)}</span><b class="dot ${t.state}"></b></button>
- ${ib('X', '关闭终端 ' + (j + 1) + ' · ' + t.host.name, 'closetab', t.uid)}</div>`,
+ <button data-act="activate" aria-pressed="${chosen === t.uid}" aria-label="${h(tabLabel(t, j))}" data-id="${t.uid}" title="${h(tabTitle(t.host))}">${i(t.host.id === 'cloud' || t.host.workspace ? 'Cloud' : 'SquareTerminal', 16)}<span>${h(tabName(t.host))}</span><b class="dot ${t.state}"></b></button>
+ ${ib('X', '关闭终端 ' + (j + 1) + ' · ' + tabName(t.host), 'closetab', t.uid)}</div>`,
     )
     .join('')
   // A native picker keeps every session reachable on narrow touch screens
@@ -271,7 +276,7 @@ export function layout() {
     const picker = document.createElement('label')
     picker.className = 'tab-picker'
     picker.title = '切换终端'
-    picker.innerHTML = `<b class="dot ${tab.state}"></b><span>${h(tab.host.name)}</span>
+    picker.innerHTML = `<b class="dot ${tab.state}"></b><span>${h(tabName(tab.host))}</span>
       <small>${tabs.indexOf(tab) + 1}/${tabs.length}</small>${i('ChevronDown', 13)}
       <select aria-label="切换终端"></select>`
     const select = $('select', picker)
@@ -539,7 +544,10 @@ export function openTerminal(host) {
     if (current() === t) status()
   })
   term.onScroll(() => updateScrollButton(t))
-  term.buffer.onBufferChange(() => updateScrollButton(t))
+  term.buffer.onBufferChange(() => {
+    updateScrollButton(t)
+    if (current() === t) $('#command-results')?.dispatchEvent(new Event('terminalchange'))
+  })
   tabs.push(t)
   activate(t.uid)
   attach(t)
@@ -788,9 +796,10 @@ function mountReplay(root, p) {
   const toggle = $('#replay', root)
   const range = $('input', root)
   const clock = $('.replay-time', root)
-  const format = (ms) => duration < 1000
-    ? (ms / 1000).toFixed(2) + 's'
-    : Math.floor(ms / 60000) + ':' + String(Math.floor(ms / 1000) % 60).padStart(2, '0')
+  // Frames are at least 10 ms apart. Keep consecutive stops distinguishable
+  // even if a whole sequence started and finished within the same second.
+  const two = (n) => String(n).padStart(2, '0')
+  const format = (ms) => Math.floor(ms / 60000) + ':' + two(Math.floor(ms / 1000) % 60) + '.' + two(Math.floor(ms / 10) % 100)
   let next = 0, position = 0, started = 0, playing = false, seeking = false
   function draw(ms, rebuild = false) {
     if (rebuild || ms < position) {
@@ -800,15 +809,14 @@ function mountReplay(root, p) {
     while (next < data.length && data[next].time <= ms) term.write(data[next++].data)
     position = ms
   }
-  range.title = '拖动定位，长停顿已压缩'
+  range.title = '拖动定位，方向键逐帧查看，空格播放或暂停。长停顿已压缩。'
   function progress(ms) {
     range.value = ms
     range.style.setProperty('--played', 100 * ms / duration + '%')
     const text = format(ms) + ' / ' + format(duration)
-    if (clock.textContent !== text) {
-      clock.textContent = text
-      range.setAttribute('aria-valuetext', text)
-    }
+    if (clock.textContent !== text) clock.textContent = text
+    // A drag previews the time, but the frame is only drawn on release.
+    range.setAttribute('aria-valuetext', seeking ? text : text + '，第 ' + next + ' 帧，共 ' + data.length + ' 帧')
   }
   function controls() {
     toggle.innerHTML = playing ? i('Pause', 15) + '暂停' : i('Play', 15) + (position === duration ? '回放' : '继续')
@@ -850,9 +858,15 @@ function mountReplay(root, p) {
     if (seeking) seek(range.valueAsNumber, playing)
   }
   range.onkeydown = (e) => {
-    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+    if (e.key === ' ') {
+      e.preventDefault()
+      if (!e.repeat && !seeking) toggle.click()
+      return
+    }
+    const back = e.key === 'ArrowLeft' || e.key === 'ArrowDown'
+    if (!back && e.key !== 'ArrowRight' && e.key !== 'ArrowUp') return
     e.preventDefault()
-    const index = e.key === 'ArrowLeft' ? Math.max(0, next - 2) : Math.min(next, data.length - 1)
+    const index = back ? Math.max(0, next - 2) : Math.min(next, data.length - 1)
     seek(data[index].time, false)
   }
   p.append = (frames) => {
@@ -871,6 +885,8 @@ function mountReplay(root, p) {
     }
     if (!range.isConnected) actions.replaceChildren(...buttons)
     range.max = duration
+    // Reserve room for the longest position so the slider stays still.
+    clock.style.width = (format(duration).length * 2 + 3) + 'ch'
     progress(seeking ? range.valueAsNumber : position)
     controls()
   }

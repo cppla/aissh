@@ -661,6 +661,38 @@ module.exports = ({ targetFixture, login, url }) => {
     assert.equal(await action(p, 'favorite', item.id).getAttribute('aria-pressed'), 'true')
   })
 
+  test('organizer: repeated detail returns preserve the selected command line across rotation', async (t) => {
+    const { p } = await targetFixture(t, [])
+    const item = command(144, Array.from({ length: 70 }, (_, i) => 'cat /srv/worker/region-' + i + '/app.log').join('\n'))
+    await p.route('**/api/events?**', (r) => r.fulfill({ json: [item] }))
+    await p.route('**/api/events/144', (r) => r.fulfill({ json: item }))
+    await action(p, 'commands').click()
+    await p.locator('.command-summary').click()
+    const detail = action(p, 'detail', item.id)
+    const line = p.locator('#command-value [data-hl]').filter({ hasText: 'region-38/' })
+    await detail.focus()
+    await line.evaluate((el) => {
+      const pre = el.closest('pre')
+      pre.scrollTop += el.getBoundingClientRect().top - pre.getBoundingClientRect().top - 25
+      getSelection().setBaseAndExtent(el.firstChild, el.textContent.length, el.firstChild, 0)
+    })
+    // A second native cancel can be non-cancelable and close the restored list.
+    for (const step of ['rotate', 'keyboard', 'mouse']) {
+      if (step === 'mouse') await detail.click()
+      else await detail.press('Enter')
+      await p.locator('#cmdview').waitFor()
+      if (step === 'rotate') await p.setViewportSize({ width: 320, height: 650 })
+      await p.keyboard.press('Escape')
+      await line.waitFor()
+      const [text, reverse, offset] = await line.evaluate((el) => [getSelection().toString(),
+        getSelection().anchorOffset > getSelection().focusOffset,
+        el.getBoundingClientRect().top - el.closest('pre').getBoundingClientRect().top])
+      assert.equal(text, '/srv/worker/region-38/app.log')
+      assert.ok(reverse && Math.abs(offset - 25) < 2)
+      assert.ok(await detail.evaluate((el) => el === document.activeElement))
+    }
+  })
+
   test('organizer: returning from a detail keeps the filtered favorite list, scroll and original target', async (t) => {
     const { p, connections } = await targetFixture(t, [host('east')])
     const list = Array.from({ length: 62 }, (_, i) => ({ ...command(120 - i, 'docker inspect ' + i, 'east'), favorite: true }))
@@ -1006,14 +1038,27 @@ module.exports = ({ targetFixture, login, url }) => {
         ws.onMessage((data) => { if (Buffer.isBuffer(data)) received.push(data) })
         ws.send(JSON.stringify({ state: 'open', message: '1' }))
       })
-      await page.route('**/api/events?**', (r) => r.fulfill({ json: [command(80, 'do not send')] }))
+      await page.route('**/api/events?**', (r) => r.fulfill({ json: [command(80, 'do not send', 'east')] }))
     } })
+    const offer = await p.evaluateHandle(async () => (await import('/term.js')).pasteDestination())
     await action(p, 'commands').click()
     await p.locator('.command-summary').click()
+    await p.locator('[data-fill]').click()
+    await p.locator('[data-fill][data-confirm]').waitFor()
+    socket.send(Buffer.from('\x1b[?1049heditor'))
+    await p.locator('[data-fill]').waitFor({ state: 'detached' })
+    assert.equal(await p.locator('#paste-review').count(), 0)
+    socket.send(Buffer.from('\x1b[?1049l'))
+    await p.locator('[data-fill]:not([data-confirm])').click()
+    await p.locator('[data-fill][data-confirm]').focus()
     await socket.close()
     await p.locator('.connection.closed').waitFor()
-    await p.locator('[data-fill]').click()
-    await p.locator('dialog .error:visible').waitFor()
+    assert.equal(await p.locator('[data-fill], #paste-review').count(), 0)
+    assert.ok(await p.locator('[data-act=copycode][data-id=command-value]').isVisible())
+    assert.equal(await p.locator('#command-value:focus').textContent(), 'do not send')
+    // Keep the send-time guard even if an old UI callback is still queued.
+    await assert.rejects(offer.evaluate((destination) => destination.paste('do not send')), /请重新选择终端/)
+    await offer.dispose()
     assert.deepEqual(received, [])
   })
 }

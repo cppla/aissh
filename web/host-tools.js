@@ -1,9 +1,9 @@
-import { $, h, i, btn, hosts, findHost, sshLabel, formModal, dismiss, toast, savePreference } from './app.js'
+import { $, h, i, btn, hosts, findHost, targetDetail, formModal, dismiss, toast, savePreference } from './app.js'
 
 export function hostTitle(x) {
   const tags = x.memo?.tags?.map((tag) => '#' + tag).join(' ')
   const note = x.memo?.note?.replace(/\s+/g, ' ').replace(/^(.{120}).+$/u, '$1…')
-  return [[x.name, x.group, sshLabel(x)].filter(Boolean).join(' · '), tags, note].filter(Boolean).join('\n')
+  return [[x.name, x.group, targetDetail(x)].filter(Boolean).join(' · '), tags, note].filter(Boolean).join('\n')
 }
 
 let menuOwner
@@ -138,7 +138,7 @@ export function hostNote(id) {
   }
   formModal(
     '主机备注',
-    `<div class="memo-host">${i('Server', 16)}<strong>${h(x.name)}</strong><code>${h(sshLabel(x))}</code></div>
+    `<div class="memo-host">${i('Server', 16)}<strong>${h(x.name)}</strong><code>${h(targetDetail(x))}</code></div>
      <label class="field"><span>备注<small id="memo-count"></small></span>
        <textarea name="note" rows="5" aria-describedby="memo-count" placeholder="记录用途、部署目录或维护提醒。请勿填写密码或密钥。"></textarea></label>
      <div class="field memo-tags">

@@ -193,6 +193,44 @@ export function sshLabel({ user, address, port }, withPort = true) {
   return user + '@' + host + (withPort ? ':' + port : '')
 }
 const groupName = (g) => g || '未分组'
+// Only qualify shared names. A short distinguishing field fits a tab;
+// pickers can show the full endpoint. Fall back to IDs for identical entries.
+const nameHints = new Map()
+function setHosts(items) {
+  hosts = items
+  nameHints.clear()
+  const groups = new Map()
+  for (const host of items) {
+    const name = host.name.toLowerCase()
+    if (!groups.has(name)) groups.set(name, [])
+    groups.get(name).push(host)
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue
+    const remote = group.filter((x) => !x.workspace && x.id !== 'cloud')
+    const endpoints = new Map()
+    for (const host of remote) {
+      const key = sshLabel(host)
+      endpoints.set(key, (endpoints.get(key) || 0) + 1)
+    }
+    const field = ['address', 'user', 'port'].find((key) => new Set(remote.map((x) => x[key])).size === endpoints.size)
+    for (const host of group) {
+      const byID = !!host.workspace || host.id === 'cloud' || endpoints.get(sshLabel(host)) > 1
+      const short = byID ? host.id : field ? host[field] : sshLabel(host)
+      nameHints.set(host.id, { byID, byPort: !byID && field === 'port', short })
+    }
+  }
+}
+const sharedName = (host) => nameHints.has(host.id)
+export function tabName(host) {
+  const hint = nameHints.get(host.id)
+  return hint ? host.name + (hint.byPort ? ':' : ' · ') + hint.short : host.name
+}
+export function targetDetail(host) {
+  if (host.workspace || host.id === 'cloud') return host.id
+  return (nameHints.get(host.id)?.byID ? host.id + ' · ' : '') + sshLabel(host)
+}
+const targetLabel = (host) => sharedName(host) ? host.name + ' · ' + targetDetail(host) : host.name
 const options = (items, value) =>
   Object.entries(items)
     .map(([id, name]) => `<option value="${h(id)}" ${id === value ? 'selected' : ''}>${h(name)}</option>`)
@@ -201,7 +239,7 @@ const hostOptions = (value, runnable = false) =>
   hosts
     .map(
       (x) =>
-        `<option value="${h(x.id)}" ${x.id === value ? 'selected' : ''} ${runnable && !ready(x) ? 'disabled' : ''}>${h(x.name)}${runnable && !ready(x) ? '（不可用）' : ''}</option>`,
+        `<option value="${h(x.id)}" ${x.id === value ? 'selected' : ''} ${runnable && !ready(x) ? 'disabled' : ''}>${h(targetLabel(x))}${runnable && !ready(x) ? '（不可用）' : ''}</option>`,
     )
     .join('')
 const field = (name, content, extra = '') =>
@@ -373,9 +411,11 @@ dialog.addEventListener('keydown', (e) => {
     getSelection().selectAllChildren(e.target)
     return
   }
-  // Repeated Escape may produce a non-cancelable native dialog close. Keep
-  // the draft in the editor until the user explicitly chooses to discard it.
-  if (!dialog.classList.contains('host-note') || e.key !== 'Escape') return
+  // A repeated native cancel can be non-cancelable. Intercept Escape before
+  // it closes a draft or the history list we just restored inside this dialog.
+  if (e.key !== 'Escape' || e.defaultPrevented) return
+  if (!dialog.classList.contains('host-note') && !(commandOrigin && recordDialog()) &&
+      !(e.repeat && dialog.classList.contains('command-browser'))) return
   e.preventDefault()
   if (!e.repeat) closeDialog()
 })
@@ -534,7 +574,7 @@ function logoutUI() {
   favoriteChecks.clear()
   dismiss()
   disposeAll()
-  hosts = []
+  setHosts([])
   activeTarget = ''
   hostVersion++
   spaceVersion++
@@ -551,7 +591,7 @@ function logoutUI() {
 }
 async function workspace() {
   const [allHosts, cloud] = await Promise.all([api('hosts'), api('workspaces')])
-  hosts = allHosts
+  setHosts(allHosts)
   standalone = cloud.standalone
   spaceLimit = cloud.enabled ? cloud.limit : 0
   serverOffset = cloud.now - Date.now()
@@ -897,7 +937,7 @@ export function currentHost(id) {
 }
 function hostRow(x) {
   const cloud = x.id === 'cloud'
-  const identity = x.name + ' · ' + (x.workspace ? x.id : cloud ? '默认空间' : sshLabel(x))
+  const identity = x.name + ' · ' + (cloud ? '默认空间' : targetDetail(x))
   const historyAction = ib('History', '操作历史 · ' + identity, 'history', x.id, 'host-history-link')
   if (x.workspace) {
     const label = spaceLabel(x.workspace)
@@ -907,10 +947,15 @@ function hostRow(x) {
       <span>${h(x.name)}<small>${h(label)}</small></span></button>
       ${historyAction}${ib('Ellipsis', '管理 ' + x.name, 'managespace', x.id)}</div>`
   }
+  const hint = !cloud && nameHints.get(x.id)
+  const name = hint?.byPort ? tabName(x) : x.name
+  const subtitle = hint ? h(hint.byPort ? x.address : hint.short).replace(/[.@:]/g, '$&<wbr>')
+    : cloud ? '默认空间' : h(sshLabel(x, false))
   return `<div data-host="${h(x.id)}" class="host ${cloud ? 'cloud' : ''} ${x.id === activeTarget ? 'current' : ''}">
- <button class="host-main" data-act="connect" data-id="${h(x.id)}" title="${cloud ? 'CloudShell · 默认空间' : h(hostTitle(x))}">
- <span class="cloud-glyph">${i(cloud ? 'Cloud' : 'Server', 18)}</span><span>${h(x.name)}${cloud ? '<small>默认空间</small>' : `<small>${h(sshLabel(x, false))}</small>`}</span></button>
- ${historyAction}${cloud ? '' : ib('Ellipsis', '更多操作 · ' + x.name, 'hostmenu', x.id)}</div>`
+ <button class="host-main" data-act="connect" data-id="${h(x.id)}" title="${cloud ? 'CloudShell · 默认空间' : h(hostTitle(x))}"${hint ? ' aria-label="' + h(identity) + '"' : ''}>
+ <span class="cloud-glyph">${i(cloud ? 'Cloud' : 'Server', 18)}</span>
+ <span>${h(name)}<small${hint ? ' class="host-endpoint"' : ''}>${subtitle}</small></span></button>
+ ${historyAction}${cloud ? '' : ib('Ellipsis', '更多操作 · ' + targetLabel(x), 'hostmenu', x.id)}</div>`
 }
 function restoreSidebarButton(list, focused) {
   if (!focused) return
@@ -1025,7 +1070,7 @@ async function syncHosts() {
 }
 function applyHosts(remote) {
   if (JSON.stringify(remote) === JSON.stringify(hosts.filter((x) => !x.workspace))) return
-  hosts = [...remote, ...spaces()]
+  setHosts([...remote, ...spaces()])
   for (const t of [...tabs]) {
     if (t.host.workspace) continue
     const updated = findHost(t.host.id)
@@ -1094,7 +1139,8 @@ function palette() {
     const row = item.getBoundingClientRect()
     const view = matches.getBoundingClientRect()
     // Scrolling can round a fractional viewport edge to the nearest pixel.
-    return row.top >= view.top - 1 && row.bottom <= view.bottom + 1
+    // A long endpoint may be taller than the list on a landscape phone.
+    return view.height > 0 && row.top >= view.top - 1 && row.top + Math.min(row.height, view.height) <= view.bottom + 1
   }
   // Rotation can clip the highlighted row without changing the selection.
   let listSize
@@ -1160,7 +1206,8 @@ function palette() {
       const cloud = x.id === 'cloud' || x.workspace
       const detail = x.workspace ? spaceLabel(x.workspace) : cloud ? '默认空间' : sshLabel(x)
       const group = cloud ? '' : groupName(x.group)
-      const details = [x.id === value && x.id, group, detail].filter(Boolean)
+      const withID = x.id === value || nameHints.get(x.id)?.byID
+      const details = [withID && x.id, group, detail].filter(Boolean)
       if (tagSearch) details.push(...(x.memo?.tags || []).filter(matchesTag).map((tag) => '#' + tag))
       const label = [x.name, ...details].join(' · ')
       return `<button role="option" id="jump-${j}" aria-selected="false" tabindex="-1" data-act="newtab" data-id="${h(x.id)}" title="${h(label)}">
@@ -1211,7 +1258,16 @@ function palette() {
       select(index < 0 ? 0 : index + (e.key === 'ArrowDown' ? 1 : -1), true)
     } else if (e.key === 'Enter') {
       e.preventDefault()
-      results.children[index]?.click()
+      const item = results.children[index]
+      if (!item) return
+      // Scrolling the list doesn't change the keyboard selection. Show a
+      // hidden destination before allowing a fresh Enter to connect to it.
+      if (!inView(item)) {
+        hint.textContent = '请核对后再按回车'
+        item.scrollIntoView({ block: 'start' })
+        return
+      }
+      item.click()
     }
   }
   draw()
@@ -1257,9 +1313,10 @@ async function syncSpaces() {
 function applySpaces(items) {
   const before = spaces()
   const changed = JSON.stringify(before) !== JSON.stringify(items)
+  const hadSharedName = changed && before.some(sharedName)
   const old = before.map((x) => x.id)
   const removed = old.filter((id) => !items.some((x) => x.id === id))
-  hosts = [...hosts.filter((x) => !x.workspace), ...items]
+  if (changed) setHosts([...hosts.filter((x) => !x.workspace), ...items])
   for (const t of [...tabs]) {
     if (!t.host.workspace) continue
     const updated = findHost(t.host.id)
@@ -1271,7 +1328,11 @@ function applySpaces(items) {
   refreshGrantTargets()
   if (!loggedIn) return
   if (changed) {
-    renderSpaces()
+    // Adding or removing a namesake can change an SSH label as well.
+    if (hadSharedName || items.some(sharedName)) {
+      renderHosts()
+      layout()
+    } else renderSpaces()
     $('#cloud .current')?.scrollIntoView({ block: 'nearest' })
   }
   // A temporary space can expire while its last server record still
@@ -1737,9 +1798,10 @@ function taskForm(previous) {
   let hadTarget = !!(previous?.target || activeTarget)
   select.onchange = () => {
     const selected = findHost(select.value)
-    endpoint.textContent = selected && !selected.workspace && selected.id !== 'cloud' ? sshLabel(selected) : ''
+    endpoint.textContent = selected && (sharedName(selected) || (!selected.workspace && selected.id !== 'cloud'))
+      ? targetDetail(selected) : ''
     endpoint.hidden = !endpoint.textContent
-    select.title = selected?.name || ''
+    select.title = selected ? targetLabel(selected) : ''
     if (selected) hadTarget = true
     if (!ready(selected) && hadTarget) {
       $('#task-expiry').hidden = false
@@ -2111,7 +2173,10 @@ async function showDetail(id, collection = 'events', button) {
         if ((known && advancesRecord(v, known)) || (!attempt && listed && !row)) continue
         if (row ? advancesRecord(row, v) : loadingRows && v.state !== 'pending') updateRecords([v])
       }
-      if (origin) commandOrigin = origin
+      if (origin) {
+        origin.view = captureCodeView($('#command-value', preview))
+        commandOrigin = origin
+      }
       return displayDetail(v, null, { decision })
     }
     throw Error('任务状态已变化，请重新打开详情')
@@ -2163,7 +2228,7 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
      <pre id="cmdview" role="region" tabindex="0" aria-label="命令内容"></pre>
    </div>
    ${job && !pending && !rejected ? `<div class="log-section">
-     <div class="log-heading">${i('AlignLeft', 16)}执行输出<span class="copy-result" role="status"></span>${ib('Copy', '复制执行输出', 'copycode', 'output')}</div>
+     <div class="log-heading">${i('AlignLeft', 16)}执行输出<small id="output-gap" hidden title="日志仅保留开头和结尾各最多 512 KiB。复制时包含省略标记。">中段已省略</small><span class="copy-result" role="status"></span>${ib('Copy', '复制执行输出', 'copycode', 'output')}</div>
      <pre class="output" id="output" role="region" tabindex="0" aria-label="执行输出" data-empty="${incomplete ? '正在重新读取输出…' : active(v) ? '等待输出…' : '暂无输出'}"></pre>
    </div>` : ''}
  </div>` : term ? `<div class="record-summary" id="cmdview"></div>` :
@@ -2197,9 +2262,16 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
   showMessage(v)
   const output = $('#output', dialog)
   const copyOutput = $('[data-act=copycode][data-id=output]', dialog)
+  function renderOutput(row, view) {
+    if (copyOutput.hasAttribute('data-copied')) clearCopyResult()
+    showCode(output, row.output || '', outputMode(row.detail), view)
+    copyOutput.hidden = !row.output
+    $('#output-gap', dialog).hidden = !row.middle_omitted
+    if (row.middle_omitted) copyOutput.setAttribute('aria-describedby', 'output-gap')
+    else copyOutput.removeAttribute('aria-describedby')
+  }
   if (output) {
-    showCode(output, v.output || '', outputMode(v.detail), outputView)
-    copyOutput.hidden = !v.output
+    renderOutput(v, outputView)
     dialog.scrollTop = dialogTop
   }
   if ((term || v.kind === 'command') && active(v)) {
@@ -2242,10 +2314,8 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
           updateRecords([b])
           return displayDetail(b, output)
         }
-        if (output && b.output && b.output !== output.textContent) {
-          showCode(output, b.output, outputMode(b.detail), captureCodeView(output, true))
-          copyOutput.hidden = false
-        }
+        if (output && b.output && b.output !== output.textContent)
+          renderOutput(b, captureCodeView(output, true))
       } catch (e) {
         // Keep the reader's scroll position and any unrelated action error.
         if (version === dialogVersion && error.hidden) {
@@ -2394,7 +2464,7 @@ function tokenRow(t, expanded) {
   const targets = t.hosts.map((id) => {
     const host = findHost(id)
     const name = host?.name || '已移除主机'
-    const detail = !host || host.workspace || id === 'cloud' ? id : sshLabel(host)
+    const detail = host ? targetDetail(host) : id
     return { name, detail }
   })
   return `<div class="tokenrow">
@@ -2559,7 +2629,7 @@ function newToken(selected = '') {
         $('.checks', form).dispatchEvent(new Event('targetschange'))
         throw Error('部分已选目标已不可用，请重新核对授权范围。')
       }
-      const targets = ids.map((id) => findHost(id)?.name || id)
+      const targets = ids.map((id) => targetLabel(findHost(id)))
       const request = {
         request_id: requestId,
         name: data.name.trim(),
@@ -2602,9 +2672,13 @@ function refreshGrantTargets() {
       return
     }
     const label = $('small', input.closest('label'))
-    const text = spaceLabel(x.workspace)
+    const text = grantTargetDetail(x)
     if (label.textContent !== text) label.textContent = text
   }
+}
+function grantTargetDetail(host) {
+  if (host.workspace) return spaceLabel(host.workspace) + (sharedName(host) ? ' · ' + host.id : '')
+  return host.id === 'cloud' ? '默认空间' : targetDetail(host)
 }
 function grantTargets(selected) {
   const checks = $('.checks', dialog)
@@ -2668,7 +2742,7 @@ function grantTargets(selected) {
     toolbar.hidden = hosts.length <= 6 && !filter.value && !onlyPicked()
     checks.innerHTML = hosts.map((x) => {
       const available = ready(x)
-      const detail = x.workspace ? spaceLabel(x.workspace) : x.id === 'cloud' ? '默认空间' : sshLabel(x)
+      const detail = grantTargetDetail(x)
       return `<label>
         <input name="targets" type="checkbox" value="${h(x.id)}" ${selectedIds.has(x.id) && available ? 'checked' : ''} ${available ? '' : 'disabled'}>
         <span>${h(x.name)}<small>${h(detail)}</small></span>
