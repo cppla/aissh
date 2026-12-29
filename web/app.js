@@ -1,6 +1,6 @@
 import { historyEntry, historyIdentity, historyPage } from './history.js'
-import { closeHostMenu, hostMenu, hostNote, hostTitle, pinHost } from './host-tools.js'
-import { commandBrowser, favoriteButton, paintFavorite } from './commands.js'
+import { closeHostMenu, focusSidebar, hostMenu, hostNote, hostTitle, pinHost } from './host-tools.js'
+import { commandBrowser, favoriteButton, matchingFavorite, paintFavorite } from './commands.js'
 import { logo } from './brand.js'
 import { mountGuide } from './guide.js'
 import icons from './vendor/icons.js'
@@ -114,6 +114,7 @@ let toastTimer,
 const updates = typeof BroadcastChannel === 'function' ? new BroadcastChannel('aissh-updates') : null
 const taskRequests = new Map()
 const favoriteWrites = new Map()
+const favoriteChecks = new Map()
 const detailReads = new Set()
 const kinds = {
   task: '后台任务',
@@ -471,6 +472,7 @@ function logoutUI() {
   tokenRequest++
   pendingGrants.clear()
   favoriteWrites.clear()
+  favoriteChecks.clear()
   dismiss()
   disposeAll()
   hosts = []
@@ -787,6 +789,7 @@ function go(id, state = '', source) {
 }
 function selectPage(id) {
   closeHostMenu()
+  favoriteChecks.clear()
   if (page === 'terminal' && id !== 'terminal') leaveTerminal()
   resetTaskLink()
   if (historyView && id !== 'history') {
@@ -849,15 +852,22 @@ function hostRow(x) {
  <span class="cloud-glyph">${i(cloud ? 'Cloud' : 'Server', 18)}</span><span>${h(x.name)}${cloud ? '<small>默认空间</small>' : `<small>${h(sshLabel(x, false))}</small>`}</span></button>
  ${historyAction}${cloud ? '' : ib('Ellipsis', '更多操作 · ' + x.name, 'hostmenu', x.id)}</div>`
 }
+function restoreSidebarButton(list, focused) {
+  if (!focused) return
+  const { id, act } = focused.dataset
+  focusSidebar(all('button', list).find((b) => b.dataset.id === id && b.dataset.act === act))
+}
 function renderSpaces() {
   const cloud = findHost('cloud')
   const html = (cloud ? hostRow(cloud) : '') + spaces().map(hostRow).join('')
-  $('#cloud').innerHTML = html
+  const list = $('#cloud')
+  const focused = $('button:focus', list)
+  list.innerHTML = html
   $('.space-head').hidden = !html && !spaceLimit
   currentHost(activeTarget)
+  restoreSidebarButton(list, focused)
 }
 function renderHosts() {
-  closeHostMenu()
   renderSpaces()
   const groups = new Map()
   const remote = hosts.filter((x) => x.id !== 'cloud' && !x.workspace)
@@ -876,6 +886,7 @@ function renderHosts() {
   const collapsed = new Set(all('details:not([open])', list).map((el) => el.dataset.group))
   const scroll = list.scrollTop
   const focusedGroup = $('summary:focus', list)?.parentElement.dataset.group
+  const focused = $('button:focus', list)
   list.innerHTML =
     [...groups]
       .map(
@@ -899,6 +910,8 @@ function renderHosts() {
   if (focusedGroup != null)
     all('summary', list).find((el) => el.parentElement.dataset.group === focusedGroup)?.focus({ preventScroll: true })
   currentHost(activeTarget)
+  restoreSidebarButton(list, focused)
+  $('#host-menu')?.dispatchEvent(new Event('targetschange'))
 }
 function refreshTargets() {
   if (historyView) refreshHistoryIdentity()
@@ -1013,7 +1026,7 @@ function palette() {
   input.setAttribute('aria-autocomplete', 'list')
   input.setAttribute('aria-expanded', 'true')
   const matches = $('.matches', dialog)
-  let index = 0
+  let index = 0, picked = false
   function inView(item) {
     const row = item.getBoundingClientRect()
     const view = matches.getBoundingClientRect()
@@ -1051,6 +1064,7 @@ function palette() {
     if (scroll) item.scrollIntoView({ block: 'nearest' })
   }
   function draw(keepSelection = false) {
+    if (!keepSelection) picked = false
     const selected = keepSelection ? results.children[index] : null
     const previous = selected?.dataset.id
     // Rows above can rewrap without changing the index. Respect manual scrolling away.
@@ -1103,7 +1117,10 @@ function palette() {
     // A name can also be another host's ID. Don't guess between exact hits.
     const ambiguous = exact.length > 1 || (tagSearch && found.length > 1)
     const initial = ambiguous ? -1 : 0
-    const next = keepSelection ? found.findIndex((x) => x.id === previous) : initial
+    let next = keepSelection ? found.findIndex((x) => x.id === previous) : initial
+    // Only an explicit choice can follow a host past a new first match.
+    // An automatic suggestion must not survive a newly ambiguous search.
+    if (keepSelection && !picked && (ambiguous || next !== 0)) next = -1
     let message = ''
     if (next < 0 && found.length) message = ambiguous ? '匹配多项，请选择' : '目标已变，请重选'
     else if (previous && !found.length) message = '目标已变，请重搜'
@@ -1112,7 +1129,10 @@ function palette() {
   }
   results.onclick = (event) => {
     const item = event.target.closest('button')
-    if (item) select([...results.children].indexOf(item))
+    if (item) {
+      picked = true
+      select([...results.children].indexOf(item))
+    }
   }
   input.oninput = () => draw()
   input.addEventListener('targetschange', () => draw(true))
@@ -1124,6 +1144,7 @@ function palette() {
       closeDialog()
     } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault()
+      picked = true
       select(index < 0 ? 0 : index + (e.key === 'ArrowDown' ? 1 : -1), true)
     } else if (e.key === 'Enter') {
       e.preventDefault()
@@ -1795,6 +1816,7 @@ async function refreshRows(quiet = false, button, keyActivation = false) {
   const seq = beginRowRequest(button)
   loadingRows = quiet ? 'poll' : 'manual'
   if (filterKey !== key) {
+    favoriteChecks.clear()
     filterKey = key
     records = []
     nextCursor = null
@@ -1881,11 +1903,15 @@ function loading(message) {
 // while the dialog is open. Keep focus on the same record or its neighbor.
 function focusedRecord() {
   const el = document.activeElement
-  if (!el?.matches('#rows .record')) return
-  return { page, id: Number(el.dataset.id) }
+  if (!el?.matches('#rows .record, #rows .command-star')) return
+  return { page, id: Number(el.dataset.id), star: el.matches('.command-star') }
 }
 function focusRecord(saved) {
   if (saved?.page !== page) return
+  if (saved.star) {
+    const star = $('#rows .command-star[data-id="' + saved.id + '"]')
+    if (star) return star.focus({ preventScroll: true })
+  }
   const rows = all('#rows .record')
   // IDs descend even if several rows before the focused one disappeared.
   const el = rows.find((b) => Number(b.dataset.id) <= saved.id) || rows.at(-1) || $('#query')
@@ -1981,6 +2007,7 @@ async function showDetail(id, collection = 'events', button) {
   // Search, paging and preview selection can change inside the same dialog.
   // A detached preview must never open its old record over the new search.
   const preview = button?.closest('.command-preview')
+  const origin = preview ? {} : null
   const stale = () => request !== dialogVersion || (preview && !preview.isConnected)
   const listed = listedRecord(id)
   const decision = taskRequests.get(Number(id))
@@ -1991,21 +2018,22 @@ async function showDetail(id, collection = 'events', button) {
       const v = await readDetail(id, collection)
       if (stale()) return
       if (v.id !== Number(id)) throw Error('记录编号不一致，请刷新后重试')
+      // The command browser has its own live summaries. Capture the latest
+      // selection after the read, before accepting any pending actions.
+      if (origin) $('#command-search').dispatchEvent(new CustomEvent('remember', { detail: origin }))
       if (v.kind === 'task' || v.kind === 'terminal' || v.kind === 'command') {
         const row = listedRecord(id)
-        const known = row || listed
+        const known = origin?.events.get(v.id) || row || listed
         if ((known && advancesRecord(v, known)) || (!attempt && listed && !row)) continue
         if (row ? advancesRecord(row, v) : loadingRows && v.state !== 'pending') updateRecords([v])
       }
-      if (preview) {
-        commandOrigin = {}
-        $('#command-search').dispatchEvent(new CustomEvent('remember', { detail: commandOrigin }))
-      }
+      if (origin) commandOrigin = origin
       return displayDetail(v, null, { decision })
     }
     throw Error('任务状态已变化，请重新打开详情')
   } catch (e) {
     if (stale()) return
+    if (preview) return showError(dialog, e)
     if (dialog.open || collection === 'tasks') throw e
     // The original button may have been replaced by the page refresh.
     showError(root, e)
@@ -2029,6 +2057,7 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
   const job = v.kind === 'task',
     term = v.kind === 'terminal'
   const pending = v.state === 'pending'
+  const rejected = job && v.state === 'rejected'
   const command = job || v.kind === 'command'
   const action = () => {
     if (incomplete) return ''
@@ -2047,10 +2076,10 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
  ${pending ? info(decision ? '正在确认审批结果，请稍候。' : '请核对目标和完整命令。批准后将立即提交执行。', 'TriangleAlert') : ''}
  ${command ? `<div class="log-panel">
    <div class="log-section">
-     <div class="log-heading">${i('Terminal', 16)}${pending ? '待审批命令' : '执行命令'}${incomplete ? '' : favoriteButton(v)}${ib('Copy', '复制命令', 'copycode', 'cmdview')}</div>
+     <div class="log-heading">${i('Terminal', 16)}${pending ? '待审批命令' : rejected ? '未执行的命令' : '执行命令'}${incomplete ? '' : favoriteButton(v)}${ib('Copy', '复制命令', 'copycode', 'cmdview')}</div>
      <pre id="cmdview"></pre>
    </div>
-   ${job && !pending ? `<div class="log-section">
+   ${job && !pending && !rejected ? `<div class="log-section">
      <div class="log-heading">${i('AlignLeft', 16)}执行输出${ib('Copy', '复制执行输出', 'copycode', 'output')}</div>
      <pre class="output" id="output" data-empty="${incomplete ? '正在重新读取输出…' : active(v) ? '等待输出…' : '暂无输出'}"></pre>
    </div>` : ''}
@@ -2074,19 +2103,20 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
     dialog.scrollTop = dialogTop
   }
   if ((term || v.kind === 'command') && active(v)) {
-    // Keep the player, selection and keyboard focus when the event ends.
-    const version = dialogVersion
+    // Opening a related recording advances dialogVersion even on failure.
+    // This record keeps its watcher until its actual view is replaced.
     cmd.dataset.watch = id
     cmd.addEventListener('recordchange', async ({ detail }) => {
       const final = detail || listedRecord(id)
-      if (version !== dialogVersion || !cmd.dataset.watch || !final || active(final)) return
+      if (!cmd.isConnected || !cmd.dataset.watch || !final || active(final)) return
       delete cmd.dataset.watch
+      if (summary) Object.assign(summary, { state: final.state, updated: final.updated, code: final.code })
       if (detail) updateRecords([detail])
       $('.detail-line', dialog).outerHTML = detailLine({ ...v, ...final })
       if (final.code != null) $('dl', dialog).insertAdjacentHTML('beforeend', '<dt>退出码</dt><dd>' + h(final.code) + '</dd>')
       // Counts omit the reason a session ended. Read it once, never the recording.
       const full = detail ? await api('events/' + id).catch(() => null) : final
-      if (version === dialogVersion && full?.id === id && full.message)
+      if (cmd.isConnected && full?.id === id && full.message)
         $('.error', dialog).insertAdjacentHTML('beforebegin', info(h(full.message), 'TriangleAlert'))
     })
   }
@@ -2173,12 +2203,13 @@ function updateRecords(changes) {
   recordRevision++
   const byID = new Map(changes.map((v) => [v.id, v]))
   const state = $('#state').value
+  const favorites = $('#kind')?.value === 'favorites'
   const changed = []
   const next = []
   for (const [index, row] of records.entries()) {
     const v = byID.get(row.id)
     const update = v && advancesRecord(row, v)
-    const keep = !update || !state || v.state === state
+    const keep = !update || ((!state || v.state === state) && !(favorites && v.state === 'rejected'))
     // A removed record may pass its day heading on to its successor.
     if (update || (page === 'history' && next.at(-1) !== records[index - 1]))
       changed.push([rows.children[index], keep ? row : null, next.at(-1)])
@@ -2644,6 +2675,14 @@ function exportLogs() {
   a.download = 'aissh-audit.jsonl'
   a.click()
 }
+async function addFavoriteRow(id) {
+  if ($('#rows [data-act=refresh]')) return refreshRows()
+  const v = await matchingFavorite(favoriteChecks, id, filterKey)
+  if (!v || listedRecord(id)) return
+  records = [...records, v].sort((a, b) => b.id - a.id)
+  if (page === 'history') hydrateHistoryLabel(v.label)
+  renderRows(true)
+}
 function favoriteChanged({ id, favorite }) {
   if (!Number.isSafeInteger(id) || typeof favorite !== 'boolean') return
   for (const read of detailReads) if (read.id === id) read.favorite = favorite
@@ -2651,20 +2690,24 @@ function favoriteChanged({ id, favorite }) {
   if (pending) pending.changed = true
   const summary = commandOrigin?.events.get(id)
   if (summary) summary.favorite = favorite
+  else if (commandOrigin?.favorites) {
+    if (favorite) commandOrigin.missing.add(id)
+    else commandOrigin.missing.delete(id)
+  }
   paintFavorite(id, favorite)
   if (!$('#rows')) return
+  favoriteChecks.delete(id)
   recordRevision++
   const row = listedRecord(id)
   if (!row) {
-    if (favorite && $('#kind')?.value === 'favorites' && !loadingRows && !paginated) refreshRows()
+    if (favorite && $('#kind')?.value === 'favorites' && (!nextCursor || id >= nextCursor) &&
+      (!loadingRows || rowButton?.dataset.act === 'more')) addFavoriteRow(id)
     return
   }
   row.favorite = favorite
   if (!favorite && $('#kind')?.value === 'favorites') {
-    const focused = document.activeElement?.matches('#rows .command-star')
     records = records.filter((item) => item !== row)
-    renderRows()
-    if (focused) focusRecord({ page, id })
+    renderRows(true)
   }
 }
 async function toggleFavorite(id, button) {
@@ -2837,8 +2880,18 @@ document.addEventListener('click', async (e) => {
     if (b.isConnected) showError(b.closest('dialog') || root, err)
   }
 })
-// Capture only app shortcuts before xterm consumes them or forwards them to SSH.
+// A button or quick connection can move focus to xterm while Enter is
+// still down. Only a new press may confirm another action or send a return.
+let actionEnter = false
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    if (!e.repeat) actionEnter = !!e.target.matches?.('button, #jump-search')
+    else if (actionEnter) {
+      e.preventDefault()
+      e.stopPropagation()
+      return
+    }
+  }
   if (!loggedIn || dialog.open || e.isComposing || e.keyCode === 229 || (e.key === 'Escape' && $('#host-menu'))) return
   const jump = (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k'
   const leave = e.key === 'Escape' && $('.shell.focus, .shell.mobile-open')

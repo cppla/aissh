@@ -151,6 +151,14 @@ func (a *App) router() http.Handler {
 		if err != nil {
 			return err
 		}
+		// A star change can belong to any loaded page. Check a single audit
+		// summary against the current filters without reading command output.
+		if r.URL.Path == "/api/events" && q.Has("id") {
+			filter.id, err = strconv.ParseInt(q.Get("id"), 10, 64)
+			if err != nil || filter.id <= 0 || len(q["id"]) != 1 {
+				return fail(400, "无效的记录编号")
+			}
+		}
 		var before int64
 		if cursor := q.Get("before"); cursor != "" {
 			before, err = strconv.ParseInt(cursor, 10, 64)

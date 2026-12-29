@@ -22,6 +22,27 @@ export function paintFavorite(id, favorite) {
   $('#command-search')?.dispatchEvent(new CustomEvent('star', { detail: { id, favorite } }))
 }
 
+// A notification carries no command text. Match just this summary on the
+// server, and discard the response on a later unstar or a change of view.
+export async function matchingFavorite(checks, id, filters) {
+  const q = new URLSearchParams(filters)
+  q.set('id', id)
+  const request = api('events?' + q)
+  checks.set(id, request)
+  try {
+    const [row] = await request
+    if (checks.get(id) === request && row?.id === id && row.favorite) return row
+  } catch (e) {
+    if (checks.get(id) !== request || e.name === 'AbortError') return
+    const error = $('.command-browser .error')
+    if (!error) return toast('未能同步收藏，请刷新列表')
+    error.textContent = '未能同步收藏，请在搜索框按回车刷新。'
+    error.hidden = false
+  } finally {
+    if (checks.get(id) === request) checks.delete(id)
+  }
+}
+
 // Show the match even in the middle of a very long command. Only insert
 // escaped text, never interpret a command, host label or query as HTML.
 function snippet(text, query) {
@@ -34,15 +55,19 @@ function snippet(text, query) {
     '</mark><span>' + clip(text.slice(end)) + '</span>'
 }
 
-function commandRow(v, q) {
+function commandSource(v) {
   const label = v.label || v.target
   const split = label.lastIndexOf(' · ')
-  const host = split === -1 ? label : label.slice(0, split)
+  return split === -1 ? { name: label, endpoint: '' } : { name: label.slice(0, split), endpoint: label.slice(split + 3) }
+}
+
+function commandRow(v, q) {
+  const { name, endpoint } = commandSource(v)
   const stamp = date(v.at)
   return `<div class="command-row" data-event="${v.id}"${active(v) || v.state === 'pending' ? ' data-live' : ''}>
     <button type="button" class="command-summary" aria-expanded="false">
       <code dir="auto">${snippet(v.detail, q)}</code>
-      <span class="command-meta"><bdi title="${h(label)}">${h(host)}${split < 0 ? '' : `<code>${h(label.slice(split + 3))}</code>`}</bdi>
+      <span class="command-meta"><bdi title="${h(v.label || v.target)}">${h(name)}${endpoint ? `<code>${h(endpoint)}</code>` : ''}</bdi>
         <span title="${h(v.actor + ' · ' + v.source)}">${h(v.actor)}</span><time title="${stamp}">${stamp.slice(5, 16)}</time>
       </span>
     </button>
@@ -50,16 +75,37 @@ function commandRow(v, q) {
   </div>`
 }
 
-function commandActions(v, destination) {
-  const fill = destination && reusable(v) && singleLine(v.detail)
-  const hint = !reusable(v) ? '此记录仅供查看' : !singleLine(v.detail) ? '仅支持填入单行命令'
-    : !destination ? '选择已连接的终端后可填入' : '填入后需手动回车'
-  const target = fill && destination.name
+function pasteReview(v, destination) {
+  // Show the recorded source even after the host was renamed or removed.
+  const source = commandSource(v)
+  const showIDs = source.name === destination.name && source.endpoint === destination.endpoint
+  const identity = ({ name, endpoint }, id) =>
+    `<dd><bdi>${h(name)}</bdi>${endpoint ? `<code>${h(endpoint)}</code>` : ''}${showIDs ? `<code>${h(id)}</code>` : ''}</dd>`
+  return `<dl id="paste-review">
+    <dt>来源</dt>${identity(source, v.target)}
+    <dt>目标</dt>${identity(destination, destination.id)}
+  </dl>`
+}
+
+function commandActions(v, destination, confirm = false) {
+  const copy = reusable(v)
+  const oneLine = copy && singleLine(v.detail)
+  const fill = destination && oneLine
+  const cross = fill && v.target !== destination.id
+  const hint = !copy ? '此记录仅供查看' : !oneLine ? '仅支持填入单行命令'
+    : !destination ? '选择已连接的终端后可填入' : cross && !confirm ? '跨主机需再次确认' : '填入后需手动回车'
+  const target = fill && h(destination.name)
+  const review = confirm ? `data-confirm aria-describedby="paste-review" aria-label="确认填入 ${target}"` : ''
   return `<div class="command-actions">
-      <button type="button" data-act="detail" data-id="${v.id}">详情 #${v.id}${i('ArrowUpRight', 14)}</button>
-      <span class="command-hint">${hint}</span>
-      ${reusable(v) ? btn('Copy', '复制', 'copycode', 'command-value') : ''}
-      ${fill ? `<button type="button" class="btn primary" data-fill title="填入 ${h(target)}，不发送回车">${i('Terminal', 15)}<span>填入 ${h(target)}</span></button>` : ''}
+      ${confirm ? pasteReview(v, destination) : ''}
+      <div class="command-links">
+        <button type="button" data-act="detail" data-id="${v.id}">详情 #${v.id}${i('ArrowUpRight', 14)}</button>
+        <span class="command-hint${cross ? ' different' : ''}">${hint}</span>
+      </div>
+      ${confirm ? '<button type="button" class="btn" data-cancel-fill>取消</button>'
+        : copy ? btn('Copy', '复制', 'copycode', 'command-value') : ''}
+      ${fill ? `<button type="button" class="btn primary" data-fill ${review}
+        title="填入 ${target}，不发送回车">${i('Terminal', 15)}<span>${confirm ? '确认填入' : '填入 ' + target}</span></button>` : ''}
     </div>`
 }
 
@@ -83,6 +129,7 @@ export function commandBrowser(saved) {
   const error = $('.command-browser .error')
   const modes = $('.command-modes')
   const events = saved?.events || new Map()
+  const checks = new Map()
   let favorites = !!saved?.favorites, cursor = saved?.cursor, timer, controller, editing = false
   function targets(id) {
     target.innerHTML = '<option value="">全部主机</option>' + hostOptions(id)
@@ -96,7 +143,7 @@ export function commandBrowser(saved) {
     const row = $('.command-preview', box).parentElement
     Object.assign(detail, {
       query: input.value, target: target.value, favorites, cursor, events, destination,
-      id: Number(row.dataset.event), top: box.scrollTop,
+      id: Number(row.dataset.event), top: box.scrollTop, missing: new Set(checks.keys()),
     })
   })
 
@@ -117,7 +164,15 @@ export function commandBrowser(saved) {
     controller?.abort()
     box.removeAttribute('aria-busy')
   }
-  input.addEventListener('dispose', cancel, { once: true })
+  input.addEventListener('dispose', () => {
+    cancel()
+    checks.clear()
+  }, { once: true })
+  function filters() {
+    const q = new URLSearchParams({ kind: 'commands', q: input.value.trim(), target: target.value })
+    if (favorites) q.set('favorites', '1')
+    return q
+  }
   async function load(more = false) {
     cancel()
     if (!input.isConnected) return
@@ -126,11 +181,11 @@ export function commandBrowser(saved) {
     controller = new AbortController()
     const { signal } = controller
     const query = input.value.trim()
-    const q = new URLSearchParams({ kind: 'commands', q: query, target: target.value })
-    if (favorites) q.set('favorites', '1')
+    const q = filters()
     const before = more && cursor
     if (before) q.set('before', before)
     else {
+      checks.clear()
       events.clear()
       cursor = null
       box.innerHTML = '<div class="loading" role="status">' + i('LoaderCircle') + '正在读取命令…</div>'
@@ -165,6 +220,7 @@ export function commandBrowser(saved) {
   }
   function schedule(e) {
     cancel()
+    checks.clear()
     editing = true
     // Do not offer a previous query's command while editing or composing.
     events.clear()
@@ -194,17 +250,38 @@ export function commandBrowser(saved) {
     for (const item of modes.children) item.setAttribute('aria-pressed', item === b)
     load()
   }
+  async function addFavorite(id) {
+    // Older IDs will be read by the next page in their normal order.
+    if (cursor && id < cursor) return
+    // A failed first page needs a full retry, not a single-row replacement.
+    if ($('[data-act=commandretry]', box)) return load()
+    const v = await matchingFavorite(checks, id, filters())
+    if (!v || !box.isConnected || events.has(id)) return
+    const rows = [...box.querySelectorAll('.command-row')]
+    const next = rows.find((row) => Number(row.dataset.event) < id) || $('.command-more', box)
+    const edge = box.getBoundingClientRect().top
+    const anchor = box.scrollTop && rows.find((row) => row.getBoundingClientRect().bottom > edge)
+    const top = anchor && anchor.getBoundingClientRect().top
+    events.set(id, v)
+    $('.command-empty', box)?.remove()
+    ;(next || box).insertAdjacentHTML(next ? 'beforebegin' : 'beforeend', commandRow(v, input.value.trim()))
+    if (anchor) box.scrollTop += anchor.getBoundingClientRect().top - top
+  }
   input.addEventListener('star', ({ detail: { id, favorite } }) => {
+    checks.delete(id)
     const v = events.get(id)
     if (!v) {
-      // A user can switch tabs before the save returns. Do not leave the
-      // empty state from a read that started before the star was saved.
-      if (!editing && (box.hasAttribute('aria-busy') || (favorites && favorite && !cursor))) load()
+      if (editing) return
+      // Only restart the page that may contain a stale read. Keep earlier
+      // pages and the open preview intact while loading more.
+      if (box.hasAttribute('aria-busy') && (!cursor || id < cursor)) return load(!!cursor)
+      if (favorites && favorite) addFavorite(id)
       return
     }
     v.favorite = favorite
-    if (!favorites || favorite) return
-    const row = $(`[data-event="${id}"]`, box)
+    if (favorites && !favorite) removeFavorite(id, $(`[data-event="${id}"]`, box))
+  })
+  function removeFavorite(id, row) {
     if (row.contains(document.activeElement)) {
       const next = row.nextElementSibling || row.previousElementSibling
       ;(next?.querySelector('button') || input).focus()
@@ -212,7 +289,7 @@ export function commandBrowser(saved) {
     events.delete(id)
     row.remove()
     if (!events.size && !cursor) finish()
-  })
+  }
   // Reuse the existing status poll. Keep scroll, text selection, focus and
   // pagination in place when a task completes while the library is open.
   box.addEventListener('recordchange', ({ detail }) => {
@@ -224,8 +301,19 @@ export function commandBrowser(saved) {
       const row = $(`[data-event="${v.id}"]`, box)
       $('.status', row).outerHTML = status(v.state)
       if (!active(v) && v.state !== 'pending') row.removeAttribute('data-live')
-      if (wasReusable || !reusable(v)) continue
-      $('.status', row).insertAdjacentHTML('afterend', favoriteButton(v))
+      if (wasReusable === reusable(v)) continue
+      if (wasReusable) {
+        // A queued task can be rejected before dispatch. Retire the old
+        // paste confirmation and favorite even in an expanded preview.
+        v.favorite = false
+        if (favorites) {
+          removeFavorite(v.id, row)
+          continue
+        }
+        const star = $('.command-star', row)
+        if (star === document.activeElement) $('.command-summary', row).focus({ preventScroll: true })
+        star?.remove()
+      } else $('.status', row).insertAdjacentHTML('afterend', favoriteButton(v))
       const actions = $('.command-actions', row)
       if (actions) {
         const focused = actions.contains(document.activeElement)
@@ -268,14 +356,14 @@ export function commandBrowser(saved) {
       row.insertAdjacentHTML('beforeend', `<div class="command-preview"><pre id="command-value"></pre>${commandActions(v, destination)}</div>`)
       $('#command-value', row).textContent = v.detail
       row.scrollIntoView({ block: 'nearest' })
-    } else if (button.matches('[data-fill]')) {
+    } else if (button.matches('[data-fill], [data-cancel-fill]') && reusable(v)) {
       if (e.detail > 1) return
-      if (v.target !== destination.id && !button.dataset.confirm) {
-        button.dataset.confirm = 'true'
-        $('span', button).textContent = '确认填入 ' + destination.name
-        const hint = $('.command-hint', row)
-        hint.textContent = '来源与当前主机不同'
-        hint.classList.add('different')
+      const cancel = button.hasAttribute('data-cancel-fill')
+      if (cancel || (v.target !== destination.id && !button.hasAttribute('data-confirm'))) {
+        $('.command-actions', row).outerHTML = commandActions(v, destination, !cancel)
+        error.hidden = true
+        $('[data-fill]', row).focus({ preventScroll: true })
+        $('.command-actions', row).scrollIntoView({ block: 'nearest' })
         return
       }
       try {
@@ -292,11 +380,12 @@ export function commandBrowser(saved) {
   if (!saved) return void load()
   input.value = saved.query
   for (const b of modes.children) b.setAttribute('aria-pressed', (b.dataset.mode === 'favorites') === favorites)
-  if (favorites) for (const [id, v] of events) if (!v.favorite) events.delete(id)
+  if (favorites) for (const [id, v] of events) if (!v.favorite || !reusable(v)) events.delete(id)
   const query = input.value.trim()
-  box.innerHTML = [...events.values()].map((v) => commandRow(v, query)).join('')
+  const remaining = [...events.keys()].sort((a, b) => b - a)
+  box.innerHTML = remaining.map((id) => commandRow(events.get(id), query)).join('')
   finish()
-  const remaining = [...events.keys()]
+  for (const id of saved.missing) addFavorite(id)
   const next = remaining.find((id) => id <= saved.id) ?? remaining.at(-1)
   const row = next && $(`[data-event="${next}"]`, box)
   // Rebuild the preview so a previous cross-host confirmation cannot carry over.

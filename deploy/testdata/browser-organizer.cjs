@@ -7,6 +7,19 @@ const command = (id, detail, target = 'cloud') => ({
   id, detail, target, label: target, actor: 'demo', source: 'Web', at: Date.now(), kind: 'command', state: 'success',
 })
 
+async function notifyStar(p, id, favorite = true) {
+  await p.evaluate((data) => new Promise((resolve) => {
+    const sender = new BroadcastChannel('aissh-updates')
+    const receiver = new BroadcastChannel('aissh-updates')
+    receiver.onmessage = () => {
+      receiver.close()
+      sender.close()
+      resolve()
+    }
+    sender.postMessage(data)
+  }), { type: 'favorite', id, favorite })
+}
+
 module.exports = ({ targetFixture, login, url }) => {
   test('organizer: notes, tag suggestions and pins share one host without opening SSH', async (t) => {
     const east = host('east')
@@ -82,6 +95,38 @@ module.exports = ({ targetFixture, login, url }) => {
     assert.deepEqual(connections, ['cloud'])
   })
 
+  test('organizer: refreshing other hosts keeps the selected sidebar control and menu action', async (t) => {
+    const east = host('east'), west = host('west')
+    const hosts = [east, west]
+    const { p, connections } = await targetFixture(t, hosts)
+    const menu = action(p, 'hostmenu', 'east')
+    const refresh = async () => {
+      west.name += 'x'
+      await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+      await action(p, 'connect', 'west').filter({ hasText: west.name }).waitFor()
+    }
+    await menu.focus()
+    await refresh()
+    assert.ok(await menu.evaluate((b) => b === document.activeElement))
+    await p.keyboard.press('Enter')
+    await p.keyboard.press('ArrowDown')
+    await refresh()
+    assert.ok(await action(p, 'pinhost', 'east').evaluate((b) => b === document.activeElement))
+    await p.keyboard.press('Escape')
+    assert.ok(await menu.evaluate((b) => b === document.activeElement))
+    await menu.click()
+    east.pinned = true
+    await refresh()
+    assert.equal(await p.locator('#host-menu').count(), 0)
+    assert.ok(await menu.evaluate((b) => b === document.activeElement))
+    await menu.click()
+    hosts.shift()
+    await refresh()
+    assert.equal(await p.locator('#host-menu').count(), 0)
+    assert.ok(await p.locator('.jump').evaluate((b) => b === document.activeElement))
+    assert.deepEqual(connections, ['cloud'])
+  })
+
   test('organizer: a stray dismissal keeps the note draft and counts Unicode as the server does', async (t) => {
     const { p, connections } = await targetFixture(t, [host('east')])
     const edit = async () => {
@@ -101,19 +146,24 @@ module.exports = ({ targetFixture, login, url }) => {
     await note.fill(draft)
     await p.locator('#memo-tag').fill('生产')
     await p.locator('[name=shareNote]').check()
+    await note.focus()
+    await note.evaluate((el) => el.setSelectionRange(3, 7))
     await p.mouse.click(2, 2)
     await p.getByRole('button', { name: '继续编辑' }).click()
+    assert.deepEqual(await note.evaluate((el) => [el === document.activeElement, el.selectionStart, el.selectionEnd]), [true, 3, 7])
     assert.equal(await note.inputValue(), draft)
     assert.equal(await p.inputValue('#memo-tag'), '生产')
     assert.equal(await p.locator('[name=shareNote]').isChecked(), true)
     assert.equal(await p.locator('#memo-count').textContent(), [...draft].length + ' / 2000')
     // Browsers can make a subsequent native dialog cancellation non-cancelable.
     // Repeated Escape must never count as explicit consent to discard text.
+    await p.locator('#memo-tag').focus()
     for (let n = 0; n < 3; n++) {
       await p.keyboard.press('Escape')
       await p.locator('.memo-discard').waitFor()
       await p.keyboard.press('Escape')
       assert.ok(await p.locator('dialog').evaluate((el) => el.open))
+      assert.equal(await p.evaluate(() => document.activeElement.id), 'memo-tag')
       assert.equal(await note.inputValue(), draft)
     }
     await note.fill('🕒'.repeat(2000))
@@ -126,6 +176,56 @@ module.exports = ({ targetFixture, login, url }) => {
     await p.locator('dialog').waitFor({ state: 'hidden' })
     assert.deepEqual(writes, [])
     assert.deepEqual(connections, ['cloud'])
+  })
+
+  test('organizer: pasted tags keep their boundaries and invalid tags stay editable', async (t) => {
+    const east = host('east')
+    const { p } = await targetFixture(t, [east, { ...host('west'), memo: { tags: ['Docker'] } }])
+    const writes = []
+    await p.route('**/api/hosts/east/note', (r) => {
+      const memo = r.request().postDataJSON()
+      writes.push(memo.tags)
+      east.memo = memo
+      return r.fulfill({ json: east })
+    })
+    await action(p, 'hostmenu', 'east').click()
+    await action(p, 'hostnote', 'east').click()
+    const tag = p.locator('#memo-tag')
+    const chips = p.locator('#memo-tags button')
+    // Use an isolated paste event so this test never touches the OS clipboard.
+    await tag.fill('临时')
+    await tag.evaluate((el) => {
+      el.select()
+      const text = '生产\r\n#数据库\n生产'
+      const paste = new Event('paste', { bubbles: true, cancelable: true })
+      Object.defineProperty(paste, 'clipboardData', { value: { getData: () => text } })
+      if (el.dispatchEvent(paste)) {
+        el.setRangeText(text)
+        el.dispatchEvent(new Event('input'))
+      }
+    })
+    assert.deepEqual(await chips.allTextContents(), ['生产', '数据库'])
+    const long = '🕒'.repeat(24) + '多'
+    await tag.fill(long)
+    await tag.press('Enter')
+    assert.equal(await tag.inputValue(), long)
+    assert.equal(await tag.evaluate((el) => el.validity.valid), false)
+    await tag.fill('🕒'.repeat(24))
+    await tag.press('Enter')
+    assert.equal(await chips.count(), 3)
+    await tag.fill('1,2,3,4,5,6,7,8,9,')
+    assert.equal(await chips.count(), 12)
+    assert.equal(await p.locator('#memo-suggestions button').count(), 0)
+    await tag.fill('扩容')
+    await p.locator('dialog [type=submit]').click()
+    assert.equal(await tag.inputValue(), '扩容')
+    assert.equal(await tag.evaluate((el) => el.validity.valid), false)
+    assert.deepEqual(writes, [])
+    await p.getByRole('button', { name: '移除标签 9', exact: true }).click()
+    assert.equal(await tag.evaluate((el) => el.validity.valid), true)
+    await p.locator('dialog [type=submit]').click()
+    await p.locator('dialog').waitFor({ state: 'hidden' })
+    assert.deepEqual(writes, [['生产', '数据库', '🕒'.repeat(24), '1', '2', '3', '4', '5', '6', '7', '8', '扩容']])
   })
 
   test('organizer: lost host responses verify the pin and the exact sharing choice without resubmitting', async (t) => {
@@ -285,10 +385,55 @@ module.exports = ({ targetFixture, login, url }) => {
     await row(97).locator('.command-summary').click()
     const fill = row(97).locator('[data-fill]')
     await fill.click()
-    await fill.filter({ hasText: '确认填入 CloudShell' }).waitFor()
+    await p.getByRole('button', { name: '确认填入 CloudShell' }).waitFor()
+    assert.deepEqual(await p.locator('#paste-review bdi').allTextContents(), ['east', 'CloudShell'])
     assert.equal(await p.locator('dialog').evaluate((el) => el.scrollWidth > el.clientWidth + 1), false)
     await fill.click()
     assert.deepEqual(await firstKey, ['cloud', 'echo <tag> & test'])
+  })
+
+  test('organizer: cross-host review keeps both endpoints legible and cancel clears the confirmation', async (t) => {
+    const name = '订单中心 · 华南机房 · '
+    const target = { ...host('east'), name: name + '主节点', address: '2001:db8::123', port: 2208 }
+    const { p, firstKey } = await targetFixture(t, [target])
+    const from = name + '备节点'
+    const endpoint = 'ops@backup-orders.example.com:22'
+    const item = { ...command(3890021, 'df -h', 'removed'), label: from + ' · ' + endpoint, actor: '管理员' }
+    await p.route('**/api/events?**', (r) => r.fulfill({ json: [item] }))
+    await action(p, 'connect', 'east').click()
+    await p.locator('#tabs .active .dot.open').waitFor()
+    await action(p, 'commands').click()
+    await p.setViewportSize({ width: 320, height: 640 })
+    await p.locator('.command-summary').click()
+    assert.ok(await p.locator('.command-meta span').evaluate((actor) =>
+      actor.clientWidth > 0 && actor.scrollWidth <= actor.clientWidth + 1))
+    const fill = p.locator('[data-fill]')
+    const review = p.locator('#paste-review')
+    const checkButtons = async () => {
+      const ok = await p.locator('.command-actions').evaluate((actions) => {
+        const buttons = [...actions.querySelectorAll('button')].map((b) => b.getBoundingClientRect())
+        return actions.scrollWidth <= actions.clientWidth + 1 &&
+          buttons.every((b, i) => i === 0 || b.top >= buttons[i - 1].bottom || b.left >= buttons[i - 1].right)
+      })
+      assert.ok(ok, 'overlapping or overflowing actions')
+    }
+    await checkButtons()
+    await fill.click()
+    assert.deepEqual(await review.locator('bdi').allTextContents(), [from, target.name])
+    assert.deepEqual(await review.locator('code').allTextContents(), [endpoint, 'ops@[2001:db8::123]:2208'])
+    for (const width of [320, 390, 844]) {
+      await p.setViewportSize({ width, height: width === 844 ? 390 : 640 })
+      await checkButtons()
+      assert.ok(await review.evaluate((el) => [...el.querySelectorAll('bdi,code')].every((label) =>
+        label.scrollWidth <= label.clientWidth + 1 && label.scrollHeight <= label.clientHeight + 1)))
+    }
+    await p.locator('[data-cancel-fill]').click()
+    assert.equal(await review.count(), 0)
+    assert.ok(await fill.evaluate((el) => el === document.activeElement && !el.hasAttribute('data-confirm')))
+    await fill.click()
+    await review.waitFor()
+    await fill.click()
+    assert.deepEqual(await firstKey, ['east', 'df -h'])
   })
 
   test('organizer: narrow results show the match inside a long command and keep the host legible', async (t) => {
@@ -345,6 +490,102 @@ module.exports = ({ targetFixture, login, url }) => {
     assert.equal(await p.locator('#command-value').textContent(), jobs[0].detail)
     assert.equal(reads, 1)
     assert.equal(details, 0)
+  })
+
+  test('organizer: an old detail cannot reopen approval after the search has observed rejection', async (t) => {
+    const { p } = await targetFixture(t, [])
+    const job = { ...command(158, 'echo pending'), kind: 'task', state: 'pending' }
+    const final = { ...job, state: 'rejected', updated: job.at + 1000 }
+    let release, reads = 0
+    const hold = new Promise((resolve) => { release = resolve })
+    const path = '**/api/events/158'
+    await p.route('**/api/events?**', (r) => r.fulfill({ json: [job] }))
+    await p.route(path, async (r) => {
+      const first = ++reads === 1
+      if (first) await hold
+      await r.fulfill({ json: first ? job : final })
+    })
+    await action(p, 'commands').click()
+    await p.locator('.command-summary').click()
+    try {
+      await Promise.all([p.waitForRequest(path), action(p, 'detail', job.id).click()])
+      await p.route('**/api/counts?watch=*', (r) => r.fulfill({ json: {
+        pending: 0, running: 0, states: [{ id: job.id, state: final.state, updated: final.updated }],
+      } }))
+      await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+      await p.locator('.command-row .status.rejected').waitFor()
+    } finally {
+      release()
+    }
+    await p.locator('#cmdview').waitFor()
+    assert.equal(await p.locator('dialog [data-act=approve], dialog [data-act=reject]').count(), 0)
+    assert.equal(await p.locator('dialog .status.rejected').count(), 1)
+    assert.match(await p.locator('dialog .log-heading').first().textContent(), /未执行/)
+    assert.equal(await p.locator('dialog #output').count(), 0)
+    assert.equal(reads, 2)
+    await p.keyboard.press('Escape')
+    await p.locator('.command-preview').waitFor()
+    assert.equal(await p.locator('.command-row .status.rejected').count(), 1)
+  })
+
+  test('organizer: a queued task that becomes rejected loses reuse actions and leaves all favorites views', async (t) => {
+    const { p } = await targetFixture(t, [])
+    const queued = { ...command(157, 'echo queued'), kind: 'task', state: 'queued', favorite: true }
+    await p.route('**/api/events?**', (r) => r.fulfill({ json: [queued] }))
+    const watch = '**/api/counts?watch=*'
+    const reject = async () => {
+      await p.route(watch, (r) => r.fulfill({ json: {
+        pending: 0, running: 0, states: [{ id: queued.id, state: 'rejected', updated: queued.at + 1000 }],
+      } }), { times: 1 })
+      await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    }
+    await action(p, 'commands').click()
+    await p.locator('.command-summary').click()
+    await p.locator('[data-fill]').focus()
+    await reject()
+    await p.locator('.command-row .status.rejected').waitFor()
+    assert.equal(await p.locator('.command-star, [data-fill], .command-actions [data-act=copycode]').count(), 0)
+    assert.equal(await p.textContent('#command-value'), queued.detail)
+    assert.ok(await action(p, 'detail', queued.id).evaluate((el) => el === document.activeElement))
+    await p.locator('[data-mode=favorites]').click()
+    await p.locator('.command-summary').click()
+    await reject()
+    await p.locator('.command-empty').waitFor()
+    await p.keyboard.press('Escape')
+    for (const host of [true, false]) {
+      if (host) await action(p, 'history', 'cloud').click()
+      else await p.locator('nav [data-id=events]').click()
+      await p.selectOption('#kind', 'favorites')
+      await p.locator('#rows .status.queued').waitFor()
+      await reject()
+      await p.locator('#rows .no-records').waitFor()
+    }
+  })
+
+  test('organizer: a failed related record keeps the live command and its return row up to date', async (t) => {
+    const { p } = await targetFixture(t, [])
+    const item = { ...command(160, 'echo live'), state: 'running', parent: 159 }
+    const final = { ...item, state: 'success', code: 0, updated: item.at + 2000 }
+    let finished = false
+    await p.route('**/api/events?**', (r) => r.fulfill({ json: [item] }))
+    await p.route('**/api/events/160', (r) => r.fulfill({ json: finished ? final : item }))
+    await p.route('**/api/events/159', (r) => r.fulfill({ status: 503, json: { error: '读取失败' } }))
+    await action(p, 'commands').click()
+    await p.locator('.command-summary').click()
+    await action(p, 'detail', item.id).click()
+    await action(p, 'detail', item.parent).click()
+    await p.locator('dialog .error:visible').waitFor()
+    finished = true
+    await p.route('**/api/counts?watch=*', (r) => r.fulfill({ json: {
+      pending: 0, running: 0, states: [{ id: item.id, state: final.state, code: 0, updated: final.updated }],
+    } }))
+    await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await p.locator('dialog .status.success').waitFor()
+    assert.equal(await p.locator('dialog dd').last().textContent(), '0')
+    await p.keyboard.press('Escape')
+    await p.locator('.command-preview').waitFor()
+    assert.equal(await p.locator('.command-row .status.success').count(), 1)
+    assert.equal(await p.locator('[data-live]').count(), 0)
   })
 
   test('organizer: a slow detail cannot replace a new search or a different preview', async (t) => {
@@ -425,7 +666,7 @@ module.exports = ({ targetFixture, login, url }) => {
     const row = p.locator('[data-event="65"]')
     await row.locator('.command-summary').click()
     await row.locator('[data-fill]').click()
-    await row.locator('[data-fill]').filter({ hasText: '确认填入 CloudShell' }).waitFor()
+    await row.getByRole('button', { name: '确认填入 CloudShell' }).waitFor()
     await row.locator('[data-act=detail]').click()
     await p.locator('#cmdview').waitFor()
     await p.keyboard.press('Escape')
@@ -434,6 +675,7 @@ module.exports = ({ targetFixture, login, url }) => {
     assert.equal(await p.inputValue('#command-target'), 'east')
     assert.equal(await p.locator('[data-mode=favorites]').getAttribute('aria-pressed'), 'true')
     assert.equal(await row.locator('[data-fill]').textContent(), '填入 CloudShell')
+    assert.equal(await row.locator('#paste-review').count(), 0)
     assert.ok(await row.evaluate((el) => {
       const r = el.getBoundingClientRect(), b = el.parentElement.getBoundingClientRect()
       return r.top >= b.top - 1 && r.bottom <= b.bottom + 1
@@ -451,6 +693,112 @@ module.exports = ({ targetFixture, login, url }) => {
     await p.keyboard.press('Escape')
     await p.locator('dialog').waitFor({ state: 'hidden' })
     assert.deepEqual(connections, ['cloud'])
+  })
+
+  test('organizer: new stars join filtered pages without dropping the preview or its scroll position', async (t) => {
+    const { p } = await targetFixture(t, [host('east')])
+    const item = (id) => ({ ...command(id, 'docker inspect ' + id, 'east'), favorite: true })
+    const list = Array.from({ length: 55 }, (_, i) => item(100 - i))
+    const checks = []
+    await p.route('**/api/events?**', (r) => {
+      const q = new URL(r.request().url()).searchParams
+      if (q.has('id')) {
+        checks.push([q.get('id'), q.get('target'), q.get('q'), q.get('favorites')])
+        return r.fulfill({ json: [item(Number(q.get('id')))] })
+      }
+      const before = Number(q.get('before')) || Infinity
+      return r.fulfill({ json: list.filter((v) => v.id < before).slice(0, 50) })
+    })
+    await p.route('**/api/events/70', (r) => r.fulfill({ json: item(70) }))
+    await action(p, 'commands').click()
+    await p.locator('[data-mode=favorites]').click()
+    await p.selectOption('#command-target', 'east')
+    await p.fill('#command-search', 'docker')
+    const row = p.locator('[data-event="70"]')
+    await row.locator('.command-summary:has(mark)').click()
+    const top = () => row.evaluate((el) => el.getBoundingClientRect().top)
+    const start = await top()
+    await notifyStar(p, 102)
+    await p.locator('[data-event="102"]').waitFor()
+    assert.ok(Math.abs(await top() - start) < 2)
+    assert.equal(await p.textContent('#command-value'), item(70).detail)
+    await action(p, 'commandmore').click()
+    await p.locator('[data-event="46"]').waitFor()
+    await action(p, 'detail', 70).click()
+    await p.locator('#cmdview').waitFor()
+    await notifyStar(p, 101)
+    await p.keyboard.press('Escape')
+    await p.locator('[data-event="101"]').waitFor()
+    await notifyStar(p, 103)
+    await p.locator('[data-event="103"]').waitFor()
+    const ids = await p.locator('.command-row').evaluateAll((rows) => rows.map((v) => Number(v.dataset.event)))
+    assert.deepEqual(ids, [103, 102, 101, ...list.map((v) => v.id)])
+    assert.deepEqual(checks, [102, 101, 103].map((id) => [String(id), 'east', 'docker', '1']))
+    assert.equal(await p.textContent('#command-value'), item(70).detail)
+  })
+
+  test('organizer: paged host favorites ignore a late result after a newer unstar', async (t) => {
+    const { p } = await targetFixture(t, [host('east')])
+    const at = Date.now()
+    const item = (id) => ({ ...command(id, 'echo ' + id, 'east'), at, favorite: true })
+    const list = Array.from({ length: 54 }, (_, i) => item(100 - i))
+    let release
+    const hold = new Promise((resolve) => { release = resolve })
+    await p.route('**/api/events?**', async (r) => {
+      const q = new URL(r.request().url()).searchParams
+      if (q.get('target') !== 'east' || !q.has('favorites')) return r.fulfill({ json: [] })
+      if (q.has('id')) {
+        if (q.get('id') === '101') await hold
+        return r.fulfill({ json: [item(Number(q.get('id')))] })
+      }
+      const before = Number(q.get('before')) || Infinity
+      return r.fulfill({ json: list.filter((v) => v.id < before).slice(0, 50) })
+    })
+    await action(p, 'history', 'east').click()
+    await p.selectOption('#kind', 'favorites')
+    await action(p, 'more').click()
+    await action(p, 'detail', 47).waitFor()
+    const focused = action(p, 'favorite', 48)
+    await focused.focus()
+    const path = /\/api\/events\?.*\bid=101\b/
+    const response = p.waitForResponse(path)
+    try {
+      await Promise.all([p.waitForRequest(path), notifyStar(p, 101)])
+      await notifyStar(p, 101, false)
+    } finally {
+      release()
+    }
+    await (await response).finished()
+    await notifyStar(p, 102)
+    await action(p, 'detail', 102).waitFor()
+    assert.equal(await action(p, 'detail', 101).count(), 0)
+    assert.equal(await p.locator('#rows .record').count(), list.length + 1)
+    assert.equal(await p.locator('#rows h2').count(), 1)
+    assert.ok(await focused.evaluate((el) => document.activeElement === el))
+    await notifyStar(p, 102, false)
+    await action(p, 'detail', 102).waitFor({ state: 'detached' })
+    assert.ok(await focused.evaluate((el) => document.activeElement === el))
+  })
+
+  test('organizer: a star cannot replace a failed favorites page with a partial list', async (t) => {
+    const { p } = await targetFixture(t, [])
+    const list = [103, 102].map((id) => ({ ...command(id, 'echo ' + id), favorite: true }))
+    let failed = false
+    await p.route('**/api/events?**', (r) => {
+      const q = new URL(r.request().url()).searchParams
+      if (q.has('favorites') && !failed) {
+        failed = true
+        return r.fulfill({ status: 503, json: { error: '暂时不可用' } })
+      }
+      return r.fulfill({ json: q.has('id') ? list.slice(0, 1) : list })
+    })
+    await action(p, 'commands').click()
+    await p.locator('[data-mode=favorites]').click()
+    await action(p, 'commandretry').waitFor()
+    await notifyStar(p, 103)
+    await p.locator('[data-event="103"]').waitFor()
+    assert.equal(await p.locator('.command-row').count(), 2)
+    assert.equal(await p.locator('dialog .error:visible').count(), 0)
   })
 
   test('organizer: losing a successful star response reconciles the saved flag without repeating the write', async (t) => {
@@ -515,6 +863,58 @@ module.exports = ({ targetFixture, login, url }) => {
     await p.locator('[data-act=favorite][data-id="' + id + '"]:not([aria-disabled=true])').waitFor()
     for (const tab of [p, second]) assert.equal(await action(tab, 'favorite', id).getAttribute('aria-pressed'), 'false')
     await second.close()
+  })
+
+  test('organizer: holding Enter cannot confirm a paste or forward a return to the terminal', { timeout: 30000 }, async (t) => {
+    const received = []
+    let finish
+    const done = new Promise((resolve) => { finish = resolve })
+    const p = await login(t, { direct: false, prepare: async (page) => {
+      await page.routeWebSocket('**/api/terminal/**', (ws) => {
+        ws.onMessage((data) => {
+          if (!Buffer.isBuffer(data)) return
+          received.push(data.toString())
+          if (data.toString() === 'z') finish()
+        })
+        ws.send(JSON.stringify({ state: 'open', message: '1' }))
+      })
+      await page.route('**/api/events?**', (r) => r.fulfill({ json: [
+        command(102, 'echo other', 'east'), command(101, 'echo same'),
+      ] }))
+    } })
+    const enter = () => p.keyboard.down('Enter')
+    const release = () => p.keyboard.up('Enter')
+    const ready = () => p.locator('.xterm-helper-textarea:focus').waitFor()
+    const open = async (id) => {
+      await action(p, 'commands').click()
+      await p.locator('[data-event="' + id + '"] .command-summary').click()
+      await p.locator('[data-fill]').focus()
+    }
+    await open(102)
+    await enter()
+    await p.locator('[data-fill][data-confirm]').waitFor()
+    await enter()
+    await release()
+    assert.equal(await p.locator('[data-fill][data-confirm]').count(), 1)
+    assert.deepEqual(received, [])
+    for (const id of [102, 101]) {
+      if (id === 101) await open(id)
+      await enter()
+      await ready()
+      await enter()
+      await release()
+    }
+    await p.keyboard.press('Control+k')
+    await p.locator('#jump-search').fill('CloudShell')
+    await enter()
+    await ready()
+    await enter()
+    await release()
+    // A separate press that starts in the terminal still works normally.
+    await p.keyboard.press('Enter')
+    await p.keyboard.press('z')
+    await done
+    assert.deepEqual(received, ['echo other', 'echo same', '\r', 'z'])
   })
 
   test('organizer: closing a connection with history open blocks a stale paste', async (t) => {

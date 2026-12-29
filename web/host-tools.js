@@ -24,8 +24,12 @@ export function hostMenu(id, trigger) {
     btn(x.pinned ? 'PinOff' : 'Pin', x.pinned ? '取消置顶' : '置顶主机', 'pinhost', id) +
     btn('Pencil', '编辑主机', 'edithost', id)
   $('#app').append(menu)
-  trigger.setAttribute('aria-expanded', 'true')
-  trigger.setAttribute('aria-controls', menu.id)
+  function anchor(button) {
+    trigger = button
+    trigger.setAttribute('aria-expanded', 'true')
+    trigger.setAttribute('aria-controls', menu.id)
+  }
+  anchor(trigger)
   function position() {
     const r = trigger.getBoundingClientRect()
     const side = $('#sidebar').getBoundingClientRect()
@@ -53,6 +57,21 @@ export function hostMenu(id, trigger) {
   // Terminal output should never dismiss a menu in the sidebar.
   $('#sidebar').addEventListener('scroll', position, { signal, capture: true })
   window.addEventListener('resize', position, { signal })
+  // An unrelated change rebuilds the sidebar. Keep the actual menu and its
+  // focused action, unless the action or its target would now be different.
+  menu.addEventListener('targetschange', () => {
+    const next = findHost(id)
+    const button = hostTrigger(id)
+    if (!button || next?.name !== x.name || !!next.pinned !== !!x.pinned || button.closest('details:not([open])')) {
+      const focused = menu.contains(document.activeElement)
+      closeHostMenu()
+      if (focused) focusHost(id)
+      return
+    }
+    anchor(button)
+    trigger.scrollIntoView({ block: 'nearest' })
+    position()
+  })
   menu.onkeydown = (e) => {
     if (e.key === 'Escape') {
       e.preventDefault()
@@ -68,9 +87,20 @@ export function hostMenu(id, trigger) {
   menu.firstElementChild.focus({ preventScroll: true })
 }
 
+function hostTrigger(id) {
+  return [...document.querySelectorAll('#hostlist [data-act=hostmenu]')].find((b) => b.dataset.id === id)
+}
+
+export function focusSidebar(button) {
+  if ($('#dialog').open) return
+  const group = button?.closest('details:not([open])')
+  const target = group ? $('summary', group) : button || $('.jump')
+  target?.focus({ preventScroll: true })
+  target?.scrollIntoView({ block: 'nearest' })
+}
+
 function focusHost(id) {
-  const trigger = [...document.querySelectorAll('#hostlist [data-act=hostmenu]')].find((b) => b.dataset.id === id)
-  if (trigger && !$('#dialog').open) trigger.focus({ preventScroll: true })
+  focusSidebar(hostTrigger(id))
 }
 
 export async function pinHost(id) {
@@ -112,15 +142,16 @@ export function hostNote(id) {
      <label class="field"><span>备注<small id="memo-count"></small></span>
        <textarea name="note" rows="5" aria-describedby="memo-count" placeholder="记录用途、部署目录或维护提醒。请勿填写密码或密钥。"></textarea></label>
      <div class="field memo-tags">
-       <label class="section-label" for="memo-tag">标签</label>
-       <div class="input" id="memo-tags"><input id="memo-tag" autocomplete="off" enterkeyhint="done" spellcheck="false"></div>
+       <label class="section-label" for="memo-tag">标签<small id="memo-tag-count"></small></label>
+       <div class="input" id="memo-tags"><input id="memo-tag" autocomplete="off" enterkeyhint="done" spellcheck="false" aria-describedby="memo-tag-error"></div>
+       <small id="memo-tag-error" role="status"></small>
        <div id="memo-suggestions"></div>
      </div>
      <label class="memo-share">${i('Bot', 18)}<span>允许已授权的 AI 读取<small>仅向有此主机权限的令牌共享备注和标签。</small></span>
        <input type="checkbox" name="shareNote" ${x.shareNote ? 'checked' : ''}></label>`,
     '保存',
     async (data, form) => {
-      addTags(input.value)
+      if (!addTags(input.value)) return
       await savePreference(id, 'note', {
         note: data.note, tags, shareNote: !!data.shareNote, baseRevision: x.noteRevision || '',
       })
@@ -146,8 +177,29 @@ export function hostNote(id) {
   const input = $('#memo-tag', form)
   const box = $('#memo-tags', form)
   const suggestions = $('#memo-suggestions', form)
+  const tagError = $('#memo-tag-error', form)
   const has = (tag) => tags.some((t) => t.toLowerCase() === tag.toLowerCase())
+  // Validate the entire edit before replacing it with chips. A partial paste
+  // would make it hard to tell which of the tags still need to be fixed.
+  function draftTags(value) {
+    const additions = new Map()
+    let error = ''
+    for (const raw of value.split(/[,，]/)) {
+      const tag = raw.trim().replace(/^#/, '').trim()
+      if (!tag || has(tag)) continue
+      const key = tag.toLowerCase()
+      additions.set(key, pool.get(key) || tag)
+      if ([...tag].length > 24) error = '每个标签最多 24 个字符'
+      else if (/[#\p{Cc}]/u.test(tag)) error = '标签中不能包含 # 或控制字符'
+      else if (tags.length + additions.size > 12) error = '每台主机最多 12 个标签，请减少标签数量'
+      if (error) break
+    }
+    input.setCustomValidity(error)
+    if (tagError.textContent !== error) tagError.textContent = error
+    return error ? null : additions.values()
+  }
   function suggest() {
+    if (!draftTags(input.value) || tags.length >= 12) return suggestions.replaceChildren()
     const text = input.value.trim().replace(/^#/, '').toLowerCase()
     const choices = [...pool.values()].filter((tag) => !has(tag) && tag.toLowerCase().includes(text))
     suggestions.innerHTML = choices.slice(0, 6).map((tag) =>
@@ -159,16 +211,20 @@ export function hostNote(id) {
     input.insertAdjacentHTML('beforebegin', tags.map((tag, n) =>
       `<button type="button" data-index="${n}" aria-label="移除标签 ${h(tag)}">${h(tag)}${i('X', 13)}</button>`,
     ).join(''))
-    input.placeholder = tags.length ? '继续添加' : '输入标签，按回车或逗号添加'
+    $('#memo-tag-count', form).textContent = tags.length + ' / 12'
+    input.placeholder = tags.length >= 12 ? '已达上限' : tags.length ? '继续添加' : '输入标签，按回车或逗号添加'
     suggest()
   }
   function addTags(value) {
-    for (const raw of value.split(/[,，\n]/)) {
-      const tag = raw.trim().replace(/^#/, '').trim()
-      if (tag && !has(tag)) tags.push(pool.get(tag.toLowerCase()) || tag)
+    const additions = draftTags(value)
+    if (!additions) {
+      suggestions.replaceChildren()
+      return false
     }
+    tags.push(...additions)
     input.value = ''
     render()
+    return true
   }
   suggestions.onclick = (e) => {
     const b = e.target.closest('button')
@@ -195,6 +251,14 @@ export function hostNote(id) {
     if (/[,，]/.test(input.value)) addTags(input.value)
     else suggest()
   }
+  input.onpaste = (e) => {
+    // Single-line inputs strip line breaks before the input event.
+    const text = e.clipboardData?.getData('text/plain')
+    if (!text || !/[\r\n]/.test(text)) return
+    e.preventDefault()
+    input.setRangeText(text.replace(/\r\n?|\n/g, '，'), input.selectionStart, input.selectionEnd, 'end')
+    addTags(input.value)
+  }
   input.oncompositionend = input.oninput
   render()
 
@@ -202,6 +266,10 @@ export function hostNote(id) {
   const snapshot = () => JSON.stringify([note.value, tags, input.value.trim(), form.elements.shareNote.checked])
   const initial = snapshot()
   const footer = $('footer', form)
+  let editor = note
+  form.addEventListener('focusin', ({ target }) => {
+    if (target === note || target === input || target === form.elements.shareNote) editor = target
+  })
   let question
   form.addEventListener('cancel', (event) => {
     if (snapshot() === initial) return
@@ -210,7 +278,8 @@ export function hostNote(id) {
       question.remove()
       question = null
       footer.hidden = form.inert = false
-      $('[data-act=close]', footer).focus({ preventScroll: true })
+      editor.focus({ preventScroll: true })
+      editor.scrollIntoView({ block: 'nearest' })
       return
     }
     footer.hidden = form.inert = true

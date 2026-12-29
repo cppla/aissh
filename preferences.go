@@ -210,9 +210,15 @@ func (a *App) favoriteCommand(w http.ResponseWriter, r *http.Request, _ Actor) e
 		return fail(400, "请选择是否收藏")
 	}
 	if *in.Favorite {
+		// Keep the state check and insert on the same writer transaction.
+		tx, err := a.db.BeginTx(r.Context(), nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
 		var command string
-		err = a.db.QueryRowContext(r.Context(), `SELECT detail FROM events
-			WHERE id=? AND kind IN ('command','task') AND state NOT IN ('pending','rejected')`, id).Scan(&command)
+		err = tx.QueryRowContext(r.Context(), `SELECT detail FROM events
+			WHERE id=? AND kind IN ('command','task') AND `+favoriteState, id).Scan(&command)
 		if err == sql.ErrNoRows {
 			return fail(404, "找不到可收藏的命令")
 		}
@@ -222,11 +228,13 @@ func (a *App) favoriteCommand(w http.ResponseWriter, r *http.Request, _ Actor) e
 		if strings.TrimSpace(command) == "" || strings.Contains(command, "••••••") || redact(command) != command {
 			return fail(400, "命令不完整或含敏感信息，无法收藏")
 		}
-		_, err = a.db.ExecContext(r.Context(), "INSERT OR IGNORE INTO command_favorites(event_id) VALUES(?)", id)
-	} else {
-		_, err = a.db.ExecContext(r.Context(), "DELETE FROM command_favorites WHERE event_id=?", id)
-	}
-	if err != nil {
+		if _, err = tx.ExecContext(r.Context(), "INSERT OR IGNORE INTO command_favorites(event_id) VALUES(?)", id); err != nil {
+			return err
+		}
+		if err = tx.Commit(); err != nil {
+			return err
+		}
+	} else if _, err := a.db.ExecContext(r.Context(), "DELETE FROM command_favorites WHERE event_id=?", id); err != nil {
 		return err
 	}
 	return reply(w, object{"id": id, "favorite": *in.Favorite})

@@ -404,13 +404,17 @@ type Event struct {
 
 const fields = "id,at,updated,kind,actor,owner,source,ip,target,label,detail,state,parent,code,msg,timeout"
 
+// A queued task can be rejected after it was starred. Apply the same rule
+// to existing references, filtered exports, and newly added favorites.
+const favoriteState = "state NOT IN ('pending','rejected')"
+
 // Look up only the current page's stars. Exports and token clients don't
 // need to know which commands the web administrator uses frequently.
 func favoriteColumn(u Actor) string {
 	if !u.Admin {
 		return ",0"
 	}
-	return ",EXISTS(SELECT 1 FROM command_favorites WHERE event_id=events.id)"
+	return ",(" + favoriteState + " AND EXISTS(SELECT 1 FROM command_favorites WHERE event_id=events.id))"
 }
 
 func readEvent(r interface{ Scan(...any) error }, extra ...any) (v Event, err error) {
@@ -660,6 +664,7 @@ func eventTextMatch(q string, admin bool) string {
 type eventFilter struct {
 	kind, text, state, target, initiator string
 	favorites                            bool
+	id                                   int64
 }
 
 // A global kind/state or owner/kind index can scan millions of unrelated
@@ -682,19 +687,22 @@ func (f eventFilter) preferTarget(ctx context.Context, db *sql.DB) bool {
 // join current names or grants, which may have changed or been removed.
 func (f eventFilter) query(ctx context.Context, db *sql.DB, u Actor, before int64, columns string) (string, []any) {
 	query := "SELECT " + columns + " FROM events"
-	if u.Admin && !f.favorites && f.preferTarget(ctx, db) {
+	if u.Admin && f.id == 0 && !f.favorites && f.preferTarget(ctx, db) {
 		query += " INDEXED BY by_target"
 	}
 	query += " WHERE 1=1"
 	args := []any{}
 	add := func(s string, x any) { query += " AND " + s; args = append(args, x) }
+	if f.id > 0 {
+		add("id=?", f.id)
+	}
 	if !u.Admin {
 		f.kind = "task"
 		add("owner=?", u.ID)
 		// Removed workspaces must not consume slots in the 50-row page.
 		add("target IN (SELECT value FROM json_each(?))", string(jsonBytes(u.Hosts)))
 	} else if f.favorites {
-		query += " AND id IN (SELECT event_id FROM command_favorites)"
+		query += " AND " + favoriteState + " AND id IN (SELECT event_id FROM command_favorites)"
 	}
 	if f.kind == "commands" {
 		query += " AND kind IN ('task','command')"

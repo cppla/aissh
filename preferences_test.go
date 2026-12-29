@@ -163,6 +163,22 @@ func TestGlobalCommandFavorites(t *testing.T) {
 	if len(first) != 50 || first[0].ID != latest {
 		t.Fatal("favorites were filtered after pagination")
 	}
+	// A notification carries only the event ID. Recheck that one summary
+	// against the same filters even if it is outside the first page.
+	single := fmt.Sprintf("&id=%d", task)
+	for _, filter := range []string{"", "&target=cloud&q=TASK-test&initiator=ai"} {
+		if got := read(single + filter); len(got) != 1 || got[0].ID != task {
+			t.Fatalf("matching favorite not found %q", filter)
+		}
+	}
+	for _, filter := range []string{"&q=测试", "&initiator=human", "&target=old-id", "&state=failed"} {
+		if len(read(single+filter)) != 0 {
+			t.Fatalf("single favorite ignored filters %q", filter)
+		}
+	}
+	for _, invalid := range []string{"", "0", "-1", "abc", "1&id=2"} {
+		s.call("GET", "events?favorites=1&id="+invalid, nil, "", 400)
+	}
 	next := read(fmt.Sprintf("&before=%d", first[49].ID))
 	if len(next) != 4 || next[3].ID != task || len(read("&q=测试-02&target=old-id")) != 1 ||
 		len(read("&initiator=ai")) != 1 || len(read("&q=原主机")) != 50 {
@@ -182,7 +198,7 @@ func TestGlobalCommandFavorites(t *testing.T) {
 	}
 	star(task, false, "", 200)
 	star(task, false, "", 200)
-	if len(read("&target=cloud")) != 0 {
+	if len(read("&target=cloud")) != 0 || len(read(single)) != 0 {
 		t.Fatal("removed command still starred")
 	}
 	var n int
@@ -190,6 +206,36 @@ func TestGlobalCommandFavorites(t *testing.T) {
 	if n != 1 {
 		t.Fatal("unfavorite removed its source")
 	}
+}
+
+func TestQueuedFavoriteAfterRejection(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	s.cloud = &Host{ID: "cloud", Name: "CloudShell"}
+	g := s.grant("cloud", true)
+	id, err := s.event(Actor{ID: g.ID, Name: "demo", Source: "MCP"}, "task", *s.cloud, "echo example", "queued", 0)
+	must(t, err)
+	path := fmt.Sprintf("events/%d", id)
+	s.call("PUT", path+"/favorite", object{"favorite": true}, "", 200)
+	if got := historyExportIDs(s, "?favorites=1&kind=commands"); !slices.Equal(got, []int64{id}) {
+		t.Fatalf("queued favorite missing before rejection: %v", got)
+	}
+	s.call("DELETE", "tokens/"+g.ID, nil, "", 200)
+	var detail Event
+	must(t, json.Unmarshal(s.call("GET", path, nil, "", 200), &detail))
+	if detail.State != "rejected" || detail.Detail != "echo example" || detail.Favorite {
+		t.Errorf("rejected task should remain only in history, state=%q favorite=%t", detail.State, detail.Favorite)
+	}
+	var rows []Event
+	must(t, json.Unmarshal(s.call("GET", "events?kind=commands&favorites=1", nil, "", 200), &rows))
+	exported := historyExportIDs(s, "?favorites=1&kind=commands")
+	if len(rows) != 0 || len(exported) != 0 {
+		t.Error("rejected task still included in favorites")
+	}
+	if got := historyExportIDs(s, "?kind=commands"); !slices.Equal(got, []int64{id}) {
+		t.Fatalf("missing audit history after rejection: %v", got)
+	}
+	s.call("PUT", path+"/favorite", object{"favorite": true}, "", 404)
 }
 
 func TestPreferencesUpgradeAndRestart(t *testing.T) {

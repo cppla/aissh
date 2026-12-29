@@ -69,6 +69,7 @@ export function pasteDestination() {
   if (!available()) return
   return {
     id: tab.host.id, name,
+    endpoint: tab.host.workspace ? tab.host.id : tab.host.id === 'cloud' ? '' : sshLabel(tab.host),
     paste(text) {
       if (!available()) throw Error('终端已切换、断开或正在使用全屏程序。请重新选择终端。')
       if (!singleLine(text)) throw Error('只能填入完整的单行命令。')

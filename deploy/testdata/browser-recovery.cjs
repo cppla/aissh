@@ -648,6 +648,39 @@ test('quick connect prefers the full name and never matches a hidden ID fragment
   assert.deepEqual(connections, ['cloud', db.id])
 })
 
+test('quick connect retires an automatic choice when a tag becomes ambiguous or an exact name arrives', async (t) => {
+  const backup = { name: 'db-backup', id: 'backup', user: 'ops', port: 22, address: 'old.example', memo: { tags: ['生产'] } }
+  const hosts = [backup]
+  const { p, connections } = await targetFixture(t, hosts)
+  const refresh = () => p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await p.keyboard.press('Control+k')
+  const search = p.locator('#jump-search')
+  const selected = p.locator('#jump-results [aria-selected=true]')
+  await search.fill('#生产')
+  assert.equal(await selected.getAttribute('data-id'), backup.id)
+  hosts.push({ ...backup, name: 'api', id: 'api', address: 'api.example' })
+  await refresh()
+  await p.locator('#jump-results [data-id=api]').waitFor()
+  await search.press('Enter')
+  assert.ok(await search.isVisible())
+  assert.equal(await selected.count(), 0)
+  assert.equal(await p.textContent('#jump-hint'), '匹配多项，请选择')
+  await search.fill('db')
+  assert.equal(await selected.getAttribute('data-id'), backup.id)
+  hosts.push({ ...backup, name: 'db', id: 'primary', address: 'primary.example' })
+  await refresh()
+  await p.locator('#jump-results [data-id=primary]').waitFor()
+  await search.press('Enter')
+  assert.ok(await search.isVisible())
+  assert.equal(await selected.count(), 0)
+  assert.equal(await p.textContent('#jump-hint'), '目标已变，请重选')
+  await search.press('ArrowDown')
+  assert.equal(await selected.getAttribute('data-id'), 'primary')
+  await search.press('Enter')
+  await p.locator('#tabs .tab:nth-child(2) .dot.open').waitFor()
+  assert.deepEqual(connections, ['cloud', 'primary'])
+})
+
 test('quick connect keeps a moved selection visible and never replaces a removed one', async (t) => {
   const host = { address: 'demo.example', user: 'ops', port: 22 }
   const backup = { ...host, name: 'db-backup', id: 'backup' }
