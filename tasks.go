@@ -128,46 +128,19 @@ func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
 	if e != nil {
 		return e
 	}
-	var count int
-	if e = a.db.QueryRow("SELECT count(*) FROM events WHERE kind='task' AND state IN ('pending','running','queued') AND owner=?", u.ID).Scan(&count); e != nil {
-		return e
-	}
-	if count >= 100 || len(a.running) >= 200 {
-		return fail(429, "等待中的任务过多，请稍后重试")
+	if err := a.checkQueue(u, 1); err != nil {
+		return err
 	}
 	state := "pending"
 	if u.Admin || u.Auto {
 		state = "queued"
 	}
-	ts := now()
 	tx, e := a.db.Begin()
 	if e != nil {
 		return e
 	}
 	defer tx.Rollback()
-	detail := redact(in.Command)
-	res, e := tx.Exec(`INSERT INTO events(at,updated,kind,actor,owner,source,ip,target,label,detail,state,timeout,nonce)
- VALUES(?,?,'task',?,?,?,?,?,?,?,?,?,?)`, ts, ts, u.Name, u.ID, u.Source, u.IP, h.ID, h.label(), detail, state, in.Timeout, nonce)
-	if e != nil {
-		return e
-	}
-	id, e := res.LastInsertId()
-	if e != nil {
-		return e
-	}
-	if _, e = tx.Exec("UPDATE events SET secret=? WHERE id=?", a.seal(fmt.Sprint("task:", id), []byte(in.Command)), id); e != nil {
-		return e
-	}
-	if nonce != nil && strings.Contains(detail, "••••••") {
-		sum := sha256.Sum256([]byte(in.Command))
-		sealed := a.seal(fmt.Sprint("retry:", id), sum[:])
-		if _, e = tx.Exec("INSERT INTO masked_requests(event_id,sealed_digest) VALUES(?,?)", id, sealed); e != nil {
-			return e
-		}
-	}
-	// Capture the complete event before committing. A failed read must
-	// not leave a queued job with no worker. Only the response omits IP.
-	v, e := readEvent(tx.QueryRow("SELECT "+fields+" FROM events WHERE id=?", id))
+	v, e := a.insertTask(tx, u, h, in, state, nonce)
 	if e != nil {
 		return e
 	}
@@ -181,6 +154,45 @@ func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
 		v.IP = ""
 	}
 	return respond(v)
+}
+
+// Call under tasksMu. A batch must fit in full before any worker starts.
+func (a *App) checkQueue(u Actor, n int) error {
+	var count int
+	if e := a.db.QueryRow("SELECT count(*) FROM events WHERE kind='task' AND state IN ('pending','running','queued') AND owner=?", u.ID).Scan(&count); e != nil {
+		return e
+	}
+	if count+n > 100 || len(a.running)+n > 200 {
+		return fail(429, "等待中的任务过多，请稍后重试")
+	}
+	return nil
+}
+
+func (a *App) insertTask(tx *sql.Tx, u Actor, h Host, in TaskSpec, state string, nonce any) (Event, error) {
+	ts := now()
+	detail := redact(in.Command)
+	res, e := tx.Exec(`INSERT INTO events(at,updated,kind,actor,owner,source,ip,target,label,detail,state,timeout,nonce)
+ VALUES(?,?,'task',?,?,?,?,?,?,?,?,?,?)`, ts, ts, u.Name, u.ID, u.Source, u.IP, h.ID, h.label(), detail, state, in.Timeout, nonce)
+	if e != nil {
+		return Event{}, e
+	}
+	id, e := res.LastInsertId()
+	if e != nil {
+		return Event{}, e
+	}
+	if _, e = tx.Exec("UPDATE events SET secret=? WHERE id=?", a.seal(fmt.Sprint("task:", id), []byte(in.Command)), id); e != nil {
+		return Event{}, e
+	}
+	if nonce != nil && strings.Contains(detail, "••••••") {
+		sum := sha256.Sum256([]byte(in.Command))
+		sealed := a.seal(fmt.Sprint("retry:", id), sum[:])
+		if _, e = tx.Exec("INSERT INTO masked_requests(event_id,sealed_digest) VALUES(?,?)", id, sealed); e != nil {
+			return Event{}, e
+		}
+	}
+	// Capture the complete event before committing. A failed read must
+	// not leave a queued job with no worker. Only the response omits IP.
+	return readEvent(tx.QueryRow("SELECT "+fields+" FROM events WHERE id=?", id))
 }
 
 func (a *App) waitForTask(w http.ResponseWriter, r *http.Request, v Event, worker *taskWorker) error {

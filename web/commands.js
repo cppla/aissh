@@ -1,6 +1,7 @@
 import { $, active, advancesRecord, api, btn, date, dismiss, h, hostOptions, findHost, i, modal, search, searchRange, status, toast } from './app.js'
 import { fit, pasteDestination, singleLine } from './term.js'
 import { showCode } from './highlight.js'
+import { openBatch } from './batch.js'
 
 function reusable(v) {
   return (v.kind === 'command' || v.kind === 'task') && v.state !== 'pending' && v.state !== 'rejected' &&
@@ -88,8 +89,10 @@ function pasteReview(v, destination) {
   </dl>`
 }
 
-function commandActions(v, destination, confirm = false) {
+function commandActions(v, destination, confirm = false, picker = null) {
   const copy = reusable(v)
+  if (picker) return `<div class="command-actions"><span class="command-hint push">${copy ? '仅带回草稿，核对后再执行' : '此记录仅供查看'}</span>
+    ${copy ? '<button type="button" class="btn primary" data-use>使用此命令</button>' : ''}</div>`
   const oneLine = copy && singleLine(v.detail)
   const fill = oneLine && destination?.available()
   const cross = fill && v.target !== destination.id
@@ -107,13 +110,14 @@ function commandActions(v, destination, confirm = false) {
       </div>
       ${confirm ? '<button type="button" class="btn" data-cancel-fill>取消</button>'
         : copy ? btn('Copy', '复制', 'copycode', 'command-value') : ''}
+      ${copy && !confirm ? `<button type="button" class="btn" data-use>${i('Layers', 15)}批量执行</button>` : ''}
       ${fill ? `<button type="button" class="btn primary" data-fill ${review}
         title="填入 ${target}，不发送回车">${i('Terminal', 15)}<span>${confirm ? '确认填入' : '填入 ' + target}</span></button>` : ''}
     </div>`
 }
 
-export function commandBrowser(saved) {
-  const destination = saved ? saved.destination : pasteDestination()
+export function commandBrowser(saved, picker) {
+  const destination = picker ? null : saved ? saved.destination : pasteDestination()
   modal('命令历史', `<div class="body">
     <div class="command-filters">
       ${search('command-search', '搜索命令或主机')}
@@ -121,7 +125,7 @@ export function commandBrowser(saved) {
     </div>
     <div id="command-results" aria-label="命令列表"></div>
     <div class="error" hidden role="alert"></div>
-  </div>`, 'command-browser')
+  </div>${picker ? '<footer><button type="button" class="btn" data-act="close">返回批量执行</button></footer>' : ''}`, picker ? 'command-browser batch-picker' : 'command-browser')
   $('#dialog-title').insertAdjacentHTML('afterend', `<div class="command-modes" role="group" aria-label="命令范围">
     <button type="button" aria-pressed="true" data-mode="history">${i('History', 16)}全局历史</button>
     <button type="button" aria-pressed="false" data-mode="favorites">${i('Star', 16)}命令收藏</button></div>`)
@@ -133,7 +137,12 @@ export function commandBrowser(saved) {
   const modes = $('.command-modes')
   const events = saved?.events || new Map()
   const checks = new Map()
-  let favorites = !!saved?.favorites, cursor = saved?.cursor, timer, controller, editing = false
+  let favorites = !!(saved || picker)?.favorites, cursor = saved?.cursor, timer, controller, editing = false
+  if (picker) input.addEventListener('cancel', (e) => {
+    e.preventDefault()
+    picker.choose()
+  })
+  if (favorites) for (const b of modes.children) b.setAttribute('aria-pressed', b.dataset.mode === 'favorites')
   function targets(id) {
     target.innerHTML = '<option value="">全部主机</option>' + hostOptions(id)
     if (id && !findHost(id)) target.add(new Option('已移除的目标', id, true, true))
@@ -149,7 +158,7 @@ export function commandBrowser(saved) {
     if (!!$('[data-fill]', preview) === !!destination.available()) return
     const actions = $('.command-actions', preview)
     const focused = actions.contains(document.activeElement)
-    actions.outerHTML = commandActions(v, destination)
+    actions.outerHTML = commandActions(v, destination, false, picker)
     if (focused) $('#command-value', preview).focus({ preventScroll: true })
   }
   box.addEventListener('terminalchange', refreshDestination)
@@ -253,7 +262,8 @@ export function commandBrowser(saved) {
     if (e.isComposing || e.keyCode === 229) return
     if (e.key === 'Escape') {
       e.preventDefault()
-      dismiss()
+      if (picker) picker.choose()
+      else dismiss()
     } else if (e.key === 'ArrowDown') {
       e.preventDefault()
       $('.command-summary', box)?.focus()
@@ -337,8 +347,8 @@ export function commandBrowser(saved) {
       const actions = $('.command-actions', row)
       if (actions) {
         const focused = actions.contains(document.activeElement)
-        actions.outerHTML = commandActions(v, destination)
-        if (focused) $('[data-act=detail]', row).focus({ preventScroll: true })
+        actions.outerHTML = commandActions(v, destination, false, picker)
+        if (focused) ($('[data-act=detail]', row) || $('.command-summary', row)).focus({ preventScroll: true })
       }
     }
   })
@@ -352,7 +362,7 @@ export function commandBrowser(saved) {
   }
   function expand(row, v, view) {
     $('.command-summary', row).setAttribute('aria-expanded', 'true')
-    row.insertAdjacentHTML('beforeend', `<div class="command-preview"><pre id="command-value" role="region" tabindex="0" aria-label="命令内容"></pre>${commandActions(v, destination)}</div>`)
+    row.insertAdjacentHTML('beforeend', `<div class="command-preview"><pre id="command-value" role="region" tabindex="0" aria-label="命令内容"></pre>${commandActions(v, destination, false, picker)}</div>`)
     showCode($('#command-value', row), v.detail, 'command', view)
   }
   // Chromium clears an excerpt on mouse down, before the detail request.
@@ -360,6 +370,17 @@ export function commandBrowser(saved) {
     if (e.button !== 0 || !e.target.closest('[data-act=detail]')) return
     const selection = getSelection()
     if (!selection.isCollapsed && $('#command-value', box)?.contains(selection.anchorNode)) e.preventDefault()
+  }
+  // On desktop, right-clicking a favorite reveals its actions without
+  // sending anything or taking over the native menu on the selected code.
+  box.oncontextmenu = (e) => {
+    const summary = e.target.closest('.command-summary')
+    if (!summary || picker || !favorites) return
+    e.preventDefault()
+    if (summary.getAttribute('aria-expanded') !== 'true') summary.click()
+    const use = $('[data-use]', summary.parentNode)
+    use?.focus({ preventScroll: true })
+    use?.scrollIntoView({ block: 'nearest' })
   }
   box.onclick = (e) => {
     const button = e.target.closest('button')
@@ -374,6 +395,12 @@ export function commandBrowser(saved) {
     const row = button.closest('.command-row')
     const v = events.get(Number(row?.dataset.event))
     if (!v) return
+    if (button.hasAttribute('data-use') && reusable(v)) {
+      if (e.detail > 1) return
+      if (picker) picker.choose(v.detail)
+      else openBatch(v.detail)
+      return
+    }
     if (button.matches('.command-summary')) {
       const previous = $('.command-preview', box)
       const expanded = previous?.parentElement === row

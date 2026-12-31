@@ -1,6 +1,7 @@
 import { historyEntry, historyIdentity, historyPage } from './history.js'
 import { closeHostMenu, focusSidebar, hostMenu, hostNote, hostTitle, pinHost } from './host-tools.js'
 import { commandBrowser, favoriteButton, matchingFavorite, paintFavorite } from './commands.js'
+import { openBatch } from './batch.js'
 import { captureCodeView, showCode } from './highlight.js'
 import { outputMode } from './syntax.js'
 import { logo } from './brand.js'
@@ -60,7 +61,7 @@ export const ib = (name, label, action, id = '', cls = '') =>
   `<button type="button" class="ib ${cls}" title="${h(label)}" aria-label="${h(label)}" data-act="${action}" data-id="${h(id)}">${i(name)}</button>`
 const btn = (name, label, action, id = '', cls = '') =>
   `<button type="button" class="btn ${cls}" data-act="${action}" data-id="${h(id)}">${name ? i(name, 16) : ''}${h(label)}</button>`
-export { btn, date, kindIcons, kinds, options, search, states, status, formModal, modal, dismiss, hostOptions, active, advancesRecord }
+export { btn, date, newRequestID, seconds, kindIcons, kinds, options, search, states, status, formModal, modal, dismiss, hostOptions, active, advancesRecord }
 const jumpKey = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'
 const prefersDark = matchMedia('(prefers-color-scheme: dark)')
 function appearanceTitle() {
@@ -343,6 +344,7 @@ function modal(title, html, cls = '', icon = '') {
   closeHostMenu()
   const returning = cls === 'command-browser' && commandOrigin
   if (cls !== 'detail' && cls !== 'large') commandOrigin = null
+  $('#batch-work')?.dispatchEvent(new Event('dispose'))
   $('#command-search')?.dispatchEvent(new Event('dispose'))
   clearTimeout(modalTimer)
   dialogVersion++
@@ -372,6 +374,7 @@ function modal(title, html, cls = '', icon = '') {
 }
 function dismiss() {
   commandOrigin = null
+  $('#batch-work')?.dispatchEvent(new Event('dispose'))
   $('#command-search')?.dispatchEvent(new Event('dispose'))
   clearTimeout(modalTimer)
   dialogVersion++
@@ -394,7 +397,7 @@ function dismiss() {
 }
 function closeDialog() {
   if ($('form[data-wait][aria-busy], [data-op=start][aria-disabled=true]', dialog)) return
-  const form = $('#form', dialog)
+  const form = $('#form, #batch-work, #command-search', dialog)
   if (form && !form.dispatchEvent(new Event('cancel', { cancelable: true }))) return
   if (commandOrigin && recordDialog()) return commandBrowser(commandOrigin)
   dismiss()
@@ -406,7 +409,7 @@ dialog.addEventListener('cancel', (e) => {
 dialog.addEventListener('keydown', (e) => {
   if (e.isComposing || e.keyCode === 229) return
   if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'a' &&
-      e.target.matches('.log-panel pre, .command-preview pre')) {
+      e.target.matches('.log-panel pre, .command-preview pre, #batch-preview')) {
     e.preventDefault()
     getSelection().selectAllChildren(e.target)
     return
@@ -414,11 +417,20 @@ dialog.addEventListener('keydown', (e) => {
   // A repeated native cancel can be non-cancelable. Intercept Escape before
   // it closes a draft or the history list we just restored inside this dialog.
   if (e.key !== 'Escape' || e.defaultPrevented) return
-  if (!dialog.classList.contains('host-note') && !(commandOrigin && recordDialog()) &&
+  if (!dialog.matches('.host-note, .batch-dialog, .batch-picker') && !(commandOrigin && recordDialog()) &&
       !(e.repeat && dialog.classList.contains('command-browser'))) return
   e.preventDefault()
   if (!e.repeat) closeDialog()
 })
+// After confirmation the smaller result panel can put the backdrop
+// (or its Close button) under the second click of the same double-click.
+dialog.addEventListener('click', (e) => {
+  if (e.detail > 1 && dialog.matches('.batch-dialog, .batch-picker') &&
+      (e.target === dialog || e.target.closest('button'))) {
+    e.preventDefault()
+    e.stopPropagation()
+  }
+}, true)
 dialog.addEventListener('click', (e) => {
   if (e.target === dialog) {
     const r = dialog.getBoundingClientRect()
@@ -624,7 +636,9 @@ async function workspace() {
     <div id="tabs" role="group" aria-label="终端标签"></div>${ib('Plus', '新建终端', 'palette')}<div class="tools">
     <button type="button" class="ib library-open" data-act="commands" title="全局历史与命令收藏" aria-label="全局历史与命令收藏">${i('History')}<span>命令历史</span></button>
     ${ib('Eraser', '清空终端', 'clear')}${ib('Maximize', '专注模式', 'full', '', 'focus-mode')}
-    <div class="divider"></div><button class="btn" data-act="newtask" title="后台执行" aria-label="后台执行">${i('Play', 15)}<span>后台执行</span></button>
+    <div class="divider"></div>
+    <button type="button" class="ib batch-open" data-act="batch" title="批量执行" aria-label="批量执行">${i('Layers')}<span>批量执行</span></button>
+    <button class="btn" data-act="newtask" title="后台执行" aria-label="后台执行">${i('Play', 15)}<span>后台执行</span></button>
    </div></div><div id="screens"></div><div id="statusbar"></div></main></div>
   <main id="content" hidden></main></div>`
   renderHosts()
@@ -2929,6 +2943,7 @@ async function toggleFavorite(id, button) {
 }
 const actions = {
   commands: () => commandBrowser(),
+  batch: () => openBatch(),
   favorite: toggleFavorite,
   retry: init,
   exportLogs,

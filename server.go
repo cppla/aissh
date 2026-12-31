@@ -138,6 +138,8 @@ func (a *App) router() http.Handler {
 	admin("POST /api/workspaces/{id}/{action}", a.workspaceAction)
 	admin("DELETE /api/workspaces/{id}", a.workspaceAction)
 	admin("GET /api/terminal/{id}", a.terminal)
+	admin("POST /api/batches", a.submitBatch)
+	admin("GET /api/batches/{request}", a.batchStatus)
 	authenticated("POST /api/tasks", a.submit)
 	authenticated("POST /api/tasks/{id}/{action}", a.taskAction)
 	list := func(w http.ResponseWriter, r *http.Request, u Actor) error {

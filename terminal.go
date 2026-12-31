@@ -20,7 +20,7 @@ import (
 
 // Bash supplies whole accepted command lines. No keylogger: password prompts,
 // editing keystrokes and interactive applications are not treated as commands.
-func bashCommand(tag string) string {
+func bashCommand(tag string, allowBatch bool) string {
 	// Probe assignments in a subshell. A read-only PROMPT_COMMAND must not
 	// leave a live PS0 hook after we have fallen back to output-only mode.
 	rc := `if [ -r "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
@@ -42,9 +42,15 @@ if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0]==4 && BASH_VERSINFO[1]>=4) )) &&
   if HISTCONTROL= && unset HISTIGNORE &&
      PS0='$(__aissh_pre)'${PS0-} && PROMPT_COMMAND="__aissh_post;${PROMPT_COMMAND-}"; then
     printf '\033]777;TAG;ready;bash\007'
+    BATCH_HOOK
   fi
 fi
 `
+	var hook string
+	if allowBatch {
+		hook = batchBash
+	}
+	rc = strings.Replace(rc, "BATCH_HOOK", hook, 1)
 	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
 	cmd := "exec bash --noprofile --rcfile <(printf %s " + quote(strings.ReplaceAll(rc, "TAG", tag)) + ") -i"
 	return `case "$SHELL" in */bash) exec bash -c ` + quote(cmd) + ` ;; *) exec "$SHELL" -l ;; esac`
@@ -62,6 +68,7 @@ type streamAudit struct {
 	skippingMarker         bool
 	partialLine, savedLine bool
 	escape                 []byte
+	gate                   *shellGate
 }
 
 var historyLine = regexp.MustCompile(`^[ \t]*[0-9]+[ *][ \t]*`)
@@ -78,6 +85,18 @@ func (s *streamAudit) mark(data []byte) error {
 	kind, value, ok := strings.Cut(string(data), ";")
 	if !ok {
 		return nil
+	}
+	if s.gate != nil {
+		switch kind {
+		case "start", "end":
+			s.gate.reset()
+		case "prompt":
+			if s.tracked && s.current == 0 && value == "bash" {
+				s.gate.prompt()
+			}
+		case "check":
+			s.gate.answer(s.tracked && s.current == 0 && value == "empty")
+		}
 	}
 	switch kind {
 	case "ready":
@@ -379,6 +398,11 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 	var exitCode *int
 	tag := randomID(18)
 	audit := streamAudit{a: a, u: u, h: h, id: id, start: time.Now(), prefix: []byte("\x1b]777;" + tag + ";")}
+	remote := h.ID != "cloud" && h.Workspace == nil
+	var gate shellGate
+	if remote {
+		audit.gate = &gate
+	}
 	defer func() {
 		if !opened && ctx.Err() != nil {
 			state, msg = interruptedConnection(ctx)
@@ -425,6 +449,9 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 				cancel(browserClose(err))
 				return
 			}
+			if remote && typ == websocket.MessageBinary {
+				gate.reset()
+			}
 			select {
 			case incoming <- packet{typ, data}:
 			case <-ctx.Done():
@@ -459,12 +486,24 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 	defer wr.Close()
 	session.Stdout = wr
 	session.Stderr = wr
-	if e = session.Start(bashCommand(tag)); e != nil {
+	if e = session.Start(bashCommand(tag, remote)); e != nil {
 		return nil
 	}
 	handshake.Stop()
 	opened = true
-	status("open", strconv.FormatInt(id, 10))
+	open := object{"state": "open", "message": strconv.FormatInt(id, 10)}
+	if remote {
+		// A public audit number alone cannot stand in for a tab from
+		// this window. This handle only travels on the original socket.
+		handle := randomID(18)
+		u.Session.terminals.Store(id, connectedTerminal{h.ID, handle, ctx})
+		defer u.Session.terminals.Delete(id)
+		open["connection"] = handle
+	}
+	if write(websocket.MessageText, jsonBytes(open)) != nil {
+		cancel(errBrowserDisconnected)
+		return nil
+	}
 	state, msg = "success", "终端已关闭"
 	latency := make(chan latencySample, 1)
 	exited := make(chan error, 1)
@@ -480,6 +519,9 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 				return
 			}
 			if p.kind == websocket.MessageBinary {
+				if remote {
+					gate.reset()
+				}
 				if _, err := input.Write(p.data); err != nil {
 					return
 				}
@@ -489,12 +531,22 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 				Cols, Rows int
 				Latency    bool
 				Probe      uint64
+				Batch      *terminalSend
 			}
 			if json.Unmarshal(p.data, &control) != nil {
 				continue
 			}
+			if req := control.Batch; req != nil {
+				msg, err := a.sendTerminalLine(ctx, u.Session, &gate, input, tag, id, *req)
+				if err != nil || write(websocket.MessageText, jsonBytes(object{
+					"state": "batch", "prompt": req.Prompt, "message": msg,
+				})) != nil {
+					return
+				}
+				continue
+			}
 			if control.Latency {
-				if h.ID != "cloud" && h.Workspace == nil {
+				if remote {
 					probe.start(ctx, c, control.Probe, latency)
 				}
 				continue
@@ -541,6 +593,7 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 			}
 		}
 	}()
+	var lastPrompt string
 	tick := time.NewTicker(350 * time.Millisecond)
 	defer tick.Stop()
 	for {
@@ -566,6 +619,13 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 			if err != nil {
 				state, msg = "failed", "审计写入失败，已断开"
 				return nil
+			}
+			if remote {
+				prompt := gate.current()
+				if lastPrompt != prompt {
+					status("prompt", prompt)
+					lastPrompt = prompt
+				}
 			}
 			if len(out) > 0 {
 				if err := write(websocket.MessageBinary, out); err != nil {

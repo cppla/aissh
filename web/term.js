@@ -95,6 +95,43 @@ function syncTabStop(t) {
 }
 
 const remoteOpen = (t) => t?.state === 'open' && t.host.id !== 'cloud' && !t.host.workspace
+// Command input, a reconnect or a full-screen application invalidates the
+// prompt shown in a batch draft. Nothing arms a persistent broadcast mode.
+function batchChanged() {
+  $('#batch-work')?.dispatchEvent(new Event('targetschange'))
+}
+function stopBatch(t) {
+  t.prompt = ''
+  t.batchWait?.finish()
+}
+
+// The server consumes the exact Bash prompt ticket and probes Readline
+// before forwarding the line. A missing acknowledgment is never retried.
+export function sendTerminalLine({ tab, socket, prompt, binding }, command) {
+  if (!prompt || tab.prompt !== prompt || tab.batchWait || !tabs.includes(tab) ||
+      !remoteOpen(tab) || tab.socket !== socket || socket.readyState !== 1 ||
+      tab.connection !== binding.connection || tab.host.id !== binding.target || !tab.tracked ||
+      tab.term.buffer.active.type !== 'normal' || Number(tab.record) !== binding.terminal)
+    return { state: 'blocked', message: '终端已变化，未发送。' }
+  tab.prompt = ''
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => finish(), 8000)
+    function finish(reply) {
+      clearTimeout(timer)
+      delete tab.batchWait
+      resolve(!reply ? { state: 'unknown', message: '未收到确认，请先核对原终端，切勿直接重发。' }
+        : reply.message ? { state: 'blocked', message: reply.message } : { state: 'sent' })
+      batchChanged()
+    }
+    tab.batchWait = { prompt, finish }
+    try {
+      socket.send(JSON.stringify({ batch: { ...binding, prompt, command } }))
+    } catch {
+      finish()
+    }
+  })
+}
+
 const probeInterval = 5000
 let latencyTimer, probeSequence = 0
 function showLatency(t) {
@@ -230,6 +267,7 @@ const tabLabel = (t, j) => {
 // A background socket opening or closing shouldn't replace a focused tab
 // or dismiss the native picker while the user is choosing a session.
 function connectionChanged(t) {
+  batchChanged()
   $('.connecting-overlay', t.node)?.remove()
   const button = $('#tabs [data-act=activate][data-id="' + t.uid + '"]')
   const select = $('.tab-picker select')
@@ -310,6 +348,7 @@ export function layout() {
   currentHost(current()?.host.id || '')
   status()
   refreshLatency()
+  batchChanged()
 }
 // A landscape keyboard can leave less room than the PTY's minimum three rows.
 function keepCursorVisible(t) {
@@ -441,6 +480,7 @@ function attach(t) {
   const disconnected = (message) => {
     if (t.socket !== sock || t.state === 'closed') return
     t.state = 'closed'
+    stopBatch(t)
     t.reason = message
     term.options.disableStdin = true
     syncTabStop(t)
@@ -455,7 +495,12 @@ function attach(t) {
       return
     }
     const msg = JSON.parse(e.data)
-    if (msg.state === 'latency') {
+    if (msg.state === 'prompt') {
+      t.prompt = msg.message
+      batchChanged()
+    } else if (msg.state === 'batch') {
+      if (t.batchWait?.prompt === msg.prompt) t.batchWait?.finish(msg)
+    } else if (msg.state === 'latency') {
       if (!t.pendingProbe || msg.probe !== t.pendingProbe || Date.now() >= t.nextProbe ||
           t !== current() || !remoteOpen(t) || document.hidden || page !== 'terminal') return
       t.pendingProbe = 0
@@ -475,6 +520,7 @@ function attach(t) {
       term.options.disableStdin = false
       syncTabStop(t)
       t.record = msg.message
+      t.connection = msg.connection
       banner(t)
       connectionChanged(t)
       if (t === current()) fit()
@@ -503,6 +549,7 @@ export function reconnect(uid) {
   clearLatency(t)
   t.nextProbe = 0
   t.record = null
+  t.connection = null
   t.tracked = false
   t.limited = false
   activate(uid)
@@ -535,6 +582,10 @@ export function openTerminal(host) {
   })
   term.onData((data) => {
     if (t.socket?.readyState === 1 && t.state === 'open') {
+      if (t.prompt) {
+        t.prompt = ''
+        batchChanged()
+      }
       const raw = new TextEncoder().encode(data)
       for (let k = 0; k < raw.length; k += 32768) t.socket.send(raw.subarray(k, k + 32768))
     }
@@ -545,6 +596,8 @@ export function openTerminal(host) {
   })
   term.onScroll(() => updateScrollButton(t))
   term.buffer.onBufferChange(() => {
+    if (term.buffer.active.type === 'alternate') t.prompt = ''
+    batchChanged()
     updateScrollButton(t)
     if (current() === t) $('#command-results')?.dispatchEvent(new Event('terminalchange'))
   })
@@ -564,6 +617,7 @@ export function openTerminal(host) {
 function dispose(t) {
   const sock = t.socket
   t.socket = null
+  stopBatch(t)
   sock?.close()
   t.term.dispose()
   t.node.remove()

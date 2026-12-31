@@ -29,7 +29,7 @@ dialog::backdrop {
   from { opacity: 0; transform: translateY(6px) scale(.987); }
 }
 /* Keep log scroll offsets and terminal cells on their final pixel grid. */
-dialog:is(.detail, .large)[open] { animation-name: dialog-fade; }
+dialog:is(.detail, .large, .command-browser, .batch-dialog)[open] { animation-name: dialog-fade; }
 /* Keep the insertion point stationary as the touch keyboard opens. */
 @media (any-pointer: coarse), (max-width: 820px) {
   dialog[open] { animation-name: dialog-fade; }

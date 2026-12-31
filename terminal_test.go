@@ -46,7 +46,7 @@ func TestBashAuditStartup(t *testing.T) {
 			must(t, os.WriteFile(filepath.Join(home, ".bashrc"), []byte("unset HISTFILE\n"+tc.rc+"\n"), 0600))
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, "bash", "-c", bashCommand("fixture"))
+			cmd := exec.CommandContext(ctx, "bash", "-c", bashCommand("fixture", true))
 			cmd.Env = []string{"HOME=" + home, "SHELL=/bin/bash", "TERM=dumb", "PATH=" + os.Getenv("PATH"), "LC_ALL=C"}
 			cmd.Stdin = strings.NewReader("printf '%s%s' ready ok\nfalse\nexit 0\n")
 			out, err := cmd.CombinedOutput()

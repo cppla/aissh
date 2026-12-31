@@ -13,15 +13,17 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/argon2"
 )
 
 type session struct {
-	expires time.Time
-	ctx     context.Context
-	stop    context.CancelFunc
+	terminals sync.Map // Open SSH terminal event ID -> connectedTerminal
+	expires   time.Time
+	ctx       context.Context
+	stop      context.CancelFunc
 }
 
 func passwordKey(pass string, salt []byte) []byte {
