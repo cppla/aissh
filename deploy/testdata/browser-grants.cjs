@@ -2,6 +2,76 @@ const { test } = require('node:test')
 const assert = require('node:assert/strict')
 
 module.exports = ({ login }) => {
+  test('grant targets: prefer the complete name and do not focus opaque ID fragments', async (t) => {
+    const hiddenID = 'a1Db8xV2UeJ9KeLo'
+    const names = ['api', 'db-backup', 'db', 'metrics', 'worker', 'cache']
+    const p = await login(t, { direct: false, prepare: (page) =>
+      page.route('**/api/hosts', async (r) => {
+        const hosts = await (await r.fetch()).json()
+        hosts.push(...names.map((name, index) => ({
+          id: index ? 'node' + index : hiddenID, name, address: name + '.example.net', user: 'ops', port: 22,
+          group: 'cluster', memo: index === 2 ? { tags: ['primary'] } : undefined,
+        })))
+        await r.fulfill({ json: hosts })
+      }) })
+    await p.locator('nav [data-id=tokens]').click()
+    await p.locator('[data-act=newtoken]').click()
+    const filter = p.locator('#grant-search')
+    const visible = p.locator('.checks label:visible input')
+    const ids = () => visible.evaluateAll((inputs) => inputs.map((x) => x.value))
+    await filter.fill('DB')
+    await filter.press('Enter')
+    assert.equal(await p.locator('.checks input:focus').getAttribute('value'), 'node2')
+    assert.deepEqual(await ids(), ['node2', 'node1'])
+    await p.keyboard.press('Space')
+    await filter.fill(hiddenID)
+    assert.deepEqual(await ids(), [hiddenID])
+    assert.match(await p.locator('#targets-count').innerText(), /已选 1，.*1 项未显示/)
+    assert.match(await p.locator('.checks label:visible').innerText(), new RegExp(hiddenID))
+    await filter.fill('#primary')
+    assert.deepEqual(await ids(), ['node2'])
+    assert.ok(await visible.isChecked())
+    assert.doesNotMatch(await p.locator('#targets-count').innerText(), /未显示/)
+    await filter.fill('cluster')
+    assert.deepEqual(await ids(), [hiddenID, 'node1', 'node2', 'node3', 'node4', 'node5'])
+    assert.ok((await p.locator('.checks label:visible').first().textContent()).includes('cluster'))
+    names[4] = 'DB'
+    await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await p.locator('.checks label:has([value=node4])').getByText('DB').first().waitFor()
+    await filter.fill('db')
+    await filter.press('Enter')
+    assert.ok(await filter.evaluate((el) => el === document.activeElement))
+    assert.match(await p.locator('#targets-count').innerText(), /请手选/)
+    assert.deepEqual(await ids(), ['node2', 'node4', 'node1'])
+    assert.equal(await p.locator('.checks input:checked').count(), 1)
+  })
+
+  test('grant targets: a live change to another row keeps the focused checkbox in view', async (t) => {
+    const hosts = ['api', 'db', 'other', 'aux', 'logs', 'web'].map((id) =>
+      ({ id, name: id, address: id + '.example', user: 'ops', port: 22 }))
+    const p = await login(t, { direct: false, prepare: (page) =>
+      page.route('**/api/hosts', async (r) =>
+        r.fulfill({ json: [...await (await r.fetch()).json(), ...hosts] })) })
+    await p.setViewportSize({ width: 320, height: 740 })
+    await p.locator('nav [data-id=tokens]').click()
+    await p.locator('[data-act=newtoken]').click()
+    const db = p.locator('.checks input[value=db]')
+    await db.focus()
+    hosts[0].address = 'long-hostname.'.repeat(16) + 'example.org'
+    hosts[0].name = '生产'.repeat(30)
+    await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    const api = p.locator('.checks label:has([value=api])')
+    await api.getByText(hosts[0].name).waitFor()
+    assert.ok(await db.evaluate((el) => {
+      const rect = el.getBoundingClientRect(), bounds = el.closest('.checks').getBoundingClientRect()
+      return el === document.activeElement && rect.top >= bounds.top && rect.bottom <= bounds.bottom
+    }))
+    assert.ok(await api.evaluate((el) => Math.abs(el.querySelector('input').getBoundingClientRect().top -
+      el.querySelector('span').getBoundingClientRect().top) < 6))
+    await p.keyboard.press('Space')
+    assert.equal(await p.locator('.checks input:checked').getAttribute('value'), 'db')
+  })
+
   test('grant recovery survives a lost reply, a failed list read and closing the dialog', async (t) => {
     const p = await login(t, { direct: false })
     const attempts = []

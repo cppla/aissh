@@ -146,7 +146,7 @@ function edit(draft, warning = '') {
     box.scrollTop = scroll
     if (previous) {
       const index = rows.findIndex((r) => same(r, previous) && !r.reason)
-      ;(box.querySelectorAll('input')[index] || $('[data-act=close]')).focus({ preventScroll: true })
+      ;(box.querySelectorAll('input')[index] || $('[data-act=close]')).focus()
     }
     for (const b of work.querySelectorAll('[data-batch=all], [data-batch=invert]')) b.disabled = !rows.some((r) => !r.reason)
     update()

@@ -275,6 +275,27 @@ module.exports = ({ login }) => {
     assert.equal(sent.length, 2)
   })
 
+  test('batch: reflow above a focused host never hides the keyboard target', async (t) => {
+    const east = item('east')
+    const { p, connect, posts, sent } = await fixture(t, login, [east, item('west')])
+    await connect('east')
+    await connect('west')
+    await p.setViewportSize({ width: 320, height: 640 })
+    await open(p)
+    await rows(p).nth(1).focus()
+    east.name = '生产'.repeat(30)
+    east.address = 'very-long-name.'.repeat(14) + 'example.net'
+    await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await p.locator('#batch-hosts').getByText(east.name, { exact: true }).waitFor()
+    assert.ok(await rows(p).nth(1).evaluate((el) => {
+      const rect = el.getBoundingClientRect(), bounds = el.closest('#batch-hosts').getBoundingClientRect()
+      return el === document.activeElement && rect.top >= bounds.top && rect.bottom <= bounds.bottom
+    }))
+    await p.keyboard.press('Space')
+    assert.equal(await p.locator('.batch-target:has(:checked) bdi').textContent(), 'west')
+    assert.deepEqual([posts, sent], [[], []])
+  })
+
   test('batch: command history and favorites only populate the draft, mobile review is readable', async (t) => {
     const { p, connect, posts, sent, keys } = await fixture(t, login, [item('east', {
       name: '生产'.repeat(30), address: 'very-long-name.'.repeat(13) + 'example.net',
@@ -309,6 +330,8 @@ module.exports = ({ login }) => {
         await p.setViewportSize({ width, height })
         assert.ok(await p.locator('dialog').evaluate((el) => [el, ...el.querySelectorAll('.batch-host, footer, .batch-head')]
           .every((node) => node.scrollWidth <= node.clientWidth + 1)))
+        assert.ok(await p.locator('.batch-target').evaluateAll((labels) => labels.every((el) =>
+          Math.abs(el.querySelector('input').getBoundingClientRect().top - el.querySelector('bdi').getBoundingClientRect().top) < 6)))
       }
     }
     await fit()

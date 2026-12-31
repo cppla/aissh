@@ -74,6 +74,9 @@ dialog.batch-dialog[open], #batch-work { display: flex; flex-direction: column; 
   border-top: 1px solid var(--line);
 }
 .batch-target, .batch-ack { cursor: pointer; }
+.batch-target, .batch-checklist > div { align-items: flex-start; }
+.batch-target > input, .batch-checklist > div > .icon { margin-top: 2px; }
+.batch-target > input { scroll-margin-block: min(12dvh, 56px); }
 .batch-target:has(:disabled) { cursor: not-allowed; background: var(--rail); color: var(--muted); }
 .batch-target:has(:disabled) > small { text-align: right; max-width: 34%; }
 .batch-target:has(:checked) { background: color-mix(in srgb, var(--active) 70%, var(--panel)); }

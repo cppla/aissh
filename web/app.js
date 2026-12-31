@@ -1,6 +1,6 @@
 import { historyEntry, historyIdentity, historyPage } from './history.js'
 import { closeHostMenu, focusSidebar, hostMenu, hostNote, hostTitle, pinHost } from './host-tools.js'
-import { commandBrowser, favoriteButton, matchingFavorite, paintFavorite } from './commands.js'
+import { commandBrowser, favoriteButton, matchingFavorite, paintFavorite, reusable } from './commands.js'
 import { openBatch } from './batch.js'
 import { captureCodeView, showCode } from './highlight.js'
 import { outputMode } from './syntax.js'
@@ -1119,9 +1119,25 @@ function connect(id, fresh = false, saved = '') {
   else openTerminal(host)
   if (saved) toast(saved)
 }
-function hostSearchText(x) {
-  return [x.name, x.address, x.user, x.id === 'cloud' || x.workspace ? '' : groupName(x.group), x.id, sshLabel(x)]
-    .join(' ').toLowerCase()
+// Search the same visible fields for both connection and authorization.
+// Workspace addresses double as opaque IDs. Only a complete ID can match.
+function hostMatches(value, preferPins = false) {
+  const query = value.toLowerCase()
+  const exact = [], partial = [], pinned = []
+  const tagSearch = query.startsWith('#')
+  const matchesTag = (tag) => tag.toLowerCase().includes(query.slice(1))
+  for (const x of hosts) {
+    const name = x.name.toLowerCase()
+    const ssh = !x.workspace && x.id !== 'cloud'
+    if (name === query || x.id === value) exact.push(x)
+    else if (preferPins && !query && x.pinned) pinned.push(x)
+    else if (tagSearch ? x.memo?.tags?.some(matchesTag) : name.includes(query) ||
+      (ssh && groupName(x.group).toLowerCase().includes(query)) ||
+      (ssh && sshLabel(x).toLowerCase().includes(query))) partial.push(x)
+  }
+  const found = exact.concat(pinned, partial)
+  const ambiguous = exact.length > 1 || (tagSearch && found.length > 1)
+  return { query, tagSearch, matchesTag, exact, found, ambiguous }
 }
 function palette() {
   modal(
@@ -1193,7 +1209,7 @@ function palette() {
     // Rows above can rewrap without changing the index. Respect manual scrolling away.
     const keepVisible = selected && inView(selected)
     const value = input.value.trim()
-    const query = value.toLowerCase()
+    const { query, tagSearch, matchesTag, found, ambiguous } = hostMatches(value, true)
     const connected = new Set(tabs.filter((t) => t.state === 'open').map((t) => t.host.id))
     const highlight = (text) => {
       const match = searchRange(text, query)
@@ -1201,21 +1217,6 @@ function palette() {
       const [start, end] = match
       return h(text.slice(0, start)) + '<mark>' + h(text.slice(start, end)) + '</mark>' + h(text.slice(end))
     }
-    // Enter opens the first result. A workspace's address is also its
-    // opaque ID, so only search SSH connection details by substring.
-    const exact = [], partial = [], pinned = []
-    const tagSearch = query.startsWith('#')
-    const matchesTag = (tag) => tag.toLowerCase().includes(query.slice(1))
-    for (const x of hosts) {
-      const name = x.name.toLowerCase()
-      const ssh = !x.workspace && x.id !== 'cloud'
-      if (name === query || x.id === value) exact.push(x)
-      else if (!query && x.pinned) pinned.push(x)
-      else if (tagSearch ? x.memo?.tags?.some(matchesTag) : name.includes(query) ||
-        (ssh && groupName(x.group).toLowerCase().includes(query)) ||
-        (ssh && sshLabel(x).toLowerCase().includes(query))) partial.push(x)
-    }
-    const found = exact.concat(pinned, partial)
     results.innerHTML = found.map((x, j) => {
       const cloud = x.id === 'cloud' || x.workspace
       const detail = x.workspace ? spaceLabel(x.workspace) : cloud ? '默认空间' : sshLabel(x)
@@ -1239,7 +1240,6 @@ function palette() {
     }
     if (!keepSelection) matches.scrollTop = 0
     // A name can also be another host's ID. Don't guess between exact hits.
-    const ambiguous = exact.length > 1 || (tagSearch && found.length > 1)
     const initial = ambiguous ? -1 : 0
     let next = keepSelection ? found.findIndex((x) => x.id === previous) : initial
     // Only an explicit choice can follow a host past a new first match.
@@ -1775,7 +1775,7 @@ function taskForm(previous) {
     '后台执行',
     `${field('执行目标', `<select name="target" required>${taskTargets(target)}</select>`, '<code id="task-endpoint" hidden></code>')}
  <div id="task-expiry" role="status" hidden></div>
- ${field('命令', `<textarea name="command" class="cmd" rows="5" spellcheck="false" placeholder="例如 df -h" required>${h(previous?.detail || '')}</textarea>`)}
+ ${field('命令', '<textarea name="command" class="cmd" rows="5" spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off" placeholder="例如 df -h" required></textarea>')}
  ${field('超时时间', `<select name="timeout">${options(timeouts, String(timeout))}</select>`)}
  ${info('在独立 SSH 会话中执行，关闭浏览器不影响任务。不继承终端的当前目录和环境变量。请勿把密钥或密码写进命令。', 'Clock3')}`,
     '提交任务',
@@ -1786,17 +1786,25 @@ function taskForm(previous) {
       }
       const content = JSON.stringify(data)
       if (!attempts.has(content)) attempts.set(content, newRequestID())
-      const v = await api('tasks', {
-        ...data,
-        timeout: Number(data.timeout),
-        request_id: attempts.get(content),
-      })
+      let v
+      try {
+        v = await api('tasks', {
+          ...data,
+          timeout: Number(data.timeout),
+          request_id: attempts.get(content),
+        })
+      } catch (err) {
+        if (err.name === 'AbortError' || (err.status && err.status < 500 && err.status !== 408)) throw err
+        throw Error('未能确认提交结果。请原样重试以核对原任务，修改内容后提交会创建新任务。')
+      }
       if (!form.isConnected) return
+      if (!matchesRecord(v, { kind: 'task', target: data.target }) || v.state === 'pending')
+        throw Error('任务回执与提交内容不符。请原样重试或到「任务」核对，避免重复执行。')
       // Replace the form in place, so a deferred review link opens only
       // after the user closes the submitted task.
       go('tasks')
       try {
-        await showDetail(v.id)
+        await showDetail(v.id, 'events', null, v)
       } catch {
         // A replayed receipt may be final, but never contains the stored log.
         if (form.isConnected) await displayDetail(v, null, { incomplete: true })
@@ -1807,6 +1815,8 @@ function taskForm(previous) {
     'SquareTerminal',
   )
   $('#form').dataset.wait = '正在提交…'
+  // The HTML parser removes an initial newline inside a textarea.
+  if (previous) $('[name=command]', dialog).value = previous.detail
   const select = $('[name=target]')
   const endpoint = $('#task-endpoint')
   let hadTarget = !!(previous?.target || activeTarget)
@@ -2144,20 +2154,27 @@ function olderTask(v, known) {
   return known?.kind === 'task' && advancesRecord(v, known)
 }
 const listedRecord = (id) => records.find((row) => row.id === Number(id))
+function matchesRecord(v, expected) {
+  return Number.isSafeInteger(v?.id) && v.id > 0 &&
+    (v.kind !== 'task' || (v.target && Object.hasOwn(states, v.state))) &&
+    (!expected || (v.kind === expected.kind && v.target === expected.target))
+}
 // A detail read (including a live task poll) can start before a star changes
 // and finish afterwards. Keep the confirmed change for that read only.
-async function readDetail(id, collection = 'events') {
+async function readDetail(id, collection = 'events', expected) {
   const read = { id: Number(id) }
   detailReads.add(read)
   try {
     const v = await api(collection + '/' + id)
-    if (read.favorite != null && v.id === read.id) v.favorite = read.favorite
+    if (v?.id !== read.id || (collection === 'tasks' && v.kind !== 'task') || !matchesRecord(v, expected))
+      throw Error('记录编号或目标不一致，请刷新后重试。')
+    if (read.favorite != null) v.favorite = read.favorite
     return v
   } finally {
     detailReads.delete(read)
   }
 }
-async function showDetail(id, collection = 'events', button) {
+async function showDetail(id, collection = 'events', button, receipt) {
   if (collection !== 'tasks') resetTaskLink()
   const request = ++dialogVersion
   // A refresh or resize can replace the button without changing what the
@@ -2175,16 +2192,15 @@ async function showDetail(id, collection = 'events', button) {
     // A newer page can arrive while opening a row, even removing it from
     // a live filter. Read once more before displaying a stale approval.
     for (let attempt = 0; attempt < 2; attempt++) {
-      const v = await readDetail(id, collection)
+      const v = await readDetail(id, collection, receipt || listed)
       if (stale()) return
-      if (v.id !== Number(id)) throw Error('记录编号不一致，请刷新后重试')
       // The command browser has its own live summaries. Capture the latest
       // selection after the read, before accepting any pending actions.
       if (origin) $('#command-search').dispatchEvent(new CustomEvent('remember', { detail: origin }))
       if (v.kind === 'task' || v.kind === 'terminal' || v.kind === 'command') {
         const row = listedRecord(id)
         const known = origin?.events.get(v.id) || row || listed
-        if ((known && advancesRecord(v, known)) || (!attempt && listed && !row)) continue
+        if (olderTask(v, receipt) || (known && advancesRecord(v, known)) || (!attempt && listed && !row)) continue
         if (row ? advancesRecord(row, v) : loadingRows && v.state !== 'pending') updateRecords([v])
       }
       if (origin) {
@@ -2208,6 +2224,9 @@ function detailLine(v) {
     : ''
   return `<div class="detail-line">${status(v.state)}<time>${date(v.at)}</time>${duration}</div>`
 }
+function canRepeat(v) {
+  return reusable(v) && (v.kind !== 'task' || !active(v)) && !!findHost(v.target)
+}
 async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
   const id = v.id
   const summary = commandOrigin?.events.get(id)
@@ -2226,7 +2245,7 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
     if (v.state === 'pending')
       return btn('X', '拒绝', 'reject', id, 'danger') + btn('Check', '批准并执行', 'approve', id, 'primary')
     if (job && (v.state === 'queued' || v.state === 'running')) return btn('CircleStop', '取消任务', 'cancel', id, 'danger')
-    if ((job || v.kind === 'command') && findHost(v.target) && !v.detail.includes('••••••'))
+    if (canRepeat(v))
       return btn('RotateCcw', job ? '重新填写' : '转为后台任务', 'repeat', id)
     return ''
   }
@@ -2254,6 +2273,10 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
     kindIcons[v.kind],
   )
   const cmd = $('#cmdview', dialog)
+  if (command) {
+    cmd.dataset.kind = v.kind
+    cmd.dataset.target = v.target
+  }
   // Restore only the same log control. Footer actions change with task state.
   if (focused) {
     const next = focused.id ? document.getElementById(focused.id) : all('.log-panel button', dialog)
@@ -2319,9 +2342,9 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
       if (version !== dialogVersion || checking) return
       checking = true
       try {
-        const b = await readDetail(id)
+        const b = await readDetail(id, 'events', v)
         if (version !== dialogVersion) return
-        if (b.id !== id || olderTask(b, known) || olderTask(b, listedRecord(id)))
+        if (olderTask(b, known) || olderTask(b, listedRecord(id)))
           throw Error('任务状态已变化。')
         if (pollError && error.textContent === pollError) error.hidden = true
         if (incomplete || decision || v.state !== b.state || known !== v) {
@@ -2418,16 +2441,18 @@ async function taskAction(action, id) {
       (location.hash.startsWith('#hosts/') && location.hash !== historyView?.fragment)) return openLinkedView()
   const taskID = Number(id)
   if (taskRequests.has(taskID)) return
+  const expected = $('#cmdview', dialog).dataset
   const output = $('#output', dialog)
   const version = ++dialogVersion
   clearTimeout(modalTimer)
   lockTaskActions()
   let failure
-  const request = api('tasks/' + id + '/' + action, {}).catch((err) => { failure = err })
+  const request = api('tasks/' + id + '/' + action, {})
+    .then((v) => v?.id === taskID && matchesRecord(v, expected) ? v : null)
+    .catch((err) => { failure = err })
   taskRequests.set(taskID, request)
-  let result = await request
+  const result = await request
   taskRequests.delete(taskID)
-  if (result?.id !== taskID) result = null
   const row = listedRecord(id)
   const confirmed = result && olderTask(result, row) ? row : result
   if (result && confirmed === result) updateRecords([result])
@@ -2440,9 +2465,9 @@ async function taskAction(action, id) {
   // actions until a read succeeds. Never retry the mutation.
   const verify = async () => {
     if (version !== dialogVersion) return
-    const latest = await readDetail(id, result ? 'tasks' : 'events').catch(() => null)
+    const latest = await readDetail(id, result ? 'tasks' : 'events', expected).catch(() => null)
     if (version !== dialogVersion) return
-    if (!latest || latest.id !== Number(id) || olderTask(latest, confirmed) || olderTask(latest, listedRecord(id))) {
+    if (!latest || olderTask(latest, confirmed) || olderTask(latest, listedRecord(id))) {
       const message = result ? '已收到' + (action === 'cancel' ? '取消请求' : '操作结果') + '，正在重新读取任务详情。'
         : '操作结果尚未确认，正在自动查询，请勿重复提交。'
       if ($('.error', dialog).textContent !== message) {
@@ -2629,7 +2654,7 @@ function newToken(selected = '') {
  ${field('有效期', `<select name="days">${options({ 1: '1 天', 7: '7 天', 30: '30 天', 90: '90 天', 365: '1 年' }, '30')}</select>`)}</div>
  <div class="grant-heading"><span class="section-label" id="targets-label">授权目标</span><small role="status" id="targets-count"></small></div>
  <div class="grant-tools" hidden>
-   ${search('grant-search', '搜索名称、地址或分组')}
+   ${search('grant-search', '搜索主机或 #标签')}
    <button type="button" class="btn" aria-pressed="false">只看已选</button>
  </div>
  <div class="checks" role="group" aria-labelledby="targets-label"></div>
@@ -2637,9 +2662,11 @@ function newToken(selected = '') {
  <div id="warning"></div>`,
     '创建令牌',
     async (data, form) => {
-      const ids = new FormData(form).getAll('targets')
-      if (!ids.length) throw Error('请选择至少一个授权目标')
-      if (ids.some((id) => !ready(findHost(id)))) {
+      // Keep submission and recovery independent of the current search order.
+      const selected = new Set(new FormData(form).getAll('targets'))
+      const ids = hosts.map((x) => x.id).filter((id) => selected.has(id))
+      if (!selected.size) throw Error('请选择至少一个授权目标')
+      if (ids.length !== selected.size || ids.some((id) => !ready(findHost(id)))) {
         $('.checks', form).dispatchEvent(new Event('targetschange'))
         throw Error('部分已选目标已不可用，请重新核对授权范围。')
       }
@@ -2662,7 +2689,14 @@ function newToken(selected = '') {
     '',
     'KeyRound',
   )
-  $('#form').dataset.wait = '正在创建…'
+  const form = $('#form')
+  form.dataset.wait = '正在创建…'
+  // Enter in a text field or a newly focused checkbox can implicitly submit
+  // even when a previous selection is hidden by the current search.
+  form.onkeydown = (event) => {
+    if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229 && event.target.matches('input'))
+      event.preventDefault()
+  }
   grantTargets(selected)
   const mode = $('[name=mode]')
   const update = () =>
@@ -2699,21 +2733,46 @@ function grantTargets(selected) {
   let rows
   const toolbar = $('.grant-tools', dialog)
   const filter = $('input', toolbar)
+  filter.title = '按名称、地址、分组、完整 ID 或 #标签搜索'
+  filter.setAttribute('aria-label', filter.title)
   const picked = $('button.btn', toolbar)
   const onlyPicked = () => picked.getAttribute('aria-pressed') === 'true'
   const checkedIds = () => new Set(all('input:checked', checks).map((input) => input.value))
+  let enterTarget
   function filterTargets(reset = false) {
-    const query = filter.value.trim().toLowerCase()
+    const value = filter.value.trim()
+    const { query, found, exact, ambiguous, tagSearch, matchesTag } = hostMatches(value)
+    const matches = new Set(found.map((x) => x.id))
+    const priority = new Set(exact.map((x) => x.id))
     const only = onlyPicked()
-    let shown = 0, count = 0
-    // Filtering never unchecks a target. The form still submits the complete selection.
-    for (const { label, text, input } of rows) {
+    let shown = 0, count = 0, hidden = 0
+    // Keep the actual checkboxes in visual and keyboard order. Filtering
+    // never unchecks a target, even if a different search hides it.
+    const ordered = exact.length ? [...rows].sort((a, b) => priority.has(b.host.id) - priority.has(a.host.id)) : rows
+    let before = checks.firstElementChild
+    for (const { label, host, input, hint } of ordered) {
+      if (label !== before) checks.insertBefore(label, before)
+      before = label.nextElementSibling
       if (input.checked) count++
-      label.hidden = only ? !input.checked : !text.includes(query)
-      if (!label.hidden) shown++
+      label.hidden = only ? !input.checked : !matches.has(host.id)
+      if (label.hidden) {
+        if (input.checked) hidden++
+        continue
+      }
+      shown++
+      const extra = []
+      if (host.id === value && !nameHints.get(host.id)?.byID) extra.push(host.id)
+      if (tagSearch) extra.push(...(host.memo?.tags || []).filter(matchesTag).map((tag) => '#' + tag))
+      else if (query && host.id !== 'cloud' && !host.workspace && groupName(host.group).toLowerCase().includes(query))
+        extra.push(groupName(host.group))
+      if (extra.length || hint.textContent) hint.textContent = extra.join(' · ')
     }
+    // An unavailable exact target must not silently advance to a partial match.
+    enterTarget = ambiguous ? null : ordered.find(({ label }) => !label.hidden)?.input
     const info = $('#targets-count')
-    info.textContent = (query ? '匹配 ' + shown + ' · ' : '') + '已选 ' + count + ' / ' + rows.length
+    const selection = hidden ? `已选 ${count}，其中 ${hidden} 项未显示` : `已选 ${count} / ${rows.length}`
+    const match = ambiguous ? '多项匹配，请手选' : query && !hidden ? '匹配 ' + shown : ''
+    info.textContent = match ? match + ' · ' + selection : selection
     info.classList.toggle('selected', count > 0)
     const empty = $('.grant-empty', checks)
     empty.hidden = shown > 0
@@ -2728,7 +2787,8 @@ function grantTargets(selected) {
     if (event.isComposing || event.keyCode === 229) return
     if (event.key === 'Enter' || event.key === 'ArrowDown') {
       event.preventDefault()
-      $('label:not([hidden]) input:enabled', checks)?.focus()
+      if (event.key === 'Enter') enterTarget?.focus()
+      else $('label:not([hidden]) input:enabled', checks)?.focus()
     } else if (event.key === 'Escape' && filter.value) {
       event.preventDefault()
       filter.value = ''
@@ -2759,17 +2819,17 @@ function grantTargets(selected) {
       const detail = grantTargetDetail(x)
       return `<label>
         <input name="targets" type="checkbox" value="${h(x.id)}" ${selectedIds.has(x.id) && available ? 'checked' : ''} ${available ? '' : 'disabled'}>
-        <span>${h(x.name)}<small>${h(detail)}</small></span>
+        <span>${h(x.name)}<small>${h(detail)}</small><span class="grant-hint"></span></span>
       </label>`
     }).join('') + '<p class="grant-empty" role="status" hidden></p>'
     rows = all('label', checks).map((label, j) => ({
-      label, input: $('input', label), text: hostSearchText(hosts[j]),
+      label, host: hosts[j], input: $('input', label), hint: $('.grant-hint', label),
     }))
     filterTargets()
     checks.scrollTop = top
     if (focused) {
       const same = rows.find(({ input, label }) => input.value === focused && !input.disabled && !label.hidden)
-      if (same) same.input.focus({ preventScroll: true })
+      if (same) same.input.focus()
       else if (!toolbar.hidden) filter.focus()
     }
   }
@@ -3010,8 +3070,10 @@ const actions = {
   newtask: () => taskForm(),
   repeat: async (id) => {
     const version = dialogVersion
-    const v = await api('events/' + id)
-    if (version === dialogVersion) taskForm(v)
+    const v = await readDetail(id, 'events', $('#cmdview', dialog).dataset)
+    if (version !== dialogVersion) return
+    if (!canRepeat(v)) throw Error('记录或目标状态已变化，请重新核对。')
+    taskForm(v)
   },
   detail: (id, button) => showDetail(id, 'events', button),
   retrytask: readTaskLink,

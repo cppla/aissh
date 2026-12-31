@@ -3,7 +3,7 @@ import { fit, pasteDestination, singleLine } from './term.js'
 import { showCode } from './highlight.js'
 import { openBatch } from './batch.js'
 
-function reusable(v) {
+export function reusable(v) {
   return (v.kind === 'command' || v.kind === 'task') && v.state !== 'pending' && v.state !== 'rejected' &&
     !!v.detail?.trim() && !v.detail.includes('••••••')
 }

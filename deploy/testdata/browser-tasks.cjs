@@ -2,6 +2,68 @@ const { test } = require('node:test')
 const assert = require('node:assert/strict')
 
 module.exports = ({ login, url, id }) => {
+  test('task review: rejected and canceling tasks do not open a new execution draft', async (t) => {
+    for (const state of ['rejected', 'canceling']) {
+      const task = { id, kind: 'task', state, at: 1, target: 'cloud', detail: 'demo-' + state }
+      const p = await login(t, { prepare: async (page) => {
+        await page.route(/\/api\/tasks\?/, (r) => r.fulfill({ json: [task] }))
+        await page.route('**/api/{tasks,events}/' + id, (r) => r.fulfill({ json: task }))
+      } })
+      assert.equal(await p.locator('dialog #cmdview').textContent(), task.detail)
+      assert.equal(await p.locator('dialog [data-act=repeat]').count(), 0, state)
+    }
+  })
+
+  test('task review: refilling preserves the exact command and checks the record again', async (t) => {
+    const detail = '\nprintf "%s" "<b>测试</b>"\n\techo done\n'
+    const task = { id, kind: 'task', state: 'success', at: 1, target: 'cloud', detail, timeout: 123 }
+    let current = task
+    const p = await login(t, { prepare: async (page) => {
+      await page.route(/\/api\/tasks\?/, (r) => r.fulfill({ json: [task] }))
+      await page.route('**/api/{tasks,events}/' + id, (r) => r.fulfill({ json: current }))
+    } })
+    const repeat = p.locator('dialog [data-act=repeat]')
+    assert.equal(await p.locator('dialog #cmdview').textContent(), detail)
+    current = { ...task, state: 'rejected' }
+    await repeat.click()
+    await p.locator('dialog .error:visible').waitFor()
+    assert.equal(await p.locator('[name=command]').count(), 0)
+    current = task
+    await repeat.click()
+    assert.equal(await p.locator('dialog [name=command]').inputValue(), detail)
+    assert.equal(await p.locator('dialog [name=timeout]').inputValue(), '123')
+  })
+
+  test('task review: an inconsistent receipt or detail cannot switch the execution target', async (t) => {
+    const task = { id: id + 105, kind: 'task', state: 'success', at: 1, target: 'cloud', detail: 'echo safe' }
+    const other = { ...task, target: 'other', state: 'pending', review: 'wrong target' }
+    const p = await login(t)
+    await p.keyboard.press('Escape')
+    const attempts = []
+    let reads = 0
+    await p.route('**/api/tasks', (r) => {
+      attempts.push(r.request().postDataJSON().request_id)
+      return r.fulfill({ json: attempts.length === 1 ? { ...task, target: 'other' } : task })
+    })
+    await p.route('**/api/events/' + task.id, (r) =>
+      r.fulfill({ json: ++reads === 1 ? other : { ...task, output: 'correct result' } }))
+    await p.locator('#content [data-act=newtask]').click()
+    await p.locator('#form [name=target]').selectOption('cloud')
+    await p.locator('#form [name=command]').fill(task.detail)
+    const submit = p.locator('#form [type=submit]')
+    await submit.click()
+    await p.locator('dialog [aria-busy=true]').waitFor({ state: 'hidden' })
+    assert.equal(reads, 0)
+    assert.match(await p.locator('#form .error').textContent(), /回执/)
+    await submit.click()
+    await p.locator('dialog #cmdview').waitFor()
+    assert.equal(await p.locator('dialog #cmdview').textContent(), task.detail)
+    assert.equal(await p.locator('dialog [data-act=approve]').count(), 0)
+    await p.locator('dialog #output').filter({ hasText: 'correct result' }).waitFor()
+    assert.ok(attempts[0])
+    assert.deepEqual(attempts, [attempts[0], attempts[0]])
+  })
+
   test('a task receipt without output retries the detail, never the submission', async (t) => {
     const p = await login(t)
     await p.keyboard.press('Escape')
