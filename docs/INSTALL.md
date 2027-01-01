@@ -1,5 +1,7 @@
 # 安装 AiSSH 命令行
 
+[English installation guide](en/INSTALL.md)
+
 本指南用于安装命令行工具（CLI）。Codex 和 Claude Code 可直接连接[远程 MCP](https://github.com/cppla/aissh/blob/main/docs/ACCESS.md)，脚本可调用 [HTTP API](https://github.com/cppla/aissh/blob/main/docs/API.md)，两者均无需安装 CLI。
 
 ## 1. 选对下载包
@@ -53,6 +55,13 @@
 
 核对版本号是否与下载页一致。下文使用绝对路径，无需修改 `PATH`。
 
+如果已安装 Go 1.26 或更高版本，也可跳过下载包，直接安装最新的 v2 版。请保留 `/v2`，省略它会安装旧版。需要指定版本时可把 `@latest` 换成 `@v2.0.1`。
+
+```sh
+GOBIN="$HOME/.local/bin" go install github.com/cppla/aissh/v2@latest &&
+  "$HOME/.local/bin/aissh" version
+```
+
 ## 3. 首次登录与自检
 
 已有有效配置可直接自检。首次使用时，在工作台「AI 接入」为 CLI 创建专用令牌，只选所需目标，建议逐条审批。令牌只显示一次，请用密码管理器保存。
@@ -73,6 +82,8 @@ CLI 默认将令牌以明文保存在 `~/.config/aissh/profile.json`（权限 `0
 ```
 
 `doctor` 检查连接、授权和有效期，`hosts` 列出允许访问的目标。两者都不会执行 SSH 命令。请先核对工作台地址和目标 ID。
+
+从 v2.0.1 起，若工作台支持共享备注且管理员已开启共享，可用 `"$HOME/.local/bin/aissh" hosts -q '#生产'` 查找带有该标签的授权主机。标签要加引号，避免被 shell 当成注释。
 
 ## 常见问题
 

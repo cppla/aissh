@@ -279,7 +279,7 @@ Codex 和 Claude Code 通过 Streamable HTTP 直连工作台的 **`/mcp`**，例
 
 ## 开发与验证
 
-在干净的源码目录可用 `python3 deploy/release-cli.py v2.0.0 dist/cli-v2.0.0` 生成五个命令行压缩包和 `SHA256SUMS`。需要 Python 3.9+ 和项目对应的 Go 工具链。输出目录应为空，版本号需与 `doctor.go` 一致。
+在干净的源码目录可用 `python3 deploy/release-cli.py v2.0.1 dist/cli-v2.0.1` 生成五个命令行压缩包和 `SHA256SUMS`。需要 Python 3.9+ 和项目对应的 Go 工具链。输出目录应为空，版本号需与 `doctor.go` 一致，主版本需与 `go.mod` 中的模块路径匹配。
 
 ```sh
 go test -race ./...

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -32,6 +33,7 @@ func (p profile) findHosts(ctx context.Context, in hostQuery) ([]Host, error) {
 		return nil, err
 	}
 	query := strings.ToLower(strings.TrimSpace(in.Query))
+	tag, byTag := strings.CutPrefix(query, "#")
 	group := strings.TrimSpace(in.Group)
 	// Allow a copied user@host:port without making a bare "22" match every default SSH port.
 	searchAddress := strings.ContainsAny(query, "@:")
@@ -40,7 +42,14 @@ func (p profile) findHosts(ctx context.Context, in hostQuery) ([]Host, error) {
 		if group != "" && !strings.EqualFold(h.Group, group) {
 			continue
 		}
-		if query != "" {
+		if byTag {
+			// A literal #tag in a name or group is not a shared tag.
+			if h.Memo == nil || !slices.ContainsFunc(h.Memo.Tags, func(t string) bool {
+				return strings.Contains(strings.ToLower(t), tag)
+			}) {
+				continue
+			}
+		} else if query != "" {
 			found := false
 			for _, field := range []string{h.ID, h.Name, h.Address, h.User, h.Group} {
 				if strings.Contains(strings.ToLower(field), query) {
@@ -50,14 +59,6 @@ func (p profile) findHosts(ctx context.Context, in hostQuery) ([]Host, error) {
 			}
 			if !found && searchAddress && h.Address != "" && h.Port > 0 {
 				found = strings.Contains(strings.ToLower(h.label()), query)
-			}
-			if !found && h.Memo != nil && strings.HasPrefix(query, "#") {
-				for _, tag := range h.Memo.Tags {
-					if strings.Contains(strings.ToLower(tag), query[1:]) {
-						found = true
-						break
-					}
-				}
 			}
 			if !found {
 				continue

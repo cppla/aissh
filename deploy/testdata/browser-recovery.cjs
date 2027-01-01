@@ -23,6 +23,45 @@ async function signIn(p) {
   await p.locator('.signin [type=submit]').click()
 }
 
+// The load event does not wait for init() to fetch the session and replace
+// the splash screen. Keep that wait separate from the form action timeout.
+async function openSignIn(p, address) {
+  const endpoint = url + '/api/session'
+  let session = 'not requested', failure
+  const watch = {
+    request(r) {
+      if (r.url() === endpoint) session = 'pending'
+    },
+    response(r) {
+      if (r.url() === endpoint) session = 'HTTP ' + r.status()
+      if (!r.ok() && r.request().resourceType() === 'script')
+        failure ||= new URL(r.url()).pathname + ' HTTP ' + r.status()
+    },
+    requestfailed(r) {
+      // WebKit can report a cancellation after the HTTP error.
+      if (r.url() === endpoint && session === 'pending') session = 'request failed'
+      if (r.resourceType() === 'script') failure ||= new URL(r.url()).pathname + ' failed to load'
+    },
+    pageerror(e) { failure ||= 'uncaught ' + e.name },
+  }
+  for (const [event, fn] of Object.entries(watch)) p.on(event, fn)
+  try {
+    const doc = await p.goto(address)
+    assert.ok(doc?.ok(), 'document HTTP ' + doc?.status())
+    if (!failure) {
+      await p.locator('.signin, #app [data-act=retry], #app .shell').first()
+        .waitFor({ state: 'attached', timeout: 15000 })
+      if (await p.locator('#app [data-act=retry]').count()) failure ||= 'startup error page'
+    }
+    assert.ok(!failure && await p.locator('.signin [name=username]').isVisible(), 'login form unavailable')
+  } catch (cause) {
+    // Report only the startup stage, never the session body or credentials.
+    throw new Error(`Sign-in startup: /api/session ${session}${failure ? ', ' + failure : ''}`, { cause })
+  } finally {
+    for (const [event, fn] of Object.entries(watch)) p.off(event, fn)
+  }
+}
+
 async function login(t, { prepare, direct = true, ...options } = {}) {
   const context = await browser.newContext(options)
   t.after(async () => {
@@ -37,11 +76,32 @@ async function login(t, { prepare, direct = true, ...options } = {}) {
   const p = await context.newPage()
   p.setDefaultTimeout(8000)
   if (prepare) await prepare(p)
-  await p.goto(url + (direct ? '/#tasks/' + id : '/'))
+  await openSignIn(p, url + (direct ? '/#tasks/' + id : '/'))
   await signIn(p)
   await p.locator(direct ? 'dialog #cmdview' : '.connection.open').waitFor()
   return p
 }
+
+test('a failed session read after load offers a retry without submitting a login', async (t) => {
+  const p = await browser.newPage()
+  t.after(() => p.close())
+  let reads = 0, writes = 0
+  p.on('request', (r) => {
+    if (r.method() !== 'GET') writes++
+  })
+  await p.route('**/api/session', async (route) => {
+    if (++reads > 1) return route.continue()
+    await p.waitForLoadState('load')
+    await route.fulfill({ status: 503, json: { error: 'Unavailable' } })
+  })
+  const address = url + '/#tasks/' + id
+  await assert.rejects(openSignIn(p, address), /\/api\/session HTTP 503, startup error page/)
+  await p.locator('#app [data-act=retry]').click()
+  await p.locator('.signin [name=username]').waitFor()
+  assert.equal(p.url(), address)
+  assert.equal(reads, 2)
+  assert.equal(writes, 0)
+})
 
 test('approval survives a lost acknowledgment and one failed status read', { timeout: 30000 }, async (t) => {
   // A direct approval link loads the list and the detail independently.

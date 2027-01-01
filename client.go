@@ -38,7 +38,7 @@ func usage() {
   aissh cloud                              启动 CloudShell 环境（容器专用）
   aissh setup-code                         查看一次性初始化码
   aissh login https://ssh.example.com      通过安全提示保存用户令牌
-  aissh hosts [-q 关键词] [-group 分组]     查找授权目标
+  aissh hosts [-q 关键词] [-group 分组]     查找授权目标，用 -q '#生产' 查共享标签
   aissh run [-no-wait] [-timeout 900] [-key KEY] <目标 ID 或名称> '命令'
                                            自动执行最多等 3 秒，-no-wait 立即返回
   aissh tasks [-target 目标] [-state 状态] [-q 关键词] [-before ID]
@@ -351,7 +351,7 @@ func command(args []string) error {
 	case "hosts", "tasks":
 		flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 		if args[0] == "hosts" {
-			flags.StringVar(&hosts.Query, "q", "", "搜索名称、地址、账号、分组、ID 或 #标签")
+			flags.StringVar(&hosts.Query, "q", "", "搜索名称、地址、账号、分组或 ID，使用 '#标签' 只查共享标签")
 			flags.StringVar(&hosts.Group, "group", "", "完整分组名")
 		} else {
 			flags.Func("before", "只列出此任务编号之前的记录，最多 50 条", decimalFlag(&tasks.Before))

@@ -133,14 +133,14 @@ with_aissh_mcp claude
 
 在终端使用 CLI 时，可[下载 macOS 或 Linux 安装包](https://github.com/cppla/aissh/releases/latest)，按[安装指南](INSTALL.md)校验并安装到 `~/.local/bin/aissh`，无需 Go。
 
-也可使用 Go 1.26 或更高版本从源码安装。
+已安装 Go 1.26 或更高版本时，也可以用以下命令安装最新的 v2 版。请保留模块路径末尾的 `/v2`，省略它会安装仍含本地 MCP 的旧版。安装后程序名仍为 `aissh`。
 
 ```sh
-GOBIN="$HOME/.local/bin" go install github.com/cppla/aissh@latest
-"$HOME/.local/bin/aissh" version
+GOBIN="$HOME/.local/bin" go install github.com/cppla/aissh/v2@latest &&
+  "$HOME/.local/bin/aissh" version
 ```
 
-需要构建当前检出的版本时，在仓库根目录执行 `go build -trimpath -o "$HOME/.local/bin/aissh" .`。
+如需固定版本，把 `@latest` 换成 `@v2.0.1`。需要构建当前检出的版本时，在仓库根目录执行 `go build -trimpath -o "$HOME/.local/bin/aissh" .`。
 
 首次登录使用工作台根地址，省略 `/mcp` 和 `/api`。单独执行下方命令，在隐藏提示处输入 CLI 专用令牌。已有有效配置可跳过登录。
 
@@ -159,10 +159,13 @@ GOBIN="$HOME/.local/bin" go install github.com/cppla/aissh@latest
 
 `doctor` 只读检查版本、授权目标数、审批方式和有效期，不连接 SSH 或提交命令。
 
+从 v2.0.1 起，工作台支持共享备注且管理员已为主机开启共享时，`hosts` 会在授权范围内返回 `memo.note` 和 `memo.tags`。用 `-q '#生产'` 只匹配共享标签，保留引号，避免 shell 把 `#` 当成注释。关闭共享后，下次查询不再返回备注和标签。执行命令前仍需核对目标 ID。
+
 下面以已授权的默认空间和任务 `123` 为例。按需逐条运行，替换为自己的目标和编号。命令行也支持唯一的完整目标名和中文状态。
 
 ```sh
 "$HOME/.local/bin/aissh" hosts -group 新加坡 -q web
+"$HOME/.local/bin/aissh" hosts -q '#生产'
 "$HOME/.local/bin/aissh" run -timeout 120 -key demo-pwd-01 cloud 'pwd'
 "$HOME/.local/bin/aissh" tasks -target cloud -state 待审批
 "$HOME/.local/bin/aissh" tasks -q '#123'

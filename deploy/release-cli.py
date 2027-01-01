@@ -20,7 +20,7 @@ TARGETS = {
     "macos-amd64": ("darwin", "amd64"),
     "macos-arm64": ("darwin", "arm64"),
 }
-DOCS = (ROOT / "docs/INSTALL.md", ROOT / "LICENSE")
+DOCS = (ROOT / "docs/en/INSTALL.md", ROOT / "LICENSE")
 
 
 def build(binary, goos, goarch):
@@ -58,13 +58,21 @@ def package(directory, name, binary):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("version", help="release tag matching doctor.go, e.g. v2.0.0")
+    parser.add_argument("version", help="release tag matching doctor.go, e.g. v2.0.1")
     parser.add_argument("output", type=Path, help="new or empty output directory")
     args = parser.parse_args()
     source = (ROOT / "doctor.go").read_text(encoding="utf-8")
     versions = re.findall(r'^const releaseVersion = "([0-9]+\.[0-9]+\.[0-9]+)"$', source, re.M)
     if len(versions) != 1 or args.version != "v" + versions[0]:
         parser.error("version must match v<releaseVersion> in doctor.go")
+    # GitHub accepts tags that Go silently skips for an unversioned module.
+    major = args.version.split(".", 1)[0]
+    module = subprocess.check_output(
+        ["go", "list", "-m", "-f", "{{.Path}}"], cwd=ROOT, text=True,
+        env={**os.environ, "GOWORK": "off", "GOFLAGS": ""},
+    ).strip()
+    if major not in ("v0", "v1") and not module.endswith("/" + major):
+        parser.error(f"module path {module} must end in /{major} to publish {args.version}")
     for doc in DOCS:
         if not doc.is_file() or not doc.stat().st_size:
             parser.error(f"missing or empty {doc.relative_to(ROOT)}")

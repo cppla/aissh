@@ -65,6 +65,34 @@ func TestAgentHostSearchBeforePaging(t *testing.T) {
 	}
 }
 
+func TestAgentSharedTagSearch(t *testing.T) {
+	hosts := []Host{
+		{ID: "a", Name: "db", Group: "West", Memo: &hostMemo{Note: "primary", Tags: []string{"生产", "Postgres"}}},
+		{ID: "b", Name: "copy#生产", Group: "West"},
+		{ID: "c", Name: "staging", Group: "#生产", Memo: &hostMemo{Note: "#生产", Tags: []string{"Test"}}},
+		{ID: "d", Name: "api", Group: "East", Memo: &hostMemo{Tags: []string{"生产"}}},
+	}
+	p := cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = reply(w, hosts)
+	})
+	for _, q := range []hostQuery{{Query: "#生产", Group: "west"}, {Query: " #pOsT "}} {
+		hits, err := p.findHosts(t.Context(), q)
+		must(t, err)
+		if len(hits) != 1 || hits[0].ID != "a" || hits[0].Memo == nil || hits[0].Memo.Note != "primary" {
+			t.Errorf("missing shared memo or incorrect tag and group filter for %+v", q)
+		}
+	}
+	// Only shared tags count, even when a name, group or note contains the same literal text.
+	page, err := p.mcpHosts(t.Context(), hostQuery{Query: "#生产", Offset: 1})
+	must(t, err)
+	if len(page.Hosts) != 1 || page.Hosts[0].ID != "d" || page.NextOffset != 0 {
+		t.Error("MCP must filter tags before applying the offset")
+	}
+	if _, err := p.resolveTarget(t.Context(), "#生产"); err == nil {
+		t.Error("a tag must not resolve to an execution target")
+	}
+}
+
 func TestSearchDisplayedSSHAddress(t *testing.T) {
 	hosts := []Host{
 		{ID: "api", Name: "应用", Address: "app.example", User: "deploy", Port: 2222},

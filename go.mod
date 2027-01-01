@@ -1,4 +1,4 @@
-module github.com/cppla/aissh
+module github.com/cppla/aissh/v2
 
 go 1.26.0
 
