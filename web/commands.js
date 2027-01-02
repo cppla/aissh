@@ -309,9 +309,9 @@ export function commandBrowser(saved, picker) {
       return
     }
     v.favorite = favorite
-    if (favorites && !favorite) removeFavorite(id, $(`[data-event="${id}"]`, box))
+    if (favorites && !favorite) removeCommand(id, $(`[data-event="${id}"]`, box))
   })
-  function removeFavorite(id, row) {
+  function removeCommand(id, row) {
     if (row.contains(document.activeElement)) {
       const next = row.nextElementSibling || row.previousElementSibling
       ;(next?.querySelector('button') || input).focus()
@@ -320,6 +320,16 @@ export function commandBrowser(saved, picker) {
     row.remove()
     if (!events.size && !cursor) finish()
   }
+  box.addEventListener('prunecheck', () => {
+    checks.clear()
+    if (!editing && box.hasAttribute('aria-busy')) load(!!cursor)
+  })
+  box.addEventListener('pruned', ({ detail }) => {
+    for (const row of box.querySelectorAll('.command-row')) {
+      const id = Number(row.dataset.event)
+      if (detail.has(id)) removeCommand(id, row)
+    }
+  })
   // Reuse the existing status poll. Keep scroll, text selection, focus and
   // pagination in place when a task completes while the library is open.
   box.addEventListener('recordchange', ({ detail }) => {
@@ -337,7 +347,7 @@ export function commandBrowser(saved, picker) {
         // paste confirmation and favorite even in an expanded preview.
         v.favorite = false
         if (favorites) {
-          removeFavorite(v.id, row)
+          removeCommand(v.id, row)
           continue
         }
         const star = $('.command-star', row)

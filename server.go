@@ -267,6 +267,11 @@ func (a *App) router() http.Handler {
 			return e
 		}
 		result := object{"pending": pending, "running": running}
+		// Share the notice with the existing admin poll. No extra database
+		// reads or new timers are needed in an otherwise idle browser.
+		if cleanup := a.lastCleanup.Load(); cleanup != nil {
+			result["cleanup"] = cleanup
+		}
 		// Keep paginated lists live without reloading earlier pages or
 		// downloading task output just to check a status.
 		if watch := r.URL.Query().Get("watch"); watch != "" {

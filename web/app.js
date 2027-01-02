@@ -127,6 +127,8 @@ let toastTimer,
   recordRevision = 0,
   countRequest = 0,
   countRefreshPending = false,
+  checkedPrune = 0,
+  checkingPrune = false,
   watchOffset = 0,
   modalTimer,
   activeTarget = '',
@@ -151,10 +153,14 @@ const kinds = {
   host: '主机管理',
   workspace: 'CloudShell 管理',
   access: '授权与审批',
+  cleanup: '历史清理',
 }
 const kindIcons = {
   task: 'ListChecks', command: 'Terminal', terminal: 'SquareTerminal', ssh: 'Server', inspect: 'Activity',
-  login: 'User', host: 'HardDrive', workspace: 'Cloud', access: 'ShieldCheck',
+  login: 'User', host: 'HardDrive', workspace: 'Cloud', access: 'ShieldCheck', cleanup: 'History',
+}
+function recordKind(v) {
+  return v.kind === 'access' && v.owner === 'system' && v.source === 'AiSSH' ? 'cleanup' : v.kind
 }
 const states = {
   pending: '待审批',
@@ -613,6 +619,8 @@ function logoutUI() {
   returnPosition = null
   page = 'terminal'
   oldCounts = {}
+  checkedPrune = 0
+  checkingPrune = false
   root.className = ''
   loginView(false)
 }
@@ -858,6 +866,51 @@ compactScreen.addEventListener('change', () => {
   syncSidebar()
   fit()
 })
+// Once per actual cleanup, verify cached IDs against the server. Dates alone
+// cannot tell us which rows survived a partial or interrupted sweep. Keep
+// the user's filters, loaded pages, selection and unrelated dialogs intact.
+async function reconcileHistory(pruned) {
+  if (!pruned || pruned <= checkedPrune || checkingPrune) return
+  const login = session
+  checkingPrune = true
+  try {
+    const ids = new Set(records.map((v) => v.id))
+    for (const v of detailReads) ids.add(v.id)
+    for (const id of commandOrigin?.events.keys() || []) ids.add(id)
+    for (const row of all('#command-results [data-event]')) ids.add(Number(row.dataset.event))
+    ids.add(Number($('#cmdview', dialog)?.dataset.recordId))
+    // Invalidate reads started before the cleanup, including "load more".
+    recordRevision++
+    favoriteChecks.clear()
+    $('#command-results')?.dispatchEvent(new Event('prunecheck'))
+    const watch = [...ids].filter((id) => id > 0 && id < pruned)
+    const gone = new Set()
+    for (let pos = 0; pos < watch.length; pos += 200) {
+      const group = watch.slice(pos, pos + 200)
+      const c = await api('counts?' + new URLSearchParams({ watch: JSON.stringify(group) }))
+      if (session !== login || !Array.isArray(c.states)) return
+      const present = new Set(c.states.map((v) => v.id))
+      for (const id of group) if (!present.has(id)) gone.add(id)
+    }
+    if (gone.size) {
+      for (const read of detailReads) if (gone.has(read.id)) read.expired = true
+      for (const id of gone) {
+        commandOrigin?.events.delete(id)
+        commandOrigin?.missing.delete(id)
+      }
+      updateRecords([], gone)
+      $('#command-results')?.dispatchEvent(new CustomEvent('pruned', { detail: gone }))
+      const id = Number($('#cmdview', dialog)?.dataset.recordId)
+      if (gone.has(id)) {
+        modal('记录已清理', `<div class="body"><p id="cmdview" role="status">记录 #${id} 已超过保留期限，无法继续查看。</p></div>
+          <footer>${commandOrigin ? btn('ArrowLeft', commandOrigin.favorites ? '返回收藏' : '返回历史', 'close') : btn('', '关闭', 'close')}</footer>`, 'detail', 'History')
+      }
+    }
+    checkedPrune = pruned
+  } finally {
+    if (login === session) checkingPrune = false
+  }
+}
 async function updateCounts() {
   try {
     const request = ++countRequest
@@ -891,6 +944,11 @@ async function updateCounts() {
     if (oldCounts.pending != null && c.pending > oldCounts.pending && page !== 'tasks')
       toast('有新的 AI 任务等待审批')
     oldCounts = c
+    if (c.cleanup) {
+      if (version === dialogVersion) $('.preferences .retention')?.dispatchEvent(new CustomEvent('cleanup', { detail: c.cleanup }))
+      // A failed check leaves checkedPrune unchanged for the next poll.
+      reconcileHistory(c.cleanup.pruned).catch(() => {})
+    }
     // Update the badge, but don't let a late watch supersede a newer list read.
     if (version !== dialogVersion) return
     if (commands && c.states?.length) {
@@ -2139,19 +2197,20 @@ function renderRows(quiet = false) {
 }
 function recordHTML(v) {
   const jobs = page === 'tasks'
+  const kind = recordKind(v)
   const stamp = date(v.at)
   const duration = jobs && v.updated > v.at && !active(v) && v.state !== 'pending'
     ? ' · ' + seconds(v.updated - v.at) : ''
-  const detail = v.inspection ? '只读巡检 · 主机概览' : v.detail || kinds[v.kind]
+  const detail = v.inspection ? '只读巡检 · 主机概览' : v.detail || kinds[kind]
   const label = v.label || '工作台'
   const split = label.lastIndexOf(' · ')
   const target = split > 0 ? label.slice(0, split) : label
   const address = split > 0 ? label.slice(split + 3) : ''
   return `<button class="row record" data-act="detail" data-id="${v.id}">
       <div class="record-main">
-        ${jobs ? '' : `<span class="record-icon">${i(kindIcons[v.inspection ? 'inspect' : v.kind] || 'FileText', 17)}</span>`}
+        ${jobs ? '' : `<span class="record-icon">${i(kindIcons[v.inspection ? 'inspect' : kind] || 'FileText', 17)}</span>`}
         <div><span class="cmdline">${h(detail)}</span>
-        <small class="record-meta"><code>#${v.id}</code>${jobs ? duration : ' · ' + h(kinds[v.kind])}${v.code != null ? ' · exit ' + v.code : ''}</small></div>
+        <small class="record-meta"><code>#${v.id}</code>${jobs ? duration : ' · ' + h(kinds[kind])}${v.code != null ? ' · exit ' + v.code : ''}</small></div>
       </div>
       <span class="record-context">
         <span class="record-target" title="${h(label)}">${h(target)}${address ? `<small>${h(address)}</small>` : ''}</span>
@@ -2182,6 +2241,7 @@ async function readDetail(id, collection = 'events', expected) {
   detailReads.add(read)
   try {
     const v = await api(collection + '/' + id)
+    if (read.expired) throw Object.assign(Error('记录已超过保留期限，已自动清理。'), { status: 410 })
     if (v?.id !== read.id || (collection === 'tasks' && v.kind !== 'task') || !matchesRecord(v, expected))
       throw Error('记录编号或目标不一致，请刷新后重试。')
     if (read.favorite != null) v.favorite = read.favorite
@@ -2245,6 +2305,7 @@ function canRepeat(v) {
 }
 async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
   const id = v.id
+  const kind = recordKind(v)
   const summary = commandOrigin?.events.get(id)
   if (summary) Object.assign(summary, { state: v.state, updated: v.updated, favorite: v.favorite })
   const outputView = captureCodeView(previousOutput, true) || { top: v.state === 'success' ? 0 : null }
@@ -2271,7 +2332,7 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
     return ''
   }
   modal(
-    (inspection ? '只读巡检' : kinds[v.kind]) + '  #' + v.id,
+    (inspection ? '只读巡检' : kinds[kind]) + '  #' + v.id,
     `<div class="body">
  ${detailLine(v)}
  ${dl([['目标', v.label || v.target || '工作台', page !== 'history' && v.target], ['发起方', v.actor + ' · ' + v.source], ...(v.owner && v.owner !== 'admin' && v.owner !== 'system' ? [['令牌 ID', v.owner]] : []), ['来源 IP', v.ip || '—'], ...(v.timeout ? [['执行超时', v.timeout + ' 秒']] : []), ...(v.code != null ? [['退出码', v.code]] : [])])}
@@ -2291,9 +2352,10 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
  ${v.parent ? btn('ArrowUpRight', '关联记录 #' + v.parent, 'detail', v.parent) : ''}
  ${errorBox}</div><footer>${commandOrigin ? btn('ArrowLeft', commandOrigin.favorites ? '返回收藏' : '返回历史', 'close') : btn('', '关闭', 'close')}${action()}</footer>`,
     term ? 'large' : 'detail',
-    kindIcons[inspection ? 'inspect' : v.kind],
+    kindIcons[inspection ? 'inspect' : kind],
   )
   const cmd = $('#cmdview', dialog)
+  cmd.dataset.recordId = id
   if (command) {
     cmd.dataset.kind = v.kind
     cmd.dataset.target = v.target
@@ -2316,7 +2378,9 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
       return
     }
     const anchor = $('#player, [data-act=detail], .error', dialog)
-    anchor.insertAdjacentHTML('beforebegin', info(h(message), v.kind === 'inspect' && state === 'success' ? 'Clock3' : 'TriangleAlert'))
+    const icon = state === 'success' && v.kind === 'access' ? 'Check'
+      : state === 'success' && v.kind === 'inspect' ? 'Clock3' : 'TriangleAlert'
+    anchor.insertAdjacentHTML('beforebegin', info(h(message), icon))
   }
   showMessage(v)
   const output = $('#output', dialog)
@@ -2333,7 +2397,7 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
     renderOutput(v, outputView)
     dialog.scrollTop = dialogTop
   }
-  if ((term || probe || v.kind === 'command') && active(v)) {
+  if ((term || probe || v.kind === 'command' || v.kind === 'access') && active(v)) {
     // Opening a related recording advances dialogVersion even on failure.
     // This record keeps its watcher until its actual view is replaced.
     cmd.dataset.watch = id
@@ -2424,9 +2488,9 @@ function advancesRecord(row, v) {
   const from = liveStates.indexOf(row.state), to = liveStates.indexOf(v.state)
   return from >= 0 && (to < 0 || to > from)
 }
-function updateRecords(changes) {
+function updateRecords(changes, removed) {
   const rows = $('#rows')
-  if (!rows || !changes.length) return
+  if (!rows || (!changes.length && !removed?.size)) return
   recordRevision++
   const byID = new Map(changes.map((v) => [v.id, v]))
   const state = $('#state').value
@@ -2436,9 +2500,9 @@ function updateRecords(changes) {
   for (const [index, row] of records.entries()) {
     const v = byID.get(row.id)
     const update = v && advancesRecord(row, v)
-    const keep = !update || ((!state || v.state === state) && !(favorites && v.state === 'rejected'))
+    const keep = !removed?.has(row.id) && (!update || ((!state || v.state === state) && !(favorites && v.state === 'rejected')))
     // A removed record may pass its day heading on to its successor.
-    if (update || (page === 'history' && next.at(-1) !== records[index - 1]))
+    if (!keep || update || (page === 'history' && next.at(-1) !== records[index - 1]))
       changed.push([rows.children[index], keep ? row : null, next.at(-1)])
     if (!keep) continue
     if (update) Object.assign(row, { state: v.state, updated: v.updated, code: v.code })

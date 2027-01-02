@@ -105,7 +105,20 @@ func readHistoryPolicy(ctx context.Context, db historyReader) (historyPolicy, er
 type historySchedule struct {
 	historyPolicy
 	Choices []historyPeriod `json:"choices"`
+	Cleanup *historyCleanup `json:"cleanup,omitempty"`
 	current historyPeriod
+}
+
+// Only the most recent pass is needed in memory. Pruned is the ID of the
+// last cleanup that actually removed records, retained across empty passes.
+// The administrator's browser uses it to recheck cached IDs, not to guess
+// which rows expired by comparing dates on the client.
+type historyCleanup struct {
+	Revision string `json:"revision"`
+	Pruned   int64  `json:"pruned,omitempty"`
+	Records  int    `json:"records,omitempty"`
+	Archives int    `json:"archives,omitempty"`
+	Failed   bool   `json:"failed,omitempty"`
 }
 
 func loadHistorySchedule(ctx context.Context, db historyReader, at time.Time) (historySchedule, error) {
@@ -118,7 +131,7 @@ func loadHistorySchedule(ctx context.Context, db historyReader, at time.Time) (h
 	if !ok {
 		return historySchedule{}, errors.New("无法识别历史保留期限，已暂停自动清理")
 	}
-	return historySchedule{p, choices, current}, nil
+	return historySchedule{historyPolicy: p, Choices: choices, current: current}, nil
 }
 
 func (a *App) historySettings(w http.ResponseWriter, r *http.Request, u Actor) error {
@@ -127,6 +140,9 @@ func (a *App) historySettings(w http.ResponseWriter, r *http.Request, u Actor) e
 		view, err := loadHistorySchedule(ctx, a.db.history, time.Now())
 		if err != nil {
 			return err
+		}
+		if last := a.lastCleanup.Load(); last != nil && last.Revision == view.Revision {
+			view.Cleanup = last
 		}
 		return reply(w, view)
 	}
@@ -176,13 +192,13 @@ func (a *App) historySettings(w http.ResponseWriter, r *http.Request, u Actor) e
 	if err = tx.Commit(); err != nil {
 		return err
 	}
-	unlock()
 	if changed {
 		select {
 		case a.historyWake <- struct{}{}:
 		default:
 		}
 	}
+	unlock()
 	return reply(w, view)
 }
 
@@ -203,13 +219,26 @@ func checkHistoryPolicy(ctx context.Context, db historyReader, p historyPolicy) 
 
 const historyBatchSize = 256
 
+// Match system cleanup events without changing the existing audit format
+// or matching the text of a command, a grant name or an export.
+const cleanupEventSQL = "kind='access' AND owner='system' AND source='AiSSH'"
+
 type historySweep struct {
-	policy historyPolicy
-	cutoff time.Time
-	lastID int64
+	policy   historyPolicy
+	cutoff   time.Time
+	lastID   int64
+	auditID  int64
+	records  int
+	archives int
 }
 
-func (a *App) trimHistory(ctx context.Context, pass historySweep, first bool) (int, error) {
+func (pass *historySweep) startAudit(db eventWriter) (int64, error) {
+	actor := Actor{ID: "system", Name: "系统", Source: "AiSSH"}
+	detail := "按保留期限清理 " + pass.cutoff.Format(time.DateOnly) + " 之前已结束的操作记录和审计归档"
+	return insertEvent(db, actor, "access", Host{}, detail, "running", 0)
+}
+
+func (a *App) trimHistory(ctx context.Context, pass *historySweep) (int, error) {
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -253,13 +282,12 @@ func (a *App) trimHistory(ctx context.Context, pass historySweep, first bool) (i
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	if first {
+	id := pass.auditID
+	if id == 0 {
 		// events uses INTEGER PRIMARY KEY, including in existing installations.
 		// Allocate an audit event BEFORE deleting any old IDs, so even an empty
 		// history cannot cause a stale task/approval link to resolve to a new ID.
-		actor := Actor{ID: "system", Name: "系统", Source: "AiSSH"}
-		detail := "按保留期限自动清理 " + pass.cutoff.Format(time.DateOnly) + " 之前已结束的历史记录"
-		if _, err = insertEvent(tx, actor, "access", Host{}, detail, "success", 0); err != nil {
+		if id, err = pass.startAudit(tx); err != nil {
 			return 0, err
 		}
 	}
@@ -278,7 +306,13 @@ func (a *App) trimHistory(ctx context.Context, pass historySweep, first bool) (i
 			return 0, err
 		}
 	}
-	return len(ids), tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	// A rolled-back ID may be reused. Never finish it or count uncommitted rows.
+	pass.auditID = id
+	pass.records += len(ids)
+	return len(ids), nil
 }
 
 func expiredAuditFile(name, day string) bool {
@@ -295,7 +329,7 @@ func expiredAuditFile(name, day string) bool {
 	return err == nil
 }
 
-func (a *App) trimAuditFiles(ctx context.Context, dir string, p historyPolicy, cutoff time.Time) error {
+func (a *App) trimAuditFiles(ctx context.Context, dir string, pass *historySweep) error {
 	// A writer may still hold a batch it read before the SQL deletions.
 	// Drain that append first. Old transitions of a still-active session must
 	// not recreate an expired daily file on the next successful flush.
@@ -303,18 +337,17 @@ func (a *App) trimAuditFiles(ctx context.Context, dir string, p historyPolicy, c
 	defer a.auditMu.Unlock()
 	a.historyMu.Lock()
 	defer a.historyMu.Unlock()
-	if err := checkHistoryPolicy(ctx, a.db, p); err != nil {
+	if err := checkHistoryPolicy(ctx, a.db, pass.policy); err != nil {
 		return err
 	}
-	if _, err := a.db.ExecContext(ctx, "DELETE FROM audit_pending WHERE ts<?", cutoff.UnixMilli()); err != nil {
+	if _, err := a.db.ExecContext(ctx, "DELETE FROM audit_pending WHERE ts<?", pass.cutoff.UnixMilli()); err != nil {
 		return err
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
-	day := cutoff.Format(time.DateOnly)
-	removed := false
+	day := pass.cutoff.Format(time.DateOnly)
 	var first error
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
@@ -323,21 +356,64 @@ func (a *App) trimAuditFiles(ctx context.Context, dir string, p historyPolicy, c
 		if !expiredAuditFile(entry.Name(), day) || !entry.Type().IsRegular() {
 			continue
 		}
+		if pass.auditID == 0 {
+			// A retry after a file error may have no SQLite rows left.
+			if pass.auditID, err = pass.startAudit(a.db); err != nil {
+				return err
+			}
+		}
 		err = os.Remove(filepath.Join(dir, entry.Name()))
 		if err == nil {
-			removed = true
+			pass.archives++
 		} else if !errors.Is(err, os.ErrNotExist) && first == nil {
 			first = err
 		}
 	}
-	if removed {
+	if pass.archives > 0 {
 		return errors.Join(first, syncDir(dir))
 	}
 	return first
 }
 
-func (a *App) cleanHistory(ctx context.Context, dir string, now time.Time) error {
+func (a *App) finishHistory(pass *historySweep, cause error) error {
+	state := "success"
+	message := fmt.Sprintf("已清理 %d 条操作记录和 %d 份审计归档", pass.records, pass.archives)
+	switch {
+	case errors.Is(cause, errHistoryChanged):
+		state, message = "canceled", message+"，保留期限已更改"
+	case errors.Is(cause, context.Canceled):
+		state, message = "interrupted", message+"，服务已停止"
+	case cause != nil:
+		state, message = "failed", message+"，清理未完成，将自动重试"
+	}
+	if pass.auditID != 0 {
+		if err := a.finish(pass.auditID, state, message, nil, nil); err != nil {
+			cause = errors.Join(cause, err)
+		}
+	}
+	result := &historyCleanup{
+		Revision: pass.policy.Revision, Records: pass.records, Archives: pass.archives,
+		Failed: cause != nil && state != "canceled" && state != "interrupted",
+	}
+	if pass.records > 0 {
+		result.Pruned = pass.auditID
+	} else if last := a.lastCleanup.Load(); last != nil {
+		result.Pruned = last.Pruned
+	}
+	a.lastCleanup.Store(result)
+	return cause
+}
+
+func (a *App) cleanHistory(ctx context.Context, dir string, now time.Time) (err error) {
+	// Consume only notifications covered by this snapshot. A change that
+	// arrives later must still wake the worker, even between SQL batches.
+	a.historyMu.Lock()
+	select {
+	case <-a.historyWake:
+	default:
+	}
 	view, err := loadHistorySchedule(ctx, a.db.history, now)
+	a.historyMu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -348,11 +424,12 @@ func (a *App) cleanHistory(ctx context.Context, dir string, now time.Time) error
 	cutoff := historyMidnight(day, now.Location())
 	// Bound the pass to the original events, even across a clock change.
 	pass := historySweep{policy: view.historyPolicy, cutoff: cutoff}
+	defer func() { err = a.finishHistory(&pass, err) }()
 	if err := a.db.history.QueryRowContext(ctx, "SELECT coalesce(max(id),0) FROM events").Scan(&pass.lastID); err != nil {
 		return err
 	}
-	for first := true; ; first = false {
-		n, err := a.trimHistory(ctx, pass, first)
+	for {
+		n, err := a.trimHistory(ctx, &pass)
 		if err != nil {
 			return err
 		}
@@ -360,7 +437,7 @@ func (a *App) cleanHistory(ctx context.Context, dir string, now time.Time) error
 			break
 		}
 	}
-	return a.trimAuditFiles(ctx, dir, pass.policy, cutoff)
+	return a.trimAuditFiles(ctx, dir, &pass)
 }
 
 // One worker per service process. Recompute after every local midnight,

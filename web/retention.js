@@ -1,4 +1,4 @@
-import { $, api, i, options } from './app.js'
+import { $, api, h, i, options } from './app.js'
 
 // The period, revision and cutoff must all come from the same server snapshot.
 // The administrator's browser may be in a different time zone.
@@ -17,27 +17,49 @@ export function mountRetention(root) {
   const cancel = $('#retention-cancel', root)
   const apply = $('#retention-apply', root)
   const path = 'settings/history'
-  let saved
+  let saved, awaitingCleanup = false, lastNotice
 
-  function message(text, level = '') {
+  function message(text, level = '', title = '') {
+    if (!title && status.className === level && status.textContent === text) return
     status.className = level
-    status.replaceChildren()
-    if (level) status.innerHTML = i(level === 'saved' ? 'Check' : 'TriangleAlert', 15)
-    status.append(text)
+    const icon = level ? i(level === 'saved' ? 'Check' : 'TriangleAlert', 15) : ''
+    status.innerHTML = icon + (title ? `<div><strong>${h(title)}</strong>${h(text)}</div>` : h(text))
+  }
+  function progress(result) {
+    if (!result || result.revision !== saved.revision || !actions.hidden) return
+    const records = result.records || 0, archives = result.archives || 0
+    const removed = [records && `${records} 条记录`, archives && `${archives} 份审计归档`].filter(Boolean).join('和 ')
+    if (result.failed) {
+      const partial = removed ? `，本次已清理 ${removed}` : ''
+      message(`自动清理未完成${partial}。系统将在 1 分钟后重试。`, 'warning')
+      awaitingCleanup = true
+    } else if (awaitingCleanup) {
+      const retry = saved.cleanup?.failed
+      if (removed) message(`${retry ? '自动重试完成，本次' : ''}已清理 ${removed}。`, 'saved')
+      else message(retry ? '自动重试完成，已无过期记录。' : '保留期限已生效，暂无过期记录。', 'saved')
+      awaitingCleanup = false
+    }
+    saved.cleanup = result
   }
   function show(data, text = '', level = '') {
-    if (!data.revision || !data.choices.some((item) => item.value === data.period)) throw Error()
+    if (!data.revision || !data.choices.some((item) => item.value === data.period) ||
+        !data.choices.every((item) => item.label && /^\d{4}-\d{2}-\d{2}$/.test(item.before))) throw Error()
     saved = data
     select.innerHTML = options(Object.fromEntries(data.choices.map(({ value, label }) => [value, label])), data.period)
     select.disabled = false
     actions.hidden = true
     message(text, level)
+    progress(data.cleanup)
   }
-  async function read(reason = '') {
-    select.disabled = apply.disabled = true
+  async function read(reason = '', requested) {
+    select.disabled = apply.disabled = cancel.disabled = true
+    awaitingCleanup = false
     try {
       const data = await api(path)
-      if (root.isConnected) show(data, reason, reason ? 'warning' : '')
+      if (!root.isConnected) return
+      if (requested && data.period === requested.period && data.revision !== requested.revision) {
+        show(data, '已重新读取当前设置，保留期限与选择一致。', 'saved')
+      } else show(data, reason, reason ? 'warning' : '')
     } catch {
       if (!root.isConnected) return
       saved = null
@@ -49,15 +71,26 @@ export function mountRetention(root) {
       apply.textContent = '重新读取'
     }
   }
+  root.addEventListener('cleanup', ({ detail }) => {
+    if (!saved || select.disabled) return
+    if (detail.revision === saved.revision) return progress(detail)
+    // A delayed poll can describe the previous revision right after a save.
+    // Invalidate a stale confirmation, then use only a fresh settings read.
+    if (lastNotice === detail.revision) return
+    lastNotice = detail.revision
+    actions.hidden = true
+    read('保留期限已变更，已重新读取当前设置。')
+  })
   const choice = (value) => saved.choices.find((item) => item.value === value)
   const shorter = () => choice(select.value).before > choice(saved.period).before
   select.onchange = () => {
     message('')
     actions.hidden = select.value === saved.period
-    if (actions.hidden) return
+    if (actions.hidden) return progress(saved.cleanup)
     const deleting = shorter()
     const day = choice(select.value).before
-    if (deleting) message(`将永久删除 ${day} 之前已结束的操作记录及同期审计归档。未完成的任务不受影响。`, 'warning')
+    if (deleting) message(`将永久删除 ${day} 之前已结束的记录及同期审计归档。未完成的任务不受影响。`,
+      'warning', `从 ${choice(saved.period).label} 缩短至 ${choice(select.value).label}`)
     else message('延长保留期限不会恢复已清理的记录。')
     apply.className = deleting ? 'btn danger' : 'btn primary'
     apply.textContent = deleting ? '确认缩短' : '保存'
@@ -76,12 +109,16 @@ export function mountRetention(root) {
     apply.textContent = '保存中…'
     try {
       const data = await api(path, body, 'PUT')
-      if (root.isConnected) show(data, '保留期限已更新。', 'saved')
+      if (root.isConnected) {
+        lastNotice = saved.revision
+        awaitingCleanup = true
+        show(data, '保留期限已更新。', 'saved')
+      }
     } catch (error) {
       // A lost reply can follow a successful write. Only reread, never replay.
-      if (root.isConnected) await read(error.status === 409
-        ? '保留期限或清理日期已变化，请重新选择。'
-        : '未收到保存确认，已重新读取当前设置。')
+      if (!root.isConnected) return
+      if (error.status === 409) await read('保留期限或清理日期已变化，请重新选择。')
+      else await read('未收到保存确认，已重新读取当前设置。', body)
     }
   }
   read()

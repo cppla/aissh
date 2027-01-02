@@ -129,10 +129,11 @@ dialog footer {
 .preferences :is(.type-setting, .retention) .field { flex-direction: row; align-items: center; justify-content: space-between; }
 .preferences select { width: 96px; min-height: 34px; font-size: 13px; padding-block: 5px; }
 .retention { min-width: 0; }
-#retention-help, #retention-status { font-size: 12px; line-height: 1.65; color: var(--muted); }
+#retention-help, #retention-status { font-size: 12px; line-height: 1.65; color: var(--muted); text-wrap: pretty; }
 #retention-help { margin-top: 6px; }
 #retention-status:not(:empty) { display: flex; align-items: flex-start; gap: 7px; margin-top: 8px; }
 #retention-status .icon { margin-top: 2px; }
+#retention-status strong { display: block; font-size: 13px; font-weight: 600; margin-bottom: 2px; }
 #retention-status.warning { color: var(--warn); background: var(--warn-bg); padding: 9px 11px; border-radius: 9px; }
 #retention-status.saved { color: var(--success); }
 .retention-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }

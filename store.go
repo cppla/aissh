@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -144,7 +145,8 @@ type App struct {
 	inspections inspectionPool
 
 	historyWake chan struct{}
-	historyMu   sync.Mutex // Serialize policy changes with archive removal.
+	lastCleanup atomic.Pointer[historyCleanup]
+	historyMu   sync.Mutex // Serialize policy changes with snapshots and archive removal.
 	auditMu     sync.Mutex // Finish any in-flight file append before unlinking a day.
 
 	finishMu     sync.Mutex
@@ -366,9 +368,10 @@ func newAppWithAdmin(dir, origin string, preset *initialAdmin) (app *App, err er
 	}
 	// A crash may have happened after dispatch. Never replay a command on startup.
 	_, err = db.Exec(`UPDATE events SET state='interrupted',secret=NULL,updated=?,
-		msg=CASE kind
-			WHEN 'access' THEN '服务已重启，请检查导出文件是否完整，必要时重新导出'
-			WHEN 'workspace' THEN '服务已重启，请核实工作空间当前状态'
+		msg=CASE
+			WHEN `+cleanupEventSQL+` THEN '服务已重启，将按当前保留期限重新检查过期记录'
+			WHEN kind='access' THEN '服务已重启，请检查导出文件是否完整，必要时重新导出'
+			WHEN kind='workspace' THEN '服务已重启，请核实工作空间当前状态'
 			ELSE '服务已重启，请核实远端执行状态'
 		END WHERE state IN ('running','queued','canceling')`, now())
 	if err != nil {
@@ -747,6 +750,8 @@ func (f eventFilter) query(ctx context.Context, db *sql.DB, u Actor, before int6
 	}
 	if f.kind == "commands" {
 		query += " AND kind IN ('task','command') AND NOT " + inspectionTaskSQL
+	} else if f.kind == "cleanup" {
+		query += " AND " + cleanupEventSQL
 	} else if f.kind != "" {
 		add("kind=?", f.kind)
 	}

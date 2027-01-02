@@ -297,15 +297,23 @@ func TestHistoryExtensionStopsOlderSweep(t *testing.T) {
 	must(t, err)
 	pass := historySweep{policy: original.historyPolicy, cutoff: now.AddDate(-5, 0, 0)}
 	must(t, s.db.QueryRow("SELECT max(id) FROM events").Scan(&pass.lastID))
-	if n, err := s.trimHistory(ctx, pass, true); n != historyBatchSize || err != nil {
+	if n, err := s.trimHistory(ctx, &pass); n != historyBatchSize || err != nil {
 		t.Fatalf("first batch %d: %v", n, err)
 	}
+	assertCleanup(t, s, pass.auditID, "running", "")
 	s.call("PUT", historyURL, object{"period": "10y", "revision": original.Revision}, "", 200)
-	if _, err = s.trimHistory(ctx, pass, false); !errors.Is(err, errHistoryChanged) {
+	if _, err = s.trimHistory(ctx, &pass); !errors.Is(err, errHistoryChanged) {
 		t.Fatalf("old sweep continued: %v", err)
 	}
-	if err = s.trimAuditFiles(ctx, dir, pass.policy, pass.cutoff); !errors.Is(err, errHistoryChanged) {
+	if err = s.trimAuditFiles(ctx, dir, &pass); !errors.Is(err, errHistoryChanged) {
 		t.Fatalf("old archive pass continued: %v", err)
+	}
+	if !errors.Is(s.finishHistory(&pass, err), errHistoryChanged) {
+		t.Fatal("cleanup lost the policy change")
+	}
+	assertCleanup(t, s, pass.auditID, "canceled", "256 条操作记录")
+	if readHistorySettings(t, s).Cleanup != nil {
+		t.Fatal("old cleanup appeared under the new policy")
 	}
 	must(t, s.cleanHistory(ctx, dir, now))
 	var left int
@@ -315,6 +323,116 @@ func TestHistoryExtensionStopsOlderSweep(t *testing.T) {
 	}
 	_, err = os.Stat(file)
 	must(t, err)
+}
+
+func assertCleanup(t *testing.T, s *testApp, id int64, state, substring string) {
+	t.Helper()
+	var got, msg string
+	must(t, s.db.QueryRow("SELECT state,msg FROM events WHERE id=? AND owner='system' AND kind='access'", id).Scan(&got, &msg))
+	if got != state || !strings.Contains(msg, substring) {
+		t.Fatalf("cleanup #%d: %s %q, want %s containing %q", id, got, msg, state, substring)
+	}
+}
+
+func TestHistoryInterruptedCleanupOnRestart(t *testing.T) {
+	dir := t.TempDir()
+	s := testAdminServer(t, dir, nil)
+	pass := historySweep{cutoff: time.Now().AddDate(-5, 0, 0)}
+	id, err := pass.startAudit(s.db)
+	must(t, err)
+	export, err := s.event(Actor{ID: "admin", Source: "Web"}, "access", Host{}, "导出审计记录", "running", 0)
+	must(t, err)
+	must(t, s.db.Close())
+	s = testAdminServer(t, dir, nil)
+	assertCleanup(t, s, id, "interrupted", "按当前保留期限")
+	var state, msg string
+	must(t, s.db.QueryRow("SELECT state,msg FROM events WHERE id=?", export).Scan(&state, &msg))
+	if state != "interrupted" || !strings.Contains(msg, "重新导出") {
+		t.Fatalf("unrelated export advice changed: %s %q", state, msg)
+	}
+}
+
+func TestHistoryCleanupAuditFilter(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	// Neither a command nor an administrator action with the same text
+	// should appear in the system cleanup filter or its export.
+	pass := historySweep{cutoff: time.Now().AddDate(-5, 0, 0)}
+	id, err := pass.startAudit(s.db)
+	must(t, err)
+	must(t, s.finish(id, "failed", "将自动重试", nil, nil))
+	var text string
+	must(t, s.db.QueryRow("SELECT detail FROM events WHERE id=?", id).Scan(&text))
+	must(t, s.record(Actor{ID: "admin", Source: "Web"}, "access", Host{}, text, "failed", 0))
+	must(t, s.record(Actor{ID: "admin", Source: "Web"}, "command", Host{}, text, "failed", 0))
+	var list []Event
+	must(t, json.Unmarshal(s.call("GET", "events?kind=cleanup", nil, "", 200), &list))
+	if len(list) != 1 || list[0].ID != id || list[0].Kind != "access" {
+		t.Fatalf("cleanup filter: %+v", list)
+	}
+	var exported Event
+	must(t, json.Unmarshal(s.call("GET", "export?kind=cleanup&state=failed", nil, "", 200), &exported))
+	if exported.ID != id || exported.Owner != "system" || exported.Kind != list[0].Kind {
+		t.Fatalf("cleanup export: %+v", exported)
+	}
+}
+
+func TestHistoryPartialFailureAndArchiveRetry(t *testing.T) {
+	s := testServer(t)
+	s.setup()
+	ctx, now, dir := t.Context(), time.Now(), t.TempDir()
+	old := now.AddDate(-6, 0, 0)
+	archive := filepath.Join(dir, "audit-"+old.Format(time.DateOnly)+".jsonl")
+	must(t, os.WriteFile(archive, nil, 0600))
+	_, err := s.db.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<=?)
+		INSERT INTO events(at,updated,kind,actor,owner,source,ip,target,label,detail,state)
+		SELECT i,i,'command','admin','admin','Web','','id','demo','ls','success' FROM n`, historyBatchSize)
+	must(t, err)
+	_, err = s.db.Exec("CREATE TRIGGER block_tail BEFORE DELETE ON events WHEN OLD.updated=257 BEGIN SELECT RAISE(ABORT,'offline'); END")
+	must(t, err)
+	if err = s.cleanHistory(ctx, dir, now); err == nil {
+		t.Fatal("second batch must fail")
+	}
+	first := readHistorySettings(t, s).Cleanup
+	if first == nil || !first.Failed || first.Records != historyBatchSize || first.Archives != 0 {
+		t.Fatalf("partial cleanup reported %+v", first)
+	}
+	assertCleanup(t, s, first.Pruned, "failed", "256 条操作记录")
+	_, err = os.Stat(archive)
+	must(t, err)
+
+	// The last row can commit but a bad log directory must still fail the pass.
+	_, err = s.db.Exec("DROP TRIGGER block_tail")
+	must(t, err)
+	if err = s.cleanHistory(ctx, archive, now); err == nil {
+		t.Fatal("file used as archive directory")
+	}
+	second := readHistorySettings(t, s).Cleanup
+	if second == nil || !second.Failed || second.Pruned <= first.Pruned || second.Records != 1 {
+		t.Fatalf("archive failure reported %+v", second)
+	}
+	assertCleanup(t, s, second.Pruned, "failed", "1 条操作记录")
+	must(t, s.cleanHistory(ctx, dir, now))
+	var counts struct {
+		Cleanup historyCleanup `json:"cleanup"`
+	}
+	must(t, json.Unmarshal(s.call("GET", "counts", nil, "", 200), &counts))
+	if c := counts.Cleanup; c.Failed || c.Archives != 1 || c.Records != 0 || c.Pruned != second.Pruned {
+		t.Fatalf("archive-only retry lost the change notice: %+v", c)
+	}
+	var last int64
+	must(t, s.db.QueryRow("SELECT max(id) FROM events WHERE owner='system'").Scan(&last))
+	if last <= second.Pruned {
+		t.Fatal("missing archive-only audit event")
+	}
+	assertCleanup(t, s, last, "success", "1 份审计归档")
+	if _, err = os.Stat(archive); !os.IsNotExist(err) {
+		t.Fatal("old archive survived retry")
+	}
+	must(t, s.cleanHistory(ctx, dir, now))
+	if current := readHistorySettings(t, s).Cleanup; current.Pruned != second.Pruned || current.Archives != 0 || current.Records != 0 {
+		t.Fatalf("a no-op changed the deletion notice: %+v", current)
+	}
 }
 
 func TestHistoryMidnightAndRetry(t *testing.T) {
@@ -330,6 +448,10 @@ func TestHistoryMidnightAndRetry(t *testing.T) {
 		must(t, err)
 		path := filepath.Join(dir, "audit-"+day.Format(time.DateOnly)+".jsonl")
 		must(t, os.WriteFile(path, nil, 0600))
+		// A settings wakeup already queued at startup must not cause a
+		// redundant pass to replace the real deletion count with zero.
+		seedHistory(t, s, "command", "success", start-1, start-1)
+		s.historyWake <- struct{}{}
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan struct{})
 		go func() {
@@ -348,6 +470,9 @@ func TestHistoryMidnightAndRetry(t *testing.T) {
 			}
 		}
 		check(true)
+		if first := s.lastCleanup.Load(); first == nil || first.Records != 1 {
+			t.Fatalf("startup cleanup count lost: %+v", first)
+		}
 		time.Sleep(time.Until(next) - time.Millisecond)
 		check(true)
 		_, err = s.db.Exec("CREATE TRIGGER transient BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'offline'); END")
