@@ -960,6 +960,7 @@ test('a large phone badge keeps task and audit navigation distinct', async (t) =
 // All suites share the local test server. Each login opens a fresh browser context.
 require('./browser-workspaces.cjs')({ login, url })
 require('./browser-history.cjs')({ login, signIn, targetFixture, url, id })
+require('./browser-retention.cjs')({ login })
 require('./browser-grants.cjs')({ login })
 require('./browser-inspection-grants.cjs')({ targetFixture })
 require('./browser-guide.cjs')({ login, url })

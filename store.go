@@ -67,6 +67,8 @@ CREATE INDEX IF NOT EXISTS by_kind ON events(kind,id);
 CREATE INDEX IF NOT EXISTS by_target ON events(target);
 CREATE INDEX IF NOT EXISTS by_owner ON events(owner,kind,id);
 CREATE INDEX IF NOT EXISTS task_state ON events(kind,state,id);
+CREATE INDEX IF NOT EXISTS history_expiry ON events(updated) WHERE ` + finishedHistory + `;
+CREATE INDEX IF NOT EXISTS workspace_event ON workspace_requests(event_id);
 CREATE TABLE IF NOT EXISTS frames (
  id INTEGER PRIMARY KEY, session INTEGER NOT NULL, ms INTEGER NOT NULL, data BLOB NOT NULL
 );
@@ -140,6 +142,10 @@ type App struct {
 	workers     chan struct{}
 	jobs        sync.WaitGroup
 	inspections inspectionPool
+
+	historyWake chan struct{}
+	historyMu   sync.Mutex // Serialize policy changes with archive removal.
+	auditMu     sync.Mutex // Finish any in-flight file append before unlinking a day.
 
 	finishMu     sync.Mutex
 	pendingEnds  map[int64]eventEnd
@@ -326,6 +332,7 @@ func newAppWithAdmin(dir, origin string, preset *initialAdmin) (app *App, err er
 	}()
 	a := &App{db: db, vault: vault, dir: dir, origin: origin, sessions: make(map[string]*session), failures: make(map[string][]time.Time), running: make(map[int64]*taskWorker), workers: make(chan struct{}, 8)}
 	a.channels = channelsDir
+	a.historyWake = make(chan struct{}, 1)
 	var checked bool
 	if !fresh {
 		if checked, err = a.checkExistingStore(file); err != nil {

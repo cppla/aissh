@@ -126,8 +126,17 @@ dialog footer {
 .account small { display: block; margin-top: 1px; }
 .preferences [data-act='logout'] { color: var(--muted); }
 .preferences [data-act='logout']:hover { color: var(--danger); border-color: var(--danger); }
-.type-setting .field { flex-direction: row; align-items: center; justify-content: space-between; }
-.type-setting select { width: 96px; min-height: 34px; font-size: 13px; padding-block: 5px; }
+.preferences :is(.type-setting, .retention) .field { flex-direction: row; align-items: center; justify-content: space-between; }
+.preferences select { width: 96px; min-height: 34px; font-size: 13px; padding-block: 5px; }
+.retention { min-width: 0; }
+#retention-help, #retention-status { font-size: 12px; line-height: 1.65; color: var(--muted); }
+#retention-help { margin-top: 6px; }
+#retention-status:not(:empty) { display: flex; align-items: flex-start; gap: 7px; margin-top: 8px; }
+#retention-status .icon { margin-top: 2px; }
+#retention-status.warning { color: var(--warn); background: var(--warn-bg); padding: 9px 11px; border-radius: 9px; }
+#retention-status.saved { color: var(--success); }
+.retention-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+.retention-actions .btn { height: 34px; padding-inline: 13px; }
 .type-sample {
   margin-top: 8px;
   height: 54px;
@@ -990,10 +999,10 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 @media (min-width: 550px) and (max-height: 520px) {
   dialog.compact:has(.preferences) { width: 580px; }
   .preferences { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); column-gap: 24px; }
-  .preferences .account, .preferences [data-act='logout'] { grid-column: 1 / -1; }
+  .preferences .account, .preferences .retention, .preferences [data-act='logout'] { grid-column: 1 / -1; }
   .preferences .account { padding-bottom: 11px; }
   .preferences .type-setting { grid-area: 2 / 2 / 4 / 3; }
-  .preferences .shortcuts { border: 0; padding: 0; gap: 6px; }
+  .preferences .shortcuts { grid-area: 3 / 1; border: 0; padding: 0; gap: 6px; }
 }
 @media (max-height: 520px) {
   dialog { --dialog-inset: 8px; scroll-padding-block: 10px; }

@@ -7,6 +7,7 @@ import { captureCodeView, showCode } from './highlight.js'
 import { outputMode } from './syntax.js'
 import { logo } from './brand.js'
 import { mountGuide } from './guide.js'
+import { mountRetention } from './retention.js'
 import icons from './vendor/icons.js'
 import {
   openTerminal,
@@ -1583,7 +1584,7 @@ async function spaceAction(id, op) {
     return
   }
   const note = remove
-    ? '将永久删除空间和所有工作文件，撤销该空间的 AI 授权。此操作无法撤销。操作历史会保留，可在「审计」搜索原空间名，从记录详情进入。'
+    ? '将永久删除空间和所有工作文件，撤销该空间的 AI 授权。此操作无法撤销。保留期内仍可在「审计」中搜索原空间名，查看操作历史。'
     : op === 'rebuild'
       ? '将重置运行环境。工作目录中的文件、空间 ID 和 AI 授权会保留。'
       : '工作目录会保留。' + (x.workspace.expires ? '临时空间的到期时间不变。' : '')
@@ -1749,7 +1750,7 @@ function removeHost(id, button) {
   const scroll = dialog.scrollTop
   confirmAction(
     '删除主机',
-    '确定移除「' + name + '」、备注、保存的凭据和该主机的 AI 授权吗？只授权此主机的令牌将失效。操作历史和命令收藏会保留。',
+    '确定移除「' + name + '」、备注、保存的凭据和该主机的 AI 授权吗？只授权此主机的令牌将失效。操作历史和命令收藏将保留至到期。',
     '删除',
     async () => {
       current()
@@ -2977,12 +2978,14 @@ function settings() {
    ${field('终端字号', `<select id="size">${options(Object.fromEntries([12, 13, 14, 15, 16, 18, 20].map((x) => [x, x + ' px'])), String(fontSize))}</select>`)}
    <div class="type-sample" aria-label="终端字号预览"><code></code><i aria-hidden="true"></i></div>
  </div>
+ <div class="retention"></div>
  <div class="shortcuts"><span>${i('Search', 15)}快速连接</span><kbd>${jumpKey}</kbd><span>${i('Minimize', 15)}离开专注模式</span><kbd>Esc</kbd></div>
  ${btn('LogOut', '退出登录', 'logout')}</div>`,
     'compact',
     'Settings',
   )
   const sample = $('.type-sample', dialog)
+  mountRetention($('.retention', dialog))
   showCode($('code', sample), 'ops@web:~$ ls -l', '')
   sample.style.fontSize = fontSize + 'px'
   $('#size').onchange = (e) => {

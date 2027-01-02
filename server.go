@@ -121,6 +121,8 @@ func (a *App) router() http.Handler {
 	authenticated := func(path string, fn endpoint) { m.HandleFunc(path, a.wrap(false, fn)) }
 	admin("POST /api/logout", a.signOut)
 	admin("POST /api/password", a.changePassword)
+	admin("GET /api/settings/history", a.historySettings)
+	admin("PUT /api/settings/history", a.historySettings)
 	admin("GET /api/tokens", a.tokens)
 	admin("POST /api/tokens", a.tokens)
 	admin("DELETE /api/tokens/{id}", a.tokens)
@@ -470,6 +472,7 @@ func serve(dir string) error {
 		a.manager = localManager{socketClient(path)}
 	}
 	a.jobs.Go(func() { a.maintain(ctx) })
+	a.jobs.Go(func() { a.maintainHistory(ctx, logDir) })
 	done := make(chan error, 2)
 	if https != nil {
 		log.Printf("AiSSH HTTPS listening on %s and %s", https.Addr(), listener.Addr())

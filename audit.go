@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS audit_pending (
  seq INTEGER PRIMARY KEY AUTOINCREMENT,
  event_id INTEGER NOT NULL, ts INTEGER NOT NULL, state TEXT NOT NULL, code INTEGER
 );
+CREATE INDEX IF NOT EXISTS pending_event ON audit_pending(event_id);
 CREATE TRIGGER IF NOT EXISTS audit_insert AFTER INSERT ON events BEGIN
  INSERT INTO audit_pending(event_id,ts,state,code) VALUES(NEW.id,NEW.updated,NEW.state,NEW.code);
 END;
@@ -214,6 +215,8 @@ func appendAudit(f *os.File, lines []auditLine) error {
 }
 
 func (a *App) flushAudit(dir string) (int, error) {
+	a.auditMu.Lock()
+	defer a.auditMu.Unlock()
 	lines, err := a.auditBatch()
 	if err != nil || len(lines) == 0 {
 		return 0, err
