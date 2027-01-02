@@ -878,6 +878,7 @@ async function reconcileHistory(pruned) {
     for (const v of detailReads) ids.add(v.id)
     for (const id of commandOrigin?.events.keys() || []) ids.add(id)
     for (const row of all('#command-results [data-event]')) ids.add(Number(row.dataset.event))
+    for (const row of all('#batch-work [data-task-id]')) ids.add(Number(row.dataset.taskId))
     ids.add(Number($('#cmdview', dialog)?.dataset.recordId))
     // Invalidate reads started before the cleanup, including "load more".
     recordRevision++
@@ -900,6 +901,7 @@ async function reconcileHistory(pruned) {
       }
       updateRecords([], gone)
       $('#command-results')?.dispatchEvent(new CustomEvent('pruned', { detail: gone }))
+      $('#batch-work')?.dispatchEvent(new CustomEvent('pruned', { detail: gone }))
       const id = Number($('#cmdview', dialog)?.dataset.recordId)
       if (gone.has(id)) {
         modal('记录已清理', `<div class="body"><p id="cmdview" role="status">记录 #${id} 已超过保留期限，无法继续查看。</p></div>
@@ -2595,19 +2597,26 @@ const grantModes = {
 const grantMode = (t) => t.inspect ? 'inspect' : t.auto ? 'auto' : 'review'
 const grantLabel = (request) => grantModes[grantMode(request)].label
 const isSSHGrantTarget = (host) => host.id !== 'cloud' && !host.workspace
-function tokenRow(t, expanded) {
+function grantTargetRows(t, byID) {
+  return t.hosts.map((id, index) => {
+    const host = byID.get(id)
+    const name = host?.name || '已移除主机'
+    const detail = host && isSSHGrantTarget(host) ? sshLabel(host) : ''
+    const ref = `grant-target-${t.id}-${index}`
+    return `<li><div class="grant-endpoint"><bdi>${h(name)}</bdi>${detail ? `<code>${h(detail)}</code>` : ''}</div>
+      <div class="grant-id">目标 ID <code dir="ltr" id="${h(ref)}">${h(id)}</code>
+        ${ib('Copy', '复制目标 ID ' + id, 'copycode', ref)}<span class="copy-result" role="status"></span>
+      </div></li>`
+  }).join('')
+}
+function tokenRow(t, expanded, byID) {
   const mode = grantMode(t)
   const { label, icon, hint } = grantModes[mode]
   const expired = t.expires <= serverNow()
-  const targets = t.hosts.map((id) => {
-    const host = findHost(id)
-    const name = host?.name || '已移除主机'
-    const detail = host ? targetDetail(host) : id
-    return { name, detail }
-  })
+  const names = t.hosts.map((id) => byID.get(id)?.name || '已移除主机')
   return `<div class="tokenrow">
     <div class="emptyicon">${i('KeyRound', 21)}</div>
-    <div class="token-name"><strong>${h(t.name)}</strong><small>ID · <code>${h(t.id)}</code></small></div>
+    <div class="token-name"><strong>${h(t.name)}</strong><small>令牌 ID <code dir="ltr">${h(t.id)}</code></small></div>
     <div class="token-mode">
       <span class="permission ${mode}" title="${h(hint)}">${i(icon, 15)}${label}</span>
       <small data-expires="${h(t.expires)}" class="${expired ? 'expired' : ''}" title="${date(t.expires)}">${expired ? '已过期' : date(t.expires).slice(0, 10) + ' 到期'}</small>
@@ -2616,9 +2625,9 @@ function tokenRow(t, expanded) {
     <button type="button" class="btn danger" data-act="revoke" data-id="${h(t.id)}"
       aria-label="撤销令牌「${h(t.name)}」 ID ${h(t.id)}">撤销</button>
     <details class="grants" data-token="${h(t.id)}" ${expanded ? 'open' : ''}>
-      <summary>${i('ChevronRight', 14)}${targets.length} 个目标<span>${h(targets.map((x) => x.name).join('、'))}</span></summary>
+      <summary>${i('ChevronRight', 14)}${names.length} 个目标<span>${h(names.join('、'))}</span></summary>
       ${t.inspect ? `<p>${h(hint)}</p>` : ''}
-      <ul>${targets.map((x) => `<li>${h(x.name)}<code>${h(x.detail)}</code></li>`).join('')}</ul>
+      <ul>${expanded ? grantTargetRows(t, byID) : ''}</ul>
     </details></div>`
 }
 // Only the original form inputs live here, never the server's response.
@@ -2654,9 +2663,9 @@ async function refreshTokens(changed = false) {
        <span role="status">「${h(request.name)}」${grantLabel(request)} · 创建结果待确认</span>
        ${btn('', '核对原请求', 'reviewgrant', request.request_id)}</div>`).join('')
     // Collapsing a long list here would scroll readers to the guide. Keep
-    // it in place, but retire old revoke actions until the read completes.
+    // it in place, but retire old actions until the read completes.
     if (initial) panel.innerHTML = loading('正在读取令牌…')
-    else for (const b of all('[data-act=revoke]', panel)) b.setAttribute('aria-disabled', 'true')
+    else for (const b of all('.tokenrow button', panel)) b.setAttribute('aria-disabled', 'true')
   }
   panel.setAttribute('aria-busy', 'true')
   let list
@@ -2676,22 +2685,42 @@ async function refreshTokens(changed = false) {
   const focused = document.activeElement
   const row = focused?.closest('.tokenrow')
   const id = row && $('.grants', row).dataset.token
+  const target = focused?.closest('.grant-id')?.querySelector('code').textContent
   const guide = focused?.closest('#connection-guide')
   const top = (row || guide) && focused.getBoundingClientRect().top
   const opened = new Set(all('.grants[open]', panel).map((el) => el.dataset.token))
   const current = list.filter((x) => !x.revoked)
   $('#jump-guide').hidden = current.length < 3
-  const rows = current.map((t) => tokenRow(t, opened.has(t.id))).join('')
+  const byID = new Map(hosts.map((host) => [host.id, host]))
+  const rows = current.map((t) => tokenRow(t, opened.has(t.id), byID)).join('')
   panel.innerHTML = rows || (pendingGrants.size
     ? empty('Clock3', '列表中暂未查到令牌', '请先核对上方待确认的申请。')
     : `<div class="empty token-start"><div class="emptyicon">${i('KeyRound', 21)}</div>
        <div><h3>还没有访问令牌</h3><p>${hosts.length
          ? '仅需查看 SSH 主机状态时，可选「只读巡检」。需要执行命令时，建议保留「逐条审批」。'
          : '请先在「终端」添加主机或配置 CloudShell，再为工具创建令牌。'}</p></div></div>`)
-  const same = id && all('.grants', panel).find((el) => el.dataset.token === id)
+  // Each grant may have 200 targets. Only mount their controls while expanded.
+  const grants = all('.grants', panel)
+  grants.forEach((el, index) => {
+    el.ontoggle = () => {
+      const ul = $('ul', el)
+      if (!el.open) ul.replaceChildren()
+      else if (!ul.childElementCount) {
+        ul.innerHTML = grantTargetRows(current[index], byID)
+        if ($('[data-act=revoke][aria-disabled=true]', el.parentElement))
+          for (const b of all('button', ul)) b.setAttribute('aria-disabled', 'true')
+      }
+    }
+  })
+  const same = id && grants.find((el) => el.dataset.token === id)
   let anchor = guide && focused
   if (same) {
-    anchor = focused.matches('[data-act=revoke]') ? $('[data-act=revoke]', same.parentElement) : $('summary', same)
+    anchor = $('summary', same)
+    if (focused.matches('[data-act=revoke]')) anchor = $('[data-act=revoke]', same.parentElement)
+    if (target && same.open) {
+      const match = all('.grant-id', same).find((el) => $('code', el).textContent === target)
+      if (match) anchor = $('button', match)
+    }
     anchor.focus({ preventScroll: true })
   }
   if (anchor) {

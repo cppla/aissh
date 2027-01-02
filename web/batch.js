@@ -310,6 +310,10 @@ function results(draft) {
   const request = newRequestID()
   const controller = new AbortController()
   const { signal } = controller
+  // Keep original slots for each host, including while an older response is
+  // in flight. A shorter receipt must never shift output to an adjacent host.
+  const expired = new Set()
+  let slots = [...rows.keys()]
   let timer, list, expanded = -1, reading
   work.addEventListener('dispose', () => {
     clearTimeout(timer)
@@ -361,10 +365,11 @@ function results(draft) {
     $('button', el).onclick = () => {
       reading = null
       expanded = expanded === k ? -1 : k
-      rows.forEach((row, index) => {
+      for (const index of slots) {
+        const row = rows[index]
         $('button', row).setAttribute('aria-expanded', index === expanded)
         $('.log-panel', row).hidden = index !== expanded
-      })
+      }
       if (expanded === k) {
         readOutput(k)
         el.scrollIntoView({ block: 'nearest' })
@@ -372,50 +377,88 @@ function results(draft) {
     }
   })
 
-  function render(next) {
-    if (!Array.isArray(next) || next.length !== n || next.some((v, k) =>
-      !v || !Number.isSafeInteger(v.id) || v.id < 1 || v.target !== selected[k].binding.target ||
-      !Object.hasOwn(states, v.state) || v.state === 'pending' || (list && list[k].id !== v.id)) ||
-      new Set(next.map((v) => v.id)).size !== n) throw Error('回执与本次目标不符。')
-    const previous = list
-    list = next
-    const done = list.filter((v) => !active(v)).length
-    const counts = ['success', 'failed', 'timeout', 'interrupted', 'canceled', 'rejected'].flatMap((key) => {
-      const count = list.filter((v) => v.state === key).length
-      return count ? [states[key] + ' ' + count] : []
+  work.addEventListener('pruned', ({ detail }) => {
+    if (!list || !slots.some((k) => detail.has(list[k].id))) return
+    slots = slots.filter((k) => {
+      if (!detail.has(list[k].id)) return true
+      expired.add(list[k].id)
+      if (expanded === k) {
+        expanded = -1
+        reading = null
+      }
+      if (rows[k].contains(document.activeElement)) $('[data-act=close]', footer).focus()
+      rows[k].replaceChildren()
+      rows[k].remove()
+      list[k] = null
+      return false
     })
-    progress.textContent = [`已完成 ${done} / ${n}`, ...counts].join(' · ')
-    for (const [k, v] of list.entries()) {
+    // A shortened receipt may have arrived before the cleanup notice. Once
+    // the missing IDs are confirmed, resume reading the original batch only.
+    if (!summary() && $('[data-batch=lookup]:enabled', footer)) refresh()
+  })
+  function render(receipt) {
+    const next = Array.isArray(receipt) && receipt.filter((v) => !expired.has(v?.id))
+    if (!next || next.length !== slots.length || next.some((v, j) =>
+      !v || !Number.isSafeInteger(v.id) || v.id < 1 || v.target !== selected[slots[j]].binding.target ||
+      !Object.hasOwn(states, v.state) || v.state === 'pending' || (list && list[slots[j]].id !== v.id)) ||
+      new Set(next.map((v) => v.id)).size !== slots.length) throw Error('回执与本次目标不符。')
+    const previous = list
+    list = Array(n).fill(null)
+    for (const [j, v] of next.entries()) {
+      const k = slots[j]
+      list[k] = v
       const el = rows[k]
+      el.dataset.taskId = v.id
       $('button', el).disabled = false
       $('.batch-state', el).innerHTML = status(v.state)
       $('.batch-meta', el).textContent = '#' + v.id + (active(v) ? '' : ' · ' + seconds(Math.max(0, v.updated - v.at)))
       notify($('.batch-info', el), [v.code ? '退出码 ' + v.code : '', v.message].filter(Boolean).join(' · '))
       if (expanded === k && previous && active(previous[k])) readOutput(k)
     }
-    if (done < n) {
-      timer = setTimeout(refresh, 1500)
-      return
+    if (!summary()) timer = setTimeout(refresh, 1500)
+  }
+  function summary() {
+    const visible = list.filter(Boolean)
+    const done = visible.filter((v) => !active(v)).length
+    const counts = ['success', 'failed', 'timeout', 'interrupted', 'canceled', 'rejected'].flatMap((key) => {
+      const count = visible.filter((v) => v.state === key).length
+      return count ? [states[key] + ' ' + count] : []
+    })
+    if (expired.size) counts.push(`已清理 ${expired.size} 条`)
+    progress.textContent = visible.length ? [`已完成 ${done} / ${visible.length}`, ...counts].join(' · ')
+      : '本批任务记录已超过保留期限，相关输出已清理。'
+    if (!visible.length) {
+      $('.batch-results', work).hidden = true
+      $('.body > .batch-note', work).hidden = true
     }
+    if (done < visible.length) return false
+    clearTimeout(timer)
+    $('[data-batch=lookup]', footer)?.remove()
+    error.hidden = true
     // Never retry a timeout, cancellation or lost receipt. Even a nonzero
     // exit can have side effects. A retry is a new, separately reviewed draft.
-    const failed = selected.filter((_, k) => list[k].state === 'failed')
+    const failed = selected.filter((_, k) => list[k]?.state === 'failed')
+    const retry = $('[data-batch=retry]', footer)
     if (failed.length) {
-      footer.insertAdjacentHTML('afterbegin', action('retry', '仅重试失败主机', 'RotateCcw', 'btn push'))
+      if (!retry) footer.insertAdjacentHTML('afterbegin', action('retry', '仅重试失败主机', 'RotateCcw', 'btn push'))
       $('[data-batch=retry]', footer).onclick = () => openBatch(command, { rows: failed, timeout })
+    } else if (retry) {
+      if (document.activeElement === retry) $('[data-act=close]', footer).focus()
+      retry.remove()
     }
+    return true
   }
   async function refresh() {
     const button = $('[data-batch=lookup]', footer)
     if (button) button.disabled = true
     try {
       const next = await api('batches/' + request, null, 'GET', signal)
-      if (signal.aborted) return
+      if (signal.aborted || !slots.length) return
       render(next)
       error.hidden = true
       button?.remove()
     } catch (err) {
-      if (signal.aborted) return
+      if (signal.aborted || !slots.length) return
       notify(error, err.message + ' 请核对原任务，避免重复执行。')
       if (button) button.disabled = false
       else lookup()

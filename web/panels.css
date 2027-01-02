@@ -741,6 +741,7 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 }
 .tokenrow .emptyicon { grid-area: icon; }
 .token-name { grid-area: name; overflow-wrap: anywhere; }
+.token-name small { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 6px; }
 .tokenrow strong { font-size: 15px; }
 .token-mode, .last-use { font-size: 13px; }
 .token-mode { grid-area: mode; }
@@ -781,6 +782,27 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 }
 .grants li + li { border-top: 1px solid var(--line); }
 .grants code { min-width: 0; color: var(--muted); font-size: 12px; }
+.tokenrow .grants li { align-items: center; justify-content: space-between; }
+.grant-endpoint {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 10px;
+  min-width: 0;
+}
+.grant-id {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 3px 6px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.grant-id .copy-result { grid-column: 2 / -1; }
+.grant-id code { color: var(--text); user-select: all; word-break: break-all; text-wrap: balance; }
+/* The checkmark confirms success without moving neighboring copy buttons. */
+.grant-id:has([data-copied]) .copy-result { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .tokenrow .emptyicon, .space-summary .emptyicon {
   flex: none;
   width: 43px;

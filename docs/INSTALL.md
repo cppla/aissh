@@ -62,6 +62,24 @@ GOBIN="$HOME/.local/bin" go install github.com/cppla/aissh/v2@latest &&
   "$HOME/.local/bin/aissh" version
 ```
 
+### 巡检前检查客户端
+
+只管理任务时可以跳过。以下命令只显示本机帮助，无需登录或连接主机。
+
+```sh
+"$HOME/.local/bin/aissh" inspect -h
+```
+
+v2.0.1 安装包没有 `inspect`。如果提示「未知命令」，可保留只读权限，使用[远程 MCP](ACCESS.md) 或 [HTTP API](API.md#批量巡检)。旧版 `doctor` 遇到只读巡检令牌时也可能提示「服务端自检信息不完整」。
+
+如需使用 CLI，在含有 `inspection_client.go` 的 AiSSH 源码根目录用 Go 1.26 或更高版本构建。下方命令会替换已安装的客户端。
+
+```sh
+mkdir -p "$HOME/.local/bin" &&
+  go build -trimpath -o "$HOME/.local/bin/aissh" . &&
+  "$HOME/.local/bin/aissh" inspect -h
+```
+
 ## 3. 首次登录与自检
 
 已有有效配置可直接自检。首次使用时，在工作台「AI 接入」为 CLI 创建专用令牌，只选所需目标。只查看 Linux 主机指标时选「只读巡检」，需要下发命令时建议保留「逐条审批」。令牌只显示一次，请用密码管理器保存。

@@ -63,6 +63,10 @@
 }
 .guide-command code { line-height: 1.65; overflow-wrap: anywhere; }
 .guide-command code span { display: inline-block; vertical-align: top; max-width: 100%; }
+.guide-check { margin-top: 7px; color: var(--muted); }
+.guide-check summary { color: var(--accent); padding: 6px 0; width: fit-content; height: auto; min-height: 34px; border-radius: 4px; }
+.guide-check summary:focus-visible { outline: 2px solid var(--bright); outline-offset: 2px; }
+.guide-check p { margin: 0 0 6px; line-height: 1.6; }
 .connection-guide .guide-privacy {
   color: var(--muted); margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line);
   font-size: 12px; gap: 7px;
@@ -108,6 +112,9 @@
   .guide-content li:has(.guide-command) strong { padding-right: 38px; }
   .connection-guide .guide-command { margin-left: -28px; padding: 9px; }
   .guide-command .ib { position: absolute; right: 0; top: 0; }
+  .guide-check { margin-left: -28px; }
+  .guide-check .guide-command { margin-left: 0; padding: 5px 5px 5px 9px; }
+  .guide-check .guide-command .ib { position: static; }
   .connection-guide .guide-privacy { align-items: start; }
   .guide-privacy .icon { margin-top: 2px; }
 }

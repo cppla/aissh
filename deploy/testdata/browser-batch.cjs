@@ -212,6 +212,107 @@ module.exports = ({ login }) => {
     assert.equal(posts.length, 1)
   })
 
+  test('batch: retention removes expired output and excludes only that host from retry', async (t) => {
+    const { p, connect, posts, keys } = await fixture(t, login)
+    await connect('east')
+    await connect('west')
+    const list = ['east', 'west'].map((target, k) => ({ id: 81 + k, target, state: 'failed', at: 1, updated: 2 }))
+    let cleanup
+    await p.route('**/api/counts*', (r) => r.fulfill({ json: { pending: 0, running: 0, cleanup, states: [list[1]] } }))
+    await p.route('**/api/batches', (r) => r.fulfill({ json: list }))
+    await p.route('**/api/tasks/81', (r) => r.fulfill({ json: { ...list[0], output: 'expired result' } }))
+    await p.route('**/api/tasks/82', (r) => r.fulfill({ json: { ...list[1], output: 'kept result' } }))
+    await open(p)
+    await review(p)
+    await act(p, 'run').click()
+    await p.locator('.batch-summary').first().click()
+    await p.locator('#batch-output-0').filter({ hasText: 'expired result' }).waitFor()
+    await p.locator('.batch-result [data-act=copycode]').first().focus()
+    cleanup = { revision: 'day', pruned: 83 }
+    await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await p.locator('#batch-output-0').waitFor({ state: 'detached' })
+    assert.ok(await p.locator('#batch-work footer [data-act=close]').evaluate((el) => el === document.activeElement))
+    assert.equal(await p.locator('.batch-result').count(), 1)
+    await p.locator('.batch-summary').click()
+    await p.locator('#batch-output-1').filter({ hasText: 'kept result' }).waitFor()
+    await act(p, 'retry').click()
+    assert.deepEqual(await p.locator('#batch-hosts bdi').allTextContents(), ['west'])
+    assert.equal(posts.length, 1)
+    assert.deepEqual(keys, [])
+  })
+
+  async function checkPartialReceipt(t, shortenedFirst) {
+    const { p, connect, posts, keys } = await fixture(t, login)
+    await connect('east')
+    await connect('west')
+    const east = { id: 81, target: 'east', state: 'failed', at: 1, updated: 2 }
+    const west = { id: 82, target: 'west', state: 'running', at: 1, updated: 2 }
+    let cleanup, release, reads = 0
+    const delayed = new Promise((resolve) => { release = resolve })
+    t.after(release)
+    await p.route('**/api/counts*', (r) => r.fulfill({ json: { pending: 0, running: 1, cleanup, states: [west] } }))
+    await p.route('**/api/batches', (r) => r.fulfill({ json: [east, west] }))
+    await p.route('**/api/batches/*', async (r) => {
+      if (++reads === 1) {
+        if (shortenedFirst) return r.fulfill({ json: [west] })
+        await delayed
+        return r.fulfill({ json: [east, west] })
+      }
+      return r.fulfill({ json: [{ ...west, state: 'success', updated: 3 }] })
+    })
+    await open(p)
+    await review(p)
+    await Promise.all([p.waitForRequest('**/api/batches/*'), act(p, 'run').click()])
+    if (shortenedFirst) {
+      await act(p, 'lookup').waitFor()
+      assert.equal(await p.locator('.batch-result').count(), 2)
+    }
+    cleanup = { revision: 'day', pruned: 83 }
+    await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await p.locator('#batch-output-0').waitFor({ state: 'detached' })
+    release()
+    await p.locator('.batch-state .success').waitFor()
+    assert.equal(await p.locator('.batch-result').count(), 1)
+    assert.match(await p.locator('.batch-result').innerText(), /west/)
+    assert.match(await p.locator('#batch-progress').innerText(), /已完成 1 \/ 1.*已清理 1 条/)
+    assert.equal(await act(p, 'lookup').count(), 0)
+    assert.equal(await act(p, 'retry').count(), 0)
+    assert.equal(reads, 2)
+    assert.equal(posts.length, 1)
+    assert.deepEqual(keys, [])
+  }
+
+  test('batch: a late receipt keeps the surviving task on the correct host', (t) => checkPartialReceipt(t, false))
+  test('batch: a shortened receipt waits for confirmed cleanup before polling resumes', (t) => checkPartialReceipt(t, true))
+
+  test('batch: an expired receipt cannot restore the output that was in flight', async (t) => {
+    const { p, connect, posts } = await fixture(t, login, [item('east')])
+    await connect('east')
+    const row = { id: 81, target: 'east', state: 'failed', at: 1, updated: 2 }
+    let cleanup, release
+    const delayed = new Promise((resolve) => { release = resolve })
+    t.after(release)
+    await p.route('**/api/counts*', (r) => r.fulfill({ json: { pending: 0, running: 0, cleanup, states: [] } }))
+    await p.route('**/api/batches', (r) => r.fulfill({ json: [row] }))
+    await p.route('**/api/tasks/81', async (r) => {
+      await delayed
+      await r.fulfill({ json: { ...row, output: 'late output' } })
+    })
+    await open(p)
+    await review(p)
+    await act(p, 'run').click()
+    await Promise.all([p.waitForRequest('**/api/tasks/81'), p.locator('.batch-summary').click()])
+    cleanup = { revision: 'day', pruned: 82 }
+    await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await p.locator('#batch-progress').filter({ hasText: '已清理' }).waitFor()
+    const response = p.waitForResponse('**/api/tasks/81')
+    release()
+    await (await response).finished()
+    assert.equal(await p.locator('.batch-result, dialog [data-act=copycode]').count(), 0)
+    assert.equal(await act(p, 'retry').count(), 0)
+    assert.equal(posts.length, 1)
+  })
+
   test('batch: duplicate endpoints, busy shells and changed prompts cannot send', async (t) => {
     const { p, connect, connections, posts, sent, keys } = await fixture(t, login,
       [item('east'), item('alias', { address: 'EAST.example.' }), item('busy')])

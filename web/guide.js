@@ -28,6 +28,10 @@ function commandText(command) {
   }).join('')
 }
 
+function commandBlock({ command, label }) {
+  return `<div class="guide-command"><code>${commandText(command)}</code>${copyButton(label)}</div>`
+}
+
 export function mountGuide(container) {
   container.classList.add('guide', 'connection-guide')
   container.setAttribute('aria-label', '连接工具')
@@ -110,16 +114,21 @@ export function mountGuide(container) {
     content.innerHTML = (endpoint ? `
       <div class="guide-address">${i('Globe', 15)}<span>${address}</span><code>${h(endpoint)}</code>
         ${copyButton(address)}</div>` : '') +
-      '<ol>' + steps.map(({ title, hint, command, label }, index) => {
+      '<ol>' + steps.map((step, index) => {
+        const { title, hint, command, check } = step
         return `<li><div class="guide-step"><strong>${h(title)}</strong><span>${h(hint)}</span></div>
           ${index === 0 && command ? links : ''}
-          ${command ? `<div class="guide-command"><code>${commandText(command)}</code>${copyButton(label)}</div>` : ''}</li>`
+          ${command ? commandBlock(step) : ''}
+          ${check ? `<details class="guide-check"><summary>${i('ChevronRight', 14)}${h(check.title)}</summary>
+            <p>${h(check.hint)}</p>${commandBlock(check)}</details>` : ''}</li>`
       }).join('') + '</ol>'
     const endpointButton = find('.guide-address button')
     if (endpointButton) endpointButton.onclick = () => copy(endpointButton, endpoint)
     content.querySelectorAll('li').forEach((row, index) => {
-      const button = row.querySelector('button')
+      const button = row.querySelector(':scope > .guide-command button')
       if (button) button.onclick = () => copy(button, steps[index].command)
+      const check = row.querySelector('.guide-check button')
+      if (check) check.onclick = () => copy(check, steps[index].check.command)
     })
   }
 

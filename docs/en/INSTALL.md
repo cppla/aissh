@@ -54,6 +54,24 @@ GOBIN="$HOME/.local/bin" go install github.com/cppla/aissh/v2@latest &&
 
 To pin a release, replace `@latest` with a specific version such as `@v2.0.1`.
 
+## Check inspection support before signing in
+
+Skip this step if you only manage tasks. This command prints local help without using a token or connecting to a host.
+
+```sh
+"$HOME/.local/bin/aissh" inspect -h
+```
+
+The v2.0.1 release lacks `inspect`. If the CLI reports an unknown command, keep the token read-only and use remote MCP or the HTTP API. An older `doctor` may also report incomplete server information when it receives a read-only inspection token.
+
+To build a CLI with inspection support, use Go 1.26 or later in the AiSSH source directory containing `inspection_client.go`. This replaces the installed executable.
+
+```sh
+mkdir -p "$HOME/.local/bin" &&
+  go build -trimpath -o "$HOME/.local/bin/aissh" . &&
+  "$HOME/.local/bin/aissh" inspect -h
+```
+
 ## Sign in and check access
 
 In the web app, open **AI Access**, create a dedicated token, select only the hosts you need and choose **Read-only inspection** for Linux metrics. Keep manual approval enabled if you need to run commands. Replace the example with your server's HTTPS base URL, including any port. Leave off `/api` and `/mcp`.

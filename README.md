@@ -305,6 +305,10 @@ Codex 和 Claude Code 通过 Streamable HTTP 直连工作台的 **`/mcp`**，例
 | [CLI](docs/ACCESS.md#命令行) | `aissh hosts` | `aissh inspect ID1 ID2` |
 | [HTTP API](docs/API.md#批量巡检) | `GET /api/hosts` | `POST /api/inspect`，请求体与 MCP 参数相同 |
 
+在「AI 接入」展开令牌的目标列表，即可对照主机地址并复制目标 ID。主机名称相近时，用它核对工具返回的 ID。
+
+按安装指南安装后，运行 `"$HOME/.local/bin/aissh" inspect -h` 可查看本机帮助。v2.0.1 安装包没有 `inspect`。如果提示「未知命令」，可保留只读权限，使用远程 MCP 或 HTTP API，或按[安装指南](docs/INSTALL.md#巡检前检查客户端)从源码构建。
+
 可以对 AI 说「先列出可巡检的主机。等我选好 ID，再帮我看哪些磁盘已用 85% 以上。单独列出巡检失败的主机，不执行其他命令。」巡检使用内置采集脚本，无需在主机安装代理。目标系统可能记录 SSH 登录。主机名称、挂载点和运行指标也可能包含敏感信息，请按需授权。
 
 ## 审计和限制

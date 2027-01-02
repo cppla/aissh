@@ -66,8 +66,13 @@ test('all guides expose separate copy actions and stop at missing authorization 
 })
 
 test('CLI installs the binary, logs in and verifies with doctor', () => {
-  const { steps } = clientGuide(site, 'cli')
+  const { steps, prompt } = clientGuide(site, 'cli')
   assert.ok(steps[0].command.includes('install -m 755 ./aissh "$HOME/.local/bin/aissh"'))
+  const check = steps[0].check
+  assert.equal(check.command, '"$HOME/.local/bin/aissh" inspect -h')
+  assert.match(check.hint, /v2\.0\.1.*保留只读权限.*远程 MCP 或 API/)
+  assert.ok(prompt.includes(check.command) && prompt.indexOf(check.command) < prompt.indexOf(' doctor'))
+  assert.match(prompt, /未知命令.*不要扩大权限/)
   assert.equal(steps[1].command, `"$HOME/.local/bin/aissh" login '${site}'`)
   assert.equal(steps[2].command, '"$HOME/.local/bin/aissh" doctor')
 })

@@ -5,6 +5,50 @@ const ssh = (id) => ({ id, name: id, address: id + '.example', user: 'ops', port
 const space = { id: 'cs-demo', name: 'db', workspace: { state: 'running', created: Date.now(), cpu: 1, memory: 512 } }
 
 module.exports = ({ targetFixture }) => {
+  test('inspection grant identifies same-name targets and keeps copy focus on the same ID', async (t) => {
+    const hosts = ['db-east', 'db-west'].map((id) => ({ ...ssh(id), name: '数据库' }))
+    const { p } = await targetFixture(t, hosts)
+    await p.setViewportSize({ width: 320, height: 568 })
+    const grant = { id: 'readonly', name: '巡检', inspect: true, hosts: hosts.map((h) => h.id), expires: Date.now() + 86400000 }
+    await p.route('**/api/tokens', (r) => r.fulfill({ json: [grant] }))
+    await p.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+      configurable: true, value: { writeText: async (text) => { window.lastCopy = text } },
+    }))
+    await p.locator('nav [data-id=tokens]').click()
+    const summary = p.locator('.grants summary')
+    const ids = p.locator('.grants .grant-id code')
+    assert.match(await p.locator('.token-name small').innerText(), /令牌 ID/)
+    assert.equal(await ids.count(), 0)
+    await summary.focus()
+    await p.keyboard.press('Enter')
+    await ids.first().waitFor()
+    assert.match(await p.locator('.grant-id').first().innerText(), /目标 ID/)
+    assert.deepEqual(await ids.allTextContents(), ['db-east', 'db-west'])
+    const west = p.getByRole('button', { name: '复制目标 ID db-west', exact: true })
+    await west.focus()
+    await p.keyboard.press('Enter')
+    await p.locator('.grant-id [data-copied]').waitFor()
+    assert.equal(await p.evaluate(() => window.lastCopy), 'db-west')
+    assert.ok(await p.locator('.tokenrow').evaluate((el) => el.scrollWidth <= el.clientWidth))
+    grant.hosts.reverse()
+    await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await ids.first().filter({ hasText: 'db-west' }).waitFor()
+    assert.ok(await west.evaluate((el) => el === document.activeElement))
+    grant.hosts.shift()
+    await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await west.waitFor({ state: 'detached' })
+    assert.ok(await summary.evaluate((el) => el === document.activeElement))
+    await p.keyboard.press('Space')
+    await ids.first().waitFor({ state: 'detached' })
+    await summary.click()
+    await ids.first().waitFor()
+    assert.deepEqual(await ids.allTextContents(), ['db-east'])
+    await p.evaluate(() => { navigator.clipboard.writeText = async () => { throw Error('denied') } })
+    await p.getByRole('button', { name: '复制目标 ID db-east', exact: true }).click()
+    await p.locator('.grant-id .copy-result').filter({ hasText: '请手动复制' }).waitFor()
+    assert.equal(await p.evaluate(() => window.getSelection().toString()), 'db-east')
+  })
+
   test('inspection grant stays disabled if the last target disappears during submission', async (t) => {
     const hosts = ['app', 'db'].map(ssh)
     const { p } = await targetFixture(t, hosts)
@@ -121,6 +165,7 @@ module.exports = ({ targetFixture }) => {
     await p.locator('dialog footer [data-act=close]').click()
     assert.equal(await p.locator('.tokenrow .permission').innerText(), '只读巡检')
     await p.locator('.grants summary').click()
+    await p.locator('.grants li').first().waitFor()
     assert.match(await p.locator('.grants').innerText(), /不能执行命令/)
     assert.equal(await p.locator('.grants li').count(), 2)
     assert.ok(await p.locator('.tokenrow').evaluate((el) => el.scrollWidth <= el.clientWidth))
