@@ -116,18 +116,22 @@ dialog footer {
   overflow-wrap: anywhere;
 }
 .account {
+  flex-wrap: wrap;
   gap: 11px;
   padding-bottom: 17px;
   border-bottom: 1px solid var(--line);
 }
+.account-identity { display: flex; align-items: center; gap: inherit; min-width: 0; }
 .account .avatar { width: 40px; height: 40px; font-size: 17px; }
 .account .btn { margin-left: auto; height: 33px; padding-inline: 10px; }
-.account strong { font-size: 15px; overflow-wrap: anywhere; }
+.account strong { display: block; font-size: 15px; overflow-wrap: anywhere; text-wrap: balance; }
 .account small { display: block; margin-top: 1px; }
 .preferences [data-act='logout'] { color: var(--muted); }
 .preferences [data-act='logout']:hover { color: var(--danger); border-color: var(--danger); }
 .preferences :is(.type-setting, .retention) .field { flex-direction: row; align-items: center; justify-content: space-between; }
-.preferences select { width: 96px; min-height: 34px; font-size: 13px; padding-block: 5px; }
+.preferences .language-setting { flex-direction: row; align-items: center; justify-content: space-between; }
+.language-setting small { margin-inline-start: 5px; color: var(--muted); font-weight: 400; }
+.preferences select { width: 112px; min-height: 34px; font-size: 13px; padding-block: 5px; }
 .retention { min-width: 0; }
 #retention-help, #retention-status { font-size: 12px; line-height: 1.65; color: var(--muted); text-wrap: pretty; }
 #retention-help { margin-top: 6px; }
@@ -1019,11 +1023,22 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 }
 @media (min-width: 550px) and (max-height: 520px) {
   dialog.compact:has(.preferences) { width: 580px; }
-  .preferences { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); column-gap: 24px; }
-  .preferences .account, .preferences .retention, .preferences [data-act='logout'] { grid-column: 1 / -1; }
-  .preferences .account { padding-bottom: 11px; }
+  .body.preferences {
+    --spacing: clamp(6px, 10vh - 26px, 13px);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+    /* Let the last track grow for retention warnings without moving Sign out. */
+    grid-template-rows: repeat(4, auto) 1fr;
+    gap: var(--spacing) 24px;
+    padding-block: var(--spacing);
+  }
+  .preferences .account { grid-column: 1 / -1; padding-bottom: var(--spacing); }
+  .preferences .language-setting small { display: block; margin-inline-start: 0; }
   .preferences .type-setting { grid-area: 2 / 2 / 4 / 3; }
-  .preferences .shortcuts { grid-area: 3 / 1; border: 0; padding: 0; gap: 6px; }
+  .preferences .type-sample { height: 43px; }
+  .preferences .retention { grid-area: 4 / 2 / 6 / 3; }
+  .preferences .shortcuts { grid-column: 1; align-self: start; border: 0; padding: 0; gap: 4px 6px; }
+  .preferences [data-act='logout'] { grid-column: 1; align-self: start; }
 }
 @media (max-height: 520px) {
   dialog { --dialog-inset: 8px; scroll-padding-block: 10px; }

@@ -1,3 +1,5 @@
+import { tr } from './i18n.js'
+import { actorName } from './server-text.js'
 import { $, active, advancesRecord, api, btn, date, dismiss, h, hostOptions, findHost, i, modal, search, searchRange, status, toast } from './app.js'
 import { fit, pasteDestination, singleLine } from './term.js'
 import { showCode } from './highlight.js'
@@ -10,7 +12,7 @@ export function reusable(v) {
 
 export function favoriteButton(v) {
   if (!reusable(v)) return ''
-  const label = v.favorite ? '取消收藏' : '收藏命令'
+  const label = v.favorite ? tr('取消收藏') : tr('收藏命令')
   return `<button type="button" data-act="favorite" data-id="${h(v.id)}" class="ib command-star"
     aria-pressed="${!!v.favorite}" title="${label}" aria-label="${label} #${h(v.id)}">${i('Star', 16)}</button>`
 }
@@ -18,7 +20,7 @@ export function favoriteButton(v) {
 export function paintFavorite(id, favorite) {
   for (const b of document.querySelectorAll(`[data-act=favorite][data-id="${id}"]`)) {
     b.setAttribute('aria-pressed', favorite)
-    b.title = favorite ? '取消收藏' : '收藏命令'
+    b.title = favorite ? tr('取消收藏') : tr('收藏命令')
     b.setAttribute('aria-label', b.title + ' #' + id)
   }
   $('#command-search')?.dispatchEvent(new CustomEvent('star', { detail: { id, favorite } }))
@@ -37,8 +39,8 @@ export async function matchingFavorite(checks, id, filters) {
   } catch (e) {
     if (checks.get(id) !== request || e.name === 'AbortError') return
     const error = $('.command-browser .error')
-    if (!error) return toast('未能同步收藏，请刷新列表')
-    error.textContent = '未能同步收藏，请在搜索框按回车刷新。'
+    if (!error) return toast(tr('未能同步收藏，请刷新列表'))
+    error.textContent = tr('未能同步收藏，请在搜索框按回车刷新。')
     error.hidden = false
   } finally {
     if (checks.get(id) === request) checks.delete(id)
@@ -70,7 +72,7 @@ function commandRow(v, q) {
     <button type="button" class="command-summary" aria-expanded="false">
       <code dir="auto">${snippet(v.detail, q)}</code>
       <span class="command-meta"><bdi title="${h(v.label || v.target)}">${h(name)}${endpoint ? `<code>${h(endpoint)}</code>` : ''}</bdi>
-        <span title="${h(v.actor + ' · ' + v.source)}">${h(v.actor)}</span><time title="${stamp}">${stamp.slice(5, 16)}</time>
+        <span title="${h(actorName(v) + ' · ' + v.source)}">${h(actorName(v))}</span><time title="${stamp}">${stamp.slice(5, 16)}</time>
       </span>
     </button>
     ${status(v.state)}${favoriteButton(v)}
@@ -84,53 +86,53 @@ function pasteReview(v, destination) {
   const identity = ({ name, endpoint }, id) =>
     `<dd><bdi>${h(name)}</bdi>${endpoint ? `<code>${h(endpoint)}</code>` : ''}${showIDs ? `<code>${h(id)}</code>` : ''}</dd>`
   return `<dl id="paste-review">
-    <dt>来源</dt>${identity(source, v.target)}
-    <dt>目标</dt>${identity(destination, destination.id)}
+    <dt>${tr('来源')}</dt>${identity(source, v.target)}
+    <dt>${tr('目标')}</dt>${identity(destination, destination.id)}
   </dl>`
 }
 
 function commandActions(v, destination, confirm = false, picker = null) {
   const copy = reusable(v)
-  if (picker) return `<div class="command-actions"><span class="command-hint push">${copy ? '仅带回草稿，核对后再执行' : '此记录仅供查看'}</span>
-    ${copy ? '<button type="button" class="btn primary" data-use>使用此命令</button>' : ''}</div>`
+  if (picker) return `<div class="command-actions"><span class="command-hint push">${copy ? tr('仅带回草稿，核对后再执行') : tr('此记录仅供查看')}</span>
+    ${copy ? `<button type="button" class="btn primary" data-use>${tr('使用此命令')}</button>` : ''}</div>`
   const oneLine = copy && singleLine(v.detail)
   const fill = oneLine && destination?.available()
   const cross = fill && v.target !== destination.id
-  const hint = !copy ? '此记录仅供查看' : !oneLine ? '仅支持填入单行命令'
-    : !destination ? '选择已连接的终端后可填入' : !fill ? '当前终端暂不可填入'
-    : cross && !confirm ? '跨主机需再次确认' : '填入后需手动回车'
+  const hint = !copy ? tr('此记录仅供查看') : !oneLine ? tr('仅支持填入单行命令')
+    : !destination ? tr('选择已连接的终端后可填入') : !fill ? tr('当前终端暂不可填入')
+    : cross && !confirm ? tr('跨主机需再次确认') : tr('填入后需手动回车')
   const target = fill && h(destination.name)
-  const review = confirm ? `data-confirm aria-describedby="paste-review" aria-label="确认填入 ${target}"` : ''
+  const review = confirm ? `data-confirm aria-describedby="paste-review" aria-label="${tr('确认填入 {0}', target)}"` : ''
   return `<div class="command-actions">
       ${confirm ? pasteReview(v, destination) : ''}
       <div class="command-links">
-        <button type="button" data-act="detail" data-id="${v.id}">详情 #${v.id}${i('ArrowUpRight', 14)}</button>
+        <button type="button" data-act="detail" data-id="${v.id}">${tr('详情 #{0}', v.id)}${i('ArrowUpRight', 14)}</button>
         <span class="copy-result" role="status"></span>
         <span class="command-hint${cross ? ' different' : ''}">${hint}</span>
       </div>
-      ${confirm ? '<button type="button" class="btn" data-cancel-fill>取消</button>'
-        : copy ? btn('Copy', '复制', 'copycode', 'command-value') : ''}
-      ${copy && !confirm ? `<button type="button" class="btn" data-use>${i('Layers', 15)}批量执行</button>` : ''}
+      ${confirm ? `<button type="button" class="btn" data-cancel-fill>${tr('取消')}</button>`
+        : copy ? btn('Copy', tr('复制'), 'copycode', 'command-value') : ''}
+      ${copy && !confirm ? `<button type="button" class="btn" data-use>${i('Layers', 15)}${tr('批量执行')}</button>` : ''}
       ${fill ? `<button type="button" class="btn primary" data-fill ${review}
-        title="填入 ${target}，不发送回车">${i('Terminal', 15)}<span>${confirm ? '确认填入' : '填入 ' + target}</span></button>` : ''}
+        title="${tr('填入 {0}，不发送回车', target)}">${i('Terminal', 15)}<span>${confirm ? tr('确认填入') : tr('填入 ') + target}</span></button>` : ''}
     </div>`
 }
 
 export function commandBrowser(saved, picker) {
   const destination = picker ? null : saved ? saved.destination : pasteDestination()
-  modal('命令历史', `<div class="body">
+  modal(tr('命令历史'), `<div class="body">
     <div class="command-filters">
-      ${search('command-search', '搜索命令或主机')}
-      <select aria-label="筛选命令来源" id="command-target"></select>
+      ${search('command-search', tr('搜索命令或主机'))}
+      <select aria-label="${tr('筛选命令来源')}" id="command-target"></select>
     </div>
-    <div id="command-results" aria-label="命令列表"></div>
+    <div id="command-results" aria-label="${tr('命令列表')}"></div>
     <div class="error" hidden role="alert"></div>
-  </div>${picker ? '<footer><button type="button" class="btn" data-act="close">返回批量执行</button></footer>' : ''}`, picker ? 'command-browser batch-picker' : 'command-browser')
-  $('#dialog-title').insertAdjacentHTML('afterend', `<div class="command-modes" role="group" aria-label="命令范围">
-    <button type="button" aria-pressed="true" data-mode="history">${i('History', 16)}全局历史</button>
-    <button type="button" aria-pressed="false" data-mode="favorites">${i('Star', 16)}命令收藏</button></div>`)
+  </div>${picker ? `<footer><button type="button" class="btn" data-act="close">${tr('返回批量执行')}</button></footer>` : ''}`, picker ? 'command-browser batch-picker' : 'command-browser')
+  $('#dialog-title').insertAdjacentHTML('afterend', `<div class="command-modes" role="group" aria-label="${tr('命令范围')}">
+    <button type="button" aria-pressed="true" data-mode="history">${i('History', 16)}${tr('全局历史')}</button>
+    <button type="button" aria-pressed="false" data-mode="favorites">${i('Star', 16)}${tr('命令收藏')}</button></div>`)
   const input = $('#command-search')
-  input.setAttribute('aria-label', '搜索命令、主机、发起方或 #编号')
+  input.setAttribute('aria-label', tr('搜索命令、主机、发起方或 #编号'))
   const target = $('#command-target')
   const box = $('#command-results')
   const error = $('.command-browser .error')
@@ -144,8 +146,8 @@ export function commandBrowser(saved, picker) {
   })
   if (favorites) for (const b of modes.children) b.setAttribute('aria-pressed', b.dataset.mode === 'favorites')
   function targets(id) {
-    target.innerHTML = '<option value="">全部主机</option>' + hostOptions(id)
-    if (id && !findHost(id)) target.add(new Option('已移除的目标', id, true, true))
+    target.innerHTML = `<option value="">${tr('全部主机')}</option>` + hostOptions(id)
+    if (id && !findHost(id)) target.add(new Option(tr('已移除的目标'), id, true, true))
   }
   targets(saved?.target)
   // A disconnect, a rename or an editor taking over the terminal retires
@@ -178,14 +180,14 @@ export function commandBrowser(saved, picker) {
 
   function finish() {
     if (cursor) {
-      box.insertAdjacentHTML('beforeend', `<div class="command-more">${btn('ChevronDown', '加载更多', 'commandmore')}</div>`)
+      box.insertAdjacentHTML('beforeend', `<div class="command-more">${btn('ChevronDown', tr('加载更多'), 'commandmore')}</div>`)
     } else if (!events.size) {
       const filtered = input.value.trim() || target.value
-      const title = filtered ? '没有匹配的命令' : favorites ? '还没有收藏的命令' : '暂无命令记录'
-      const tip = filtered ? '试试其他关键词或主机。' : favorites ? '在全局历史或命令详情中，点星标即可收藏。' :
-        '这里汇总各主机和 CloudShell 已记录的交互命令与后台任务。'
+      const title = filtered ? tr('没有匹配的命令') : favorites ? tr('还没有收藏的命令') : tr('暂无命令记录')
+      const tip = filtered ? tr('试试其他关键词或主机。') : favorites ? tr('在全局历史或命令详情中，点星标即可收藏。') :
+        tr('这里汇总各主机和 CloudShell 已记录的交互命令与后台任务。')
       box.innerHTML = `<div class="command-empty" role="status">${i(filtered ? 'Search' : favorites ? 'Star' : 'History', 25)}
-        <strong>${title}</strong><p>${tip}</p>${filtered ? btn('RotateCcw', '清除筛选', 'commandreset') : ''}</div>`
+        <strong>${title}</strong><p>${tip}</p>${filtered ? btn('RotateCcw', tr('清除筛选'), 'commandreset') : ''}</div>`
     }
   }
   function cancel() {
@@ -217,7 +219,7 @@ export function commandBrowser(saved, picker) {
       checks.clear()
       events.clear()
       cursor = null
-      box.innerHTML = '<div class="loading" role="status">' + i('LoaderCircle') + '正在读取命令…</div>'
+      box.innerHTML = '<div class="loading" role="status">' + i('LoaderCircle') + `${tr('正在读取命令…')}</div>`
       box.scrollTop = 0
     }
     const moreButton = $('.command-more button', box)
@@ -239,7 +241,7 @@ export function commandBrowser(saved, picker) {
       }
     } catch (err) {
       if (signal.aborted || !box.isConnected) return
-      if (!moreButton) box.innerHTML = `<div class="command-empty">${btn('RefreshCw', '重试', 'commandretry')}</div>`
+      if (!moreButton) box.innerHTML = `<div class="command-empty">${btn('RefreshCw', tr('重试'), 'commandretry')}</div>`
       else moreButton.removeAttribute('aria-disabled')
       error.textContent = err.message
       error.hidden = false
@@ -372,7 +374,7 @@ export function commandBrowser(saved, picker) {
   }
   function expand(row, v, view) {
     $('.command-summary', row).setAttribute('aria-expanded', 'true')
-    row.insertAdjacentHTML('beforeend', `<div class="command-preview"><pre id="command-value" role="region" tabindex="0" aria-label="命令内容"></pre>${commandActions(v, destination, false, picker)}</div>`)
+    row.insertAdjacentHTML('beforeend', `<div class="command-preview"><pre id="command-value" role="region" tabindex="0" aria-label="${tr('命令内容')}"></pre>${commandActions(v, destination, false, picker)}</div>`)
     showCode($('#command-value', row), v.detail, 'command', view)
   }
   // Chromium clears an excerpt on mouse down, before the detail request.
@@ -436,7 +438,7 @@ export function commandBrowser(saved, picker) {
         destination.paste(v.detail)
         dismiss()
         fit(true)
-        toast('已填入 ' + destination.name + '，未发送回车')
+        toast(tr('已填入 ') + destination.name + tr('，未发送回车'))
       } catch (err) {
         error.textContent = err.message
         error.hidden = false

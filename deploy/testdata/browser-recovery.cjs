@@ -1061,6 +1061,7 @@ test('a large phone badge keeps task and audit navigation distinct', async (t) =
 require('./browser-workspaces.cjs')({ login, url })
 require('./browser-history.cjs')({ login, signIn, targetFixture, url, id })
 require('./browser-retention.cjs')({ login })
+require('./browser-language.cjs')({ newPage: () => browser.newPage(), openSignIn, targetFixture, url })
 require('./browser-grants.cjs')({ login })
 require('./browser-grant-targets.cjs')({ targetFixture })
 require('./browser-guide.cjs')({ login, url })

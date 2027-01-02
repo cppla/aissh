@@ -1,9 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-
-const file = new URL('../../web/metrics.js', import.meta.url)
-const { hostUsage } = await import('data:text/javascript;base64,' + readFileSync(file).toString('base64'))
+import { hostUsage } from '../../web/metrics.js'
 
 test('SSH resource colors require two consecutive readings over each threshold', () => {
   let previous

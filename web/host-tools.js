@@ -1,3 +1,4 @@
+import { tr } from './i18n.js'
 import { $, h, i, btn, hosts, findHost, targetDetail, formModal, dismiss, toast, savePreference } from './app.js'
 
 export function hostTitle(x) {
@@ -19,10 +20,10 @@ export function hostMenu(id, trigger) {
   const menu = document.createElement('div')
   menu.id = 'host-menu'
   menu.setAttribute('role', 'group')
-  menu.setAttribute('aria-label', x.name + ' 的操作')
-  menu.innerHTML = btn('NotebookPen', '主机备注', 'hostnote', id) +
-    btn(x.pinned ? 'PinOff' : 'Pin', x.pinned ? '取消置顶' : '置顶主机', 'pinhost', id) +
-    btn('Pencil', '编辑主机', 'edithost', id)
+  menu.setAttribute('aria-label', x.name + tr(' 的操作'))
+  menu.innerHTML = btn('NotebookPen', tr('主机备注'), 'hostnote', id) +
+    btn(x.pinned ? 'PinOff' : 'Pin', x.pinned ? tr('取消置顶') : tr('置顶主机'), 'pinhost', id) +
+    btn('Pencil', tr('编辑主机'), 'edithost', id)
   $('#app').append(menu)
   function anchor(button) {
     trigger = button
@@ -115,15 +116,13 @@ export async function pinHost(id) {
   }
   if (!findHost(id)) return
   if (menu?.isConnected) closeHostMenu()
-  const group = x.pinned ? x.group || '未分组' : ''
-  const section = [...document.querySelectorAll('#hostlist details')].find((el) => el.dataset.group === group)
-  if (section) {
-    section.open = true
-    const row = [...section.querySelectorAll('.host')].find((el) => el.dataset.host === id)
-    row?.scrollIntoView({ block: 'nearest' })
+  const row = hostTrigger(id)?.closest('.host')
+  if (row) {
+    row.closest('details').open = true
+    row.scrollIntoView({ block: 'nearest' })
     if (document.activeElement === document.body) focusHost(id)
   }
-  toast(x.pinned ? '已取消置顶' : '已置顶 ' + x.name)
+  toast(x.pinned ? tr('已取消置顶') : tr('已置顶 ') + x.name)
 }
 
 export function hostNote(id) {
@@ -137,19 +136,19 @@ export function hostNote(id) {
     for (const tag of host.memo?.tags || []) pool.set(tag.toLowerCase(), tag)
   }
   formModal(
-    '主机备注',
+    tr('主机备注'),
     `<div class="memo-host">${i('Server', 16)}<strong>${h(x.name)}</strong><code>${h(targetDetail(x))}</code></div>
-     <label class="field"><span>备注<small id="memo-count"></small></span>
-       <textarea name="note" rows="5" aria-describedby="memo-count" placeholder="记录用途、部署目录或维护提醒。请勿填写密码或密钥。"></textarea></label>
+     <label class="field"><span>${tr('备注')}<small id="memo-count"></small></span>
+       <textarea name="note" rows="5" aria-describedby="memo-count" placeholder="${tr('记录用途、部署目录或维护提醒。请勿填写密码或密钥。')}"></textarea></label>
      <div class="field memo-tags">
-       <label class="section-label" for="memo-tag">标签<small id="memo-tag-count"></small></label>
+       <label class="section-label" for="memo-tag">${tr('标签')}<small id="memo-tag-count"></small></label>
        <div class="input" id="memo-tags"><input id="memo-tag" autocomplete="off" enterkeyhint="done" spellcheck="false" aria-describedby="memo-tag-error"></div>
        <small id="memo-tag-error" role="status"></small>
        <div id="memo-suggestions"></div>
      </div>
-     <label class="memo-share">${i('Bot', 18)}<span>允许已授权的 AI 读取<small>仅向已获此主机访问权限的令牌共享备注和标签。</small></span>
+     <label class="memo-share">${i('Bot', 18)}<span>${tr('允许已授权的 AI 读取')}<small>${tr('仅向已获此主机访问权限的令牌共享备注和标签。')}</small></span>
        <input type="checkbox" name="shareNote" ${x.shareNote ? 'checked' : ''}></label>`,
-    '保存',
+    tr('保存'),
     async (data, form) => {
       if (!addTags(input.value)) return
       await savePreference(id, 'note', {
@@ -158,19 +157,19 @@ export function hostNote(id) {
       if (!form.isConnected) return
       dismiss()
       focusHost(id)
-      toast('主机备注已保存')
+      toast(tr('主机备注已保存'))
     },
     'host-note', '', 'NotebookPen',
   )
   const form = $('#form')
-  form.dataset.wait = '正在保存…'
+  form.dataset.wait = tr('正在保存…')
   const note = $('[name=note]', form)
   note.value = x.memo?.note || ''
   note.oninput = () => {
     // HTML maxlength counts UTF-16 units. The server counts Unicode code points.
     const length = [...note.value].length
     $('#memo-count', form).textContent = length + ' / 2000'
-    note.setCustomValidity(length > 2000 ? '备注最多 2000 个字符，请精简后再保存。' : '')
+    note.setCustomValidity(length > 2000 ? tr('备注最多 2000 个字符，请精简后再保存。') : '')
   }
   note.oninput()
 
@@ -189,9 +188,9 @@ export function hostNote(id) {
       if (!tag || has(tag)) continue
       const key = tag.toLowerCase()
       additions.set(key, pool.get(key) || tag)
-      if ([...tag].length > 24) error = '每个标签最多 24 个字符'
-      else if (/[#\p{Cc}]/u.test(tag)) error = '标签中不能包含 # 或控制字符'
-      else if (tags.length + additions.size > 12) error = '每台主机最多 12 个标签，请减少标签数量'
+      if ([...tag].length > 24) error = tr('每个标签最多 24 个字符')
+      else if (/[#\p{Cc}]/u.test(tag)) error = tr('标签中不能包含 # 或控制字符')
+      else if (tags.length + additions.size > 12) error = tr('每台主机最多 12 个标签，请减少标签数量')
       if (error) break
     }
     input.setCustomValidity(error)
@@ -203,16 +202,16 @@ export function hostNote(id) {
     const text = input.value.trim().replace(/^#/, '').toLowerCase()
     const choices = [...pool.values()].filter((tag) => !has(tag) && tag.toLowerCase().includes(text))
     suggestions.innerHTML = choices.slice(0, 6).map((tag) =>
-      `<button type="button" data-tag="${h(tag)}" aria-label="添加标签 ${h(tag)}">${i('Plus', 12)}${h(tag)}</button>`,
+      `<button type="button" data-tag="${h(tag)}" aria-label="${tr('添加标签 {0}', h(tag))}">${i('Plus', 12)}${h(tag)}</button>`,
     ).join('')
   }
   function render() {
     box.querySelectorAll('button').forEach((b) => b.remove())
     input.insertAdjacentHTML('beforebegin', tags.map((tag, n) =>
-      `<button type="button" data-index="${n}" aria-label="移除标签 ${h(tag)}">${h(tag)}${i('X', 13)}</button>`,
+      `<button type="button" data-index="${n}" aria-label="${tr('移除标签 {0}', h(tag))}">${h(tag)}${i('X', 13)}</button>`,
     ).join(''))
     $('#memo-tag-count', form).textContent = tags.length + ' / 12'
-    input.placeholder = tags.length >= 12 ? '已达上限' : tags.length ? '继续添加' : '输入标签，按回车或逗号添加'
+    input.placeholder = tags.length >= 12 ? tr('已达上限') : tags.length ? tr('继续添加') : tr('输入标签，按回车或逗号添加')
     suggest()
   }
   function addTags(value) {
@@ -285,8 +284,8 @@ export function hostNote(id) {
     footer.hidden = form.inert = true
     question = document.createElement('footer')
     question.className = 'memo-discard'
-    question.innerHTML = `<span role="status">放弃当前草稿？</span>${btn('', '继续编辑', 'close')}
-      <button type="button" class="btn danger">放弃修改</button>`
+    question.innerHTML = `<span role="status">${tr('放弃当前草稿？')}</span>${btn('', tr('继续编辑'), 'close')}
+      <button type="button" class="btn danger">${tr('放弃修改')}</button>`
     form.after(question)
     $('.danger', question).onclick = () => {
       dismiss()

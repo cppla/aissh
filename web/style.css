@@ -398,6 +398,21 @@ select option { background: var(--panel); color: var(--text); }
   padding: env(safe-area-inset-top) var(--gutter) 0;
 }
 .auth .logo { gap: 10px; }
+.auth-tools, .language-toggle { display: flex; align-items: center; gap: 10px; }
+.language-toggle {
+  min-height: 38px;
+  padding-inline: 9px;
+  gap: 6px;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--muted);
+  border-radius: 9px;
+}
+.language-toggle:hover { color: var(--ink); background: var(--hover); }
+@media (max-width: 370px) {
+  .auth-tools { gap: 4px; }
+  .language-toggle { padding-inline: 5px; }
+}
 .auth .wordmark { width: 87px; }
 .auth .logo img { width: 42px; height: 42px; }
 .auth-sky {
@@ -632,6 +647,11 @@ select option { background: var(--panel); color: var(--text); }
   .signin .wide { margin-top: 3px; }
   .setup-command { padding-block: 5px; }
 }
+@media (max-width: 359px) {
+  .auth, .auth.setup { --gutter: 16px; }
+  .setup-commands { padding-left: 10px; }
+  .compose-picker button { padding-inline: 6px; }
+}
 @media (min-width: 550px) and (max-height: 570px), (min-width: 550px) and (max-width: 739px) and (orientation: landscape) {
   .auth, .auth.setup {
     --gutter: 20px;
@@ -689,6 +709,17 @@ select option { background: var(--panel); color: var(--text); }
   .signin .field { gap: 3px; }
   .setup-command { padding-block: 3px; }
   .setup-command code { font-size: 11px; }
+}
+/* The setup form shares the top row with the header in landscape. */
+@media (min-width: 550px) and (max-width: 659px) and (max-height: 570px) {
+  .auth.setup .wordmark { display: none; }
+}
+.auth.unavailable { display: flex; flex-direction: column; }
+.auth.unavailable > header { flex: none; min-height: var(--top-space); }
+.auth.unavailable .empty {
+  flex: 1;
+  min-height: min-content;
+  padding: 20px var(--gutter) max(20px, 8vh, env(safe-area-inset-bottom));
 }
 
 /* Workbench empty state */
@@ -1445,6 +1476,20 @@ summary small { flex: none; font-weight: 400; font-size: 11px; padding: 0 2px; m
   .top { padding-inline: 6px; }
   .top .identity { display: none; }
 }
+/* Keep the separate Tasks and approval buttons on one line on phones. */
+@media (max-width: 520px) {
+  :lang(en) .top nav:has(#counts) [data-act='page'] { padding-inline: clamp(4px, 6vw - 19px, 12px); }
+}
+@media (max-width: 409px) {
+  :lang(en) .top .identity { display: none; }
+  :lang(en) .top { padding-inline: 8px; }
+  :lang(en) .top nav:has(#counts) [data-act='page'] { padding-inline: clamp(3px, 8vw - 23px, 10px); }
+}
+@media (max-width: 359px) {
+  :lang(en) .top, :lang(en) .top .user { gap: 2px; }
+  :lang(en) .top .appearance { width: 32px; }
+  :lang(en) .top nav [aria-current]::after { left: 4px; right: 4px; }
+}
 @media (pointer: coarse) {
   #hostlist summary { min-height: 36px; }
   .side-head button, .close-side { min-height: 36px; }
@@ -1536,6 +1581,20 @@ summary small { flex: none; font-weight: 400; font-size: 11px; padding: 0 2px; m
 .ssh-metrics [data-level='high'] { color: var(--danger); }
 .latency[data-level='low'] { color: var(--success); }
 .latency[data-level='medium'] { color: var(--warn); }
+/* Keep the user and address visible alongside longer English status labels. */
+@container ssh-bar (max-width: 1120px) {
+  #statusbar:lang(en) .audit-type, #statusbar:lang(en) #to-bottom span { display: none; }
+  #statusbar:lang(en) #to-bottom { width: 32px; }
+}
+@container ssh-bar (max-width: 860px) {
+  #statusbar:lang(en) :is(.encoding, .size) { display: none; }
+  #statusbar:lang(en) { column-gap: 9px; padding-inline: 11px; }
+}
+@container ssh-bar (min-width: 551px) and (max-width: 635px) {
+  #statusbar:lang(en) { column-gap: 5px; padding-inline: 8px; }
+  #statusbar:lang(en) [data-act='detail'] .icon { display: none; }
+  .ssh-metrics:lang(en) { padding-left: 6px; gap: 5px; }
+}
 @container ssh-bar (max-width: 945px) {
   .audit-type { display: none; }
 }

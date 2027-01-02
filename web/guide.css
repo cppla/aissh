@@ -89,6 +89,9 @@
   .connection-guide .guide-command { margin-top: 8px; }
 }
 @container (max-width: 415px) {
+  .connection-guide:lang(en) .guide-head { display: grid; grid-template-columns: 1fr auto; gap: 3px 4px; }
+  .guide-head:lang(en) .guide-summary { grid-area: 2 / 1 / auto / -1; padding-left: 28px; }
+  .guide-head:lang(en) .guide-ai { grid-area: 1 / 2; }
   .connection-guide .guide-address {
     display: grid; grid-template-columns: auto 1fr auto; gap: 0 7px; margin-top: 8px;
   }
@@ -107,6 +110,8 @@
   .guide-privacy .icon { margin-top: 2px; }
 }
 @container (max-width: 306px) {
+  .guide-head:lang(en) h3 .icon { display: none; }
+  .guide-head:lang(en) .guide-summary { padding-left: 0; }
   .guide-tools button { font-size: 12px; padding-inline: 3px; }
   .connection-guide .guide-head { display: grid; grid-template-columns: 1fr auto; gap: 1px 4px; }
   .guide-head .guide-summary { grid-column: 1; padding-left: 28px; }

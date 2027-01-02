@@ -1,3 +1,5 @@
+import { tr } from './i18n.js'
+import { serviceText } from './server-text.js'
 import { device } from './brand.js'
 import { hostUsage, metricsBar, renderMetrics } from './metrics.js'
 import { TerminalHighlight } from './highlight.js'
@@ -79,8 +81,8 @@ export function pasteDestination() {
     id: tab.host.id, name, available,
     endpoint: tab.host.workspace ? tab.host.id : tab.host.id === 'cloud' ? '' : sshLabel(tab.host),
     paste(text) {
-      if (!available()) throw Error('终端已切换、断开或正在使用全屏程序。请重新选择终端。')
-      if (!singleLine(text)) throw Error('只能填入完整的单行命令。')
+      if (!available()) throw Error(tr('终端已切换、断开或正在使用全屏程序。请重新选择终端。'))
+      if (!singleLine(text)) throw Error(tr('只能填入完整的单行命令。'))
       tab.term.paste(text)
     },
   }
@@ -113,15 +115,15 @@ export function sendTerminalLine({ tab, socket, prompt, binding }, command) {
       !remoteOpen(tab) || tab.socket !== socket || socket.readyState !== 1 ||
       tab.connection !== binding.connection || tab.host.id !== binding.target || !tab.tracked ||
       tab.term.buffer.active.type !== 'normal' || Number(tab.record) !== binding.terminal)
-    return { state: 'blocked', message: '终端已变化，未发送。' }
+    return { state: 'blocked', message: tr('终端已变化，未发送。') }
   tab.prompt = ''
   return new Promise((resolve) => {
     const timer = setTimeout(() => finish(), 8000)
     function finish(reply) {
       clearTimeout(timer)
       delete tab.batchWait
-      resolve(!reply ? { state: 'unknown', message: '未收到确认，请先核对原终端，切勿直接重发。' }
-        : reply.message ? { state: 'blocked', message: reply.message } : { state: 'sent' })
+      resolve(!reply ? { state: 'unknown', message: tr('未收到确认，请先核对原终端，切勿直接重发。') }
+        : reply.message ? { state: 'blocked', message: serviceText(reply.message) } : { state: 'sent' })
       batchChanged()
     }
     tab.batchWait = { prompt, finish }
@@ -188,7 +190,7 @@ export function scrollBottom(uid) {
     t.term.scrollToBottom()
 }
 function terminalPath(host) {
-  if (host.workspace) return host.name + ' · ' + (host.workspace.network ? '允许联网' : '网络关闭')
+  if (host.workspace) return host.name + ' · ' + (host.workspace.network ? tr('允许联网') : tr('网络关闭'))
   if (host.id === 'cloud') return standalone ? 'CloudShell · ' + host.user : sshLabel(host)
   return targetDetail(host)
 }
@@ -204,13 +206,13 @@ function status() {
   const online = t.state === 'open',
     lost = t.state === 'closed'
   const destination = terminalPath(t.host)
-  bar.innerHTML = `<span class="connection ${t.state}"><b></b>${online ? '已连接' : lost ? '已断开' : '连接中'}</span>
+  bar.innerHTML = `<span class="connection ${t.state}"><b></b>${online ? tr('已连接') : lost ? tr('已断开') : tr('连接中')}</span>
  <span class="path" title="${h(destination)}">${h(destination)}</span>
- ${remoteOpen(t) ? metricsBar : ''}
- ${lost && ready(t.host) ? `<button data-act="reconnect" data-id="${t.uid}" aria-description="${h(t.reason)}">${i('RefreshCw', 13)}重新连接</button>` : ''}
+ ${remoteOpen(t) ? metricsBar() : ''}
+ ${lost && ready(t.host) ? `<button data-act="reconnect" data-id="${t.uid}" aria-description="${h(disconnectReason(t.reason))}">${i('RefreshCw', 13)}${tr('重新连接')}</button>` : ''}
  <span class="spacer"></span>
- ${online ? `<button id="to-bottom" data-act="bottom" data-id="${t.uid}" title="回到底部" aria-label="回到底部" hidden>${i('ChevronsDown', 16)}<span>回到底部</span></button>` : ''}
- ${t.record ? `<span class="audit-type" title="${t.tracked ? 'Bash 命令与终端输出' : '当前仅记录终端输出，后台任务始终逐条记录'}">${t.tracked ? 'Bash 命令' : '仅输出'} · ${t.limited ? '回放已满' : '回放'}</span>` : ''}${t.record ? `<button data-act="detail" title="查看终端记录" data-id="${h(t.record)}">${i('FileClock', 14)} 记录 #${h(t.record)}</button>` : ''}
+ ${online ? `<button id="to-bottom" data-act="bottom" data-id="${t.uid}" title="${tr('回到底部')}" aria-label="${tr('回到底部')}" hidden>${i('ChevronsDown', 16)}<span>${tr('回到底部')}</span></button>` : ''}
+ ${t.record ? `<span class="audit-type" title="${t.tracked ? tr('Bash 命令与终端输出') : tr('当前仅记录终端输出，后台任务始终逐条记录')}">${t.tracked ? tr('Bash 命令') : tr('仅输出')} · ${t.limited ? tr('回放已满') : tr('回放')}</span>` : ''}${t.record ? `<button data-act="detail" title="${tr('查看终端记录')}" data-id="${h(t.record)}">${i('FileClock', 14)} ${tr('记录 #{0}', h(t.record))}</button>` : ''}
  <span class="size">${t.term.cols} × ${t.term.rows}</span><span class="encoding">UTF-8</span>`
   if (remoteOpen(t)) showMetrics(t)
   if (online) {
@@ -252,8 +254,15 @@ function revealTab() {
 }
 const tabTitle = (host) =>
   host.id === 'cloud' || host.workspace ? tabName(host) : host.name + ' · ' + targetDetail(host)
+function labelTerminal(t) {
+  t.term.textarea.setAttribute('aria-label', tr('终端输入 · {0}', tabTitle(t.host)))
+  if (t.state === 'connecting') {
+    const overlay = $('.connecting-overlay span', t.node)
+    if (overlay) overlay.textContent = tr('正在连接 {0}…', t.host.name)
+  }
+}
 const tabLabel = (t, j) => {
-  const state = t.state === 'open' ? '已连接' : t.state === 'closed' ? '已断开' : '连接中'
+  const state = t.state === 'open' ? tr('已连接') : t.state === 'closed' ? tr('已断开') : tr('连接中')
   return `${j + 1}. ${tabTitle(t.host)} · ${state}`
 }
 // A background socket opening or closing shouldn't replace a focused tab
@@ -285,8 +294,8 @@ export function layout() {
   const focus = $('.shell').classList.contains('focus')
   const toggle = $('.focus-mode')
   toggle.innerHTML = i(focus ? 'Minimize' : 'Maximize')
-  toggle.title = focus ? '退出专注模式 (Esc)' : '专注模式'
-  toggle.setAttribute('aria-label', focus ? '退出专注模式' : '专注模式')
+  toggle.title = focus ? tr('退出专注模式 (Esc)') : tr('专注模式')
+  toggle.setAttribute('aria-label', focus ? tr('退出专注模式') : tr('专注模式'))
   toggle.setAttribute('aria-pressed', focus)
   $('[data-act=clear]').hidden = !tabs.length
   const focused = $('button:focus', bar)?.dataset
@@ -296,7 +305,7 @@ export function layout() {
     .map(
       (t, j) => `<div class="tab ${chosen === t.uid ? 'active' : ''}">
  <button data-act="activate" aria-pressed="${chosen === t.uid}" aria-label="${h(tabLabel(t, j))}" data-id="${t.uid}" title="${h(tabTitle(t.host))}">${i(t.host.id === 'cloud' || t.host.workspace ? 'Cloud' : 'SquareTerminal', 16)}${tabCaption(t.host)}<b class="dot ${t.state}"></b></button>
- ${ib('X', '关闭终端 ' + (j + 1) + ' · ' + tabName(t.host), 'closetab', t.uid)}</div>`,
+ ${ib('X', tr('关闭终端 ') + (j + 1) + ' · ' + tabName(t.host), 'closetab', t.uid)}</div>`,
     )
     .join('')
   // A native picker keeps every session reachable on narrow touch screens
@@ -305,10 +314,10 @@ export function layout() {
     const tab = current()
     const picker = document.createElement('label')
     picker.className = 'tab-picker'
-    picker.title = '切换终端'
+    picker.title = tr('切换终端')
     picker.innerHTML = `<b class="dot ${tab.state}"></b>${tabCaption(tab.host)}
       <small>${tabs.indexOf(tab) + 1}/${tabs.length}</small>${i('ChevronDown', 13)}
-      <select aria-label="切换终端"></select>`
+      <select aria-label="${tr('切换终端')}"></select>`
     const select = $('select', picker)
     tabs.forEach((t, j) => select.add(new Option(tabLabel(t, j), t.uid, false, t === tab)))
     // Let touch users explicitly reselect the visible fallback, too.
@@ -326,15 +335,16 @@ export function layout() {
   $('#no-tab')?.remove()
   if (!tabs.length) {
     const first = !hosts.length
-    const hint = first ? '添加 SSH 主机后，即可从浏览器连接。'
+    const hint = first ? tr('添加 SSH 主机后，即可从浏览器连接。')
       : hosts.some((x) => x.id === 'cloud' || x.workspace)
-        ? '选择 CloudShell 工作空间或 SSH 主机。' : '从主机列表中选择要连接的服务器。'
+        ? tr('选择 CloudShell 工作空间或 SSH 主机。') : tr('从主机列表中选择要连接的服务器。')
     screens.innerHTML = `<div id="no-tab" class="empty">${device()}
-      <h3>${first ? '连接第一台主机' : '打开终端'}</h3><p>${hint}</p>
-      <button class="btn primary" data-act="${first ? 'addhost' : 'palette'}">${i('Plus')}${first ? '添加主机' : '新建终端'}</button></div>`
+      <h3>${first ? tr('连接第一台主机') : tr('打开终端')}</h3><p>${hint}</p>
+      <button class="btn primary" data-act="${first ? 'addhost' : 'palette'}">${i('Plus')}${first ? tr('添加主机') : tr('新建终端')}</button></div>`
   }
   for (const t of tabs) {
     t.node.hidden = t.uid !== chosen
+    labelTerminal(t)
     syncTabStop(t)
   }
   currentHost(current()?.host.id || '')
@@ -375,7 +385,7 @@ function fitTerminal(t) {
 export function fit(focus = false) {
   const t = current()
   if (!t) return
-  if (focus && inputNotice) toast(inputNotice)
+  if (focus && inputNotice) toast(inputNoticeText())
   else if (focus) focusRequest = { tab: t, from: document.activeElement }
   requestAnimationFrame(() => {
     if (t !== current() || page !== 'terminal' || t.node.hidden || !t.node.clientWidth) return
@@ -398,10 +408,16 @@ export function leaveTerminal() {
   const t = current()
   if (remoteOpen(t)) clearMetrics(t)
 }
+function disconnectReason(reason) {
+  return reason ? serviceText(reason) : tr('连接已断开，可点击下方重新连接。')
+}
+function inputNoticeText() {
+  return tr('{0} 已关闭，请选中终端后继续输入', inputNotice)
+}
 function clearInputNotice() {
   if (!inputNotice) return
   const notice = $('#toast')
-  if (notice.textContent === inputNotice) notice.classList.remove('visible')
+  if (notice.textContent === inputNoticeText()) notice.classList.remove('visible')
   inputNotice = ''
 }
 export function activate(uid) {
@@ -447,12 +463,12 @@ function banner(t) {
   t.term.writeln(accent + '>_ ' + end + '\x1b[1mAiSSH ' + end + 'CloudShell' + system + label)
   const expires = t.host.workspace?.expires
   const mode = expires
-    ? '临时目录 · ' + new Date(expires).toLocaleString('sv-SE') + ' 到期删除'
-    : '持久化目录'
+    ? tr('临时目录 · ') + new Date(expires).toLocaleString('sv-SE') + tr(' 到期删除')
+    : tr('持久化目录')
   const home = standalone ? '/config/workspaces/' + t.host.id : '/home/shell'
   t.term.writeln(indent + muted + home + ' · ' + mode + end)
   if (t.host.workspace && !t.host.workspace.network)
-    t.term.writeln(indent + muted + '此空间未联网，ping 和 SSH 等网络命令不可用。' + end)
+    t.term.writeln(indent + muted + tr('此空间未联网，ping 和 SSH 等网络命令不可用。') + end)
   t.term.writeln('')
 }
 function attach(t) {
@@ -463,7 +479,8 @@ function attach(t) {
   const { cols, rows } = term
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws'
   t.node.insertAdjacentHTML('beforeend', `<div class="connecting-overlay" role="status">
-    ${i('LoaderCircle', 18)}<span>正在连接 ${h(t.host.name)}…</span></div>`)
+    ${i('LoaderCircle', 18)}<span></span></div>`)
+  labelTerminal(t)
   const sock = new WebSocket(
     `${scheme}://${location.host}/api/terminal/${encodeURIComponent(t.host.id)}?cols=${cols}&rows=${rows}`,
   )
@@ -477,7 +494,7 @@ function attach(t) {
     term.options.disableStdin = true
     syncTabStop(t)
     term.blur()
-    term.writeln('\r\n\x1b[33m' + message + '\x1b[0m')
+    term.writeln('\r\n\x1b[33m' + disconnectReason(message) + '\x1b[0m')
     connectionChanged(t)
   }
   sock.onmessage = (e) => {
@@ -505,7 +522,8 @@ function attach(t) {
       if (msg.state === 'audit') t.tracked = true
       else {
         t.limited = true
-        toast(t === current() && page === 'terminal' ? msg.message : `${t.host.name} · #${t.record} · ${msg.message}`)
+        const message = serviceText(msg.message)
+        toast(t === current() && page === 'terminal' ? message : `${t.host.name} · #${t.record} · ${message}`)
       }
       if (t === current()) status()
     } else if (msg.state === 'open') {
@@ -521,7 +539,7 @@ function attach(t) {
       if (t === current()) fit()
     } else disconnected(msg.message)
   }
-  sock.onclose = () => disconnected('连接已断开，可点击下方重新连接。')
+  sock.onclose = () => disconnected('')
 }
 // A temporary space can expire without any change to the host payload.
 export function refreshReconnect() {
@@ -534,7 +552,7 @@ export function reconnect(uid) {
   if (!t || t.state !== 'closed') return
   if (!ready(t.host)) {
     refreshReconnect()
-    toast('工作空间当前不可用，请查看空间状态。')
+    toast(tr('工作空间当前不可用，请查看空间状态。'))
     return
   }
   t.socket?.close()
@@ -629,8 +647,8 @@ export function closeTab(uid, byUser = false) {
     // history. Showing that terminal must not authorize it to take input.
     if (!chosen) clearInputNotice()
     else if (!byUser) {
-      inputNotice ||= t.host.name + ' 已关闭，请选中终端后继续输入'
-      if (page === 'terminal') toast(inputNotice)
+      inputNotice ||= t.host.name
+      if (page === 'terminal') toast(inputNoticeText())
     }
   }
   layout()
@@ -763,7 +781,7 @@ function restoreTerminalView(t, { count, scrolled, top, selection }) {
 export function playRecording(id) {
   const root = $('#player')
   const p = (player = { controller: new AbortController(), frames: [] })
-  root.innerHTML = '<small>正在读取会话输出…</small>'
+  root.innerHTML = `<small>${tr('正在读取会话输出…')}</small>`
   async function read() {
     if (player !== p) return
     const offset = p.frames.length
@@ -775,11 +793,11 @@ export function playRecording(id) {
       frames = await api(path, null, 'GET', p.controller.signal)
     } catch (err) {
       if (player !== p) return
-      const message = offset ? '未能加载最后的输出，已保留之前的回放。' : err.message
+      const message = offset ? tr('未能加载最后的输出，已保留之前的回放。') : err.message
       if (!offset) root.replaceChildren()
       $('.record-error', root)?.remove()
       root.insertAdjacentHTML('beforeend', `<div class="record-error" role="alert">${i('Unplug')}<span>${h(message)}</span>
-        <button class="btn" id="retry-recording">重试</button></div>`)
+        <button class="btn" id="retry-recording">${tr('重试')}</button></div>`)
       $('#retry-recording', root).onclick = refresh
       return
     }
@@ -788,7 +806,7 @@ export function playRecording(id) {
     if (frames.length) {
       if (!offset) mountReplay(root, p)
       p.append(frames)
-    } else if (!offset) root.innerHTML = '<p class="explain">暂时没有终端输出</p>'
+    } else if (!offset) root.innerHTML = `<p class="explain">${tr('暂时没有终端输出')}</p>`
   }
   // A terminal can close while its initial snapshot is still in flight.
   // Wait for that read before asking once for the final, committed tail.
@@ -804,10 +822,10 @@ function mountReplay(root, p) {
   root.innerHTML = `<div class="replay-bar">
     <div class="replay-actions">
       <button type="button" class="btn" id="replay"></button>
-      <input type="range" min="0" aria-label="回放进度">
+      <input type="range" min="0" aria-label="${tr('回放进度')}">
       <span class="replay-time"></span>
-      <button class="ib" type="button" id="restart" aria-label="从头回放" title="从头回放">${i('RotateCcw', 16)}</button>
-    </div><span class="read-only">${i('LockKeyhole', 13)}只读</span>
+      <button class="ib" type="button" id="restart" aria-label="${tr('从头回放')}" title="${tr('从头回放')}">${i('RotateCcw', 16)}</button>
+    </div><span class="read-only">${i('LockKeyhole', 13)}${tr('只读')}</span>
   </div><div class="replay"></div>`
   const term = terminal(true),
     fit = new FitAddon.FitAddon()
@@ -835,6 +853,7 @@ function mountReplay(root, p) {
   term.open(surface)
   term.loadAddon(new TerminalHighlight())
   term.textarea.tabIndex = -1
+  term.textarea.setAttribute('aria-label', tr('终端回放（只读）'))
   fit.fit()
   resize.observe(surface)
   // Compress idle time like the original replay. Seeking backwards must
@@ -858,17 +877,17 @@ function mountReplay(root, p) {
     while (next < data.length && data[next].time <= ms) term.write(data[next++].data)
     position = ms
   }
-  range.title = '拖动定位，方向键逐帧查看，空格播放或暂停。长停顿已压缩。'
+  range.title = tr('拖动定位，方向键逐帧查看，空格播放或暂停。长停顿已压缩。')
   function progress(ms) {
     range.value = ms
     range.style.setProperty('--played', 100 * ms / duration + '%')
     const text = format(ms) + ' / ' + format(duration)
     if (clock.textContent !== text) clock.textContent = text
     // A drag previews the time, but the frame is only drawn on release.
-    range.setAttribute('aria-valuetext', seeking ? text : text + '，第 ' + next + ' 帧，共 ' + data.length + ' 帧')
+    range.setAttribute('aria-valuetext', seeking ? text : tr('{0}，第 {1} 帧，共 {2} 帧', text, next, data.length))
   }
   function controls() {
-    toggle.innerHTML = playing ? i('Pause', 15) + '暂停' : i('Play', 15) + (position === duration ? '回放' : '继续')
+    toggle.innerHTML = playing ? i('Pause', 15) + tr('暂停') : i('Play', 15) + (position === duration ? tr('回放') : tr('继续'))
   }
   function tick() {
     if (player !== p) return
@@ -929,7 +948,7 @@ function mountReplay(root, p) {
     }
     if (follow) draw(duration)
     if (!duration) {
-      actions.textContent = '终端输出'
+      actions.textContent = tr('终端输出')
       return
     }
     if (!range.isConnected) actions.replaceChildren(...buttons)

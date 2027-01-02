@@ -2,11 +2,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 
-// The browser module lives in a package without a Node module type.
-const file = new URL('../../web/client-guide.js', import.meta.url)
-const { clientGuide } = await import('data:text/javascript;base64,' + readFileSync(file).toString('base64'))
+import { clientGuide } from '../../web/client-guide.js'
+import { setLanguage } from '../../web/i18n.js'
+
 const site = 'https://ssh.example.com:8444'
 const retiredAccess = /巡检|get_host_info|\/api\/inspect|\bCLI\b|本地\s*MCP|\bstdio\b|aissh-local|AISSH_PROFILE|\.config\/aissh\/(codex|claude)\.json|\baissh["']?\s+mcp\b/
 
@@ -69,41 +69,46 @@ test('the API guide verifies the token before any task submission', () => {
 })
 
 for (const sh of ['/bin/bash', '/bin/zsh']) {
-  test(sh + ' keeps references literal during registration and credentials out of argv', { skip: !existsSync(sh) }, () => {
-    // Only shell builtins and stubs. Even an expanded environment reference
-    // or empty input must never turn into an argument or a new connection.
-    const run = (command, input = 'sample\n') => {
-      const script = `
-        codex() {
-          if [[ $1 == mcp ]]; then printf '%s\\n' "$@"
-          elif [[ $AISSH_MCP_TOKEN == sample ]]; then printf '%s\\n' "$@" connected
-          fi
-        }
-        claude() { codex "$@"; }
-        curl() {
-          IFS= read -r header
-          [[ $header == 'Authorization: Bearer sample' ]] && printf '%s\\n' "$@"
-        }
-        ${command}`
-      const flags = sh.endsWith('zsh') ? ['-f'] : ['--noprofile', '--norc']
-      const r = spawnSync(sh, [...flags, '-c', script], {
-        input, encoding: 'utf8', env: { PATH: '', HOME: '/mock home', AISSH_MCP_TOKEN: 'ambient' },
-      })
-      assert.equal(r.stderr, '')
-      assert.doesNotMatch(r.stdout, /sample|ambient/)
-      return r.stdout.trim().split('\n')
-    }
-    for (const tool of ['codex', 'claude']) {
-      const [add, launch] = clientGuide(site, 'remote', tool).steps
-      assert.deepEqual(run(add.command), tool === 'claude'
-        ? ['mcp', 'add', '--transport', 'http', 'aissh-remote', site + '/mcp', '--header', 'Authorization: Bearer ${AISSH_MCP_TOKEN}']
-        : ['mcp', 'add', 'aissh-remote', '--bearer-token-env-var=AISSH_MCP_TOKEN', '--url', site + '/mcp'])
-      const start = run(launch.command)
-      assert.ok(start.at(-1).includes('connected'))
-      if (tool === 'codex') assert.equal(start.at(-2), 'shell_environment_policy.filters.AISSH_MCP_TOKEN="exclude"')
-      assert.doesNotMatch(run(launch.command, '\n').join(), /connected/)
-    }
-    const api = clientGuide(site, 'api')
-    assert.deepEqual(run(api.steps[1].command).slice(-5), ['-q', '-fsS', '-H', '@-', site + '/api/doctor'])
-  })
+  for (const locale of ['zh-CN', 'en']) {
+    const name = sh + ' (' + locale + ') keeps references literal during registration and credentials out of argv'
+    test(name, { skip: !existsSync(sh) }, (t) => {
+      setLanguage(locale)
+      t.after(() => setLanguage('zh-CN'))
+      // Only shell builtins and stubs. Even an expanded environment reference
+      // or empty input must never turn into an argument or a new connection.
+      const run = (command, input = 'sample\n') => {
+        const script = `
+          codex() {
+            if [[ $1 == mcp ]]; then printf '%s\\n' "$@"
+            elif [[ $AISSH_MCP_TOKEN == sample ]]; then printf '%s\\n' "$@" connected
+            fi
+          }
+          claude() { codex "$@"; }
+          curl() {
+            IFS= read -r header
+            [[ $header == 'Authorization: Bearer sample' ]] && printf '%s\\n' "$@"
+          }
+          ${command}`
+        const flags = sh.endsWith('zsh') ? ['-f'] : ['--noprofile', '--norc']
+        const r = spawnSync(sh, [...flags, '-c', script], {
+          input, encoding: 'utf8', env: { PATH: '', HOME: '/mock home', AISSH_MCP_TOKEN: 'ambient' },
+        })
+        assert.equal(r.stderr, '')
+        assert.doesNotMatch(r.stdout, /sample|ambient/)
+        return r.stdout.trim().split('\n')
+      }
+      for (const tool of ['codex', 'claude']) {
+        const [add, launch] = clientGuide(site, 'remote', tool).steps
+        assert.deepEqual(run(add.command), tool === 'claude'
+          ? ['mcp', 'add', '--transport', 'http', 'aissh-remote', site + '/mcp', '--header', 'Authorization: Bearer ${AISSH_MCP_TOKEN}']
+          : ['mcp', 'add', 'aissh-remote', '--bearer-token-env-var=AISSH_MCP_TOKEN', '--url', site + '/mcp'])
+        const start = run(launch.command)
+        assert.ok(start.at(-1).includes('connected'))
+        if (tool === 'codex') assert.equal(start.at(-2), 'shell_environment_policy.filters.AISSH_MCP_TOKEN="exclude"')
+        assert.doesNotMatch(run(launch.command, '\n').join(), /connected/)
+      }
+      const api = clientGuide(site, 'api')
+      assert.deepEqual(run(api.steps[1].command).slice(-5), ['-q', '-fsS', '-H', '@-', site + '/api/doctor'])
+    })
+  }
 }
