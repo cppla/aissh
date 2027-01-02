@@ -15,7 +15,7 @@ import (
 
 // Source archives and Docker builds need no Git checkout. A VCS stamp,
 // when available, distinguishes local builds of the same release.
-const releaseVersion = "2.0.1"
+const releaseVersion = "2.1.0"
 
 var appVersion = buildVersion()
 var versionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$`)

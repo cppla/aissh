@@ -58,7 +58,7 @@ def package(directory, name, binary):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("version", help="release tag matching doctor.go, e.g. v2.0.1")
+    parser.add_argument("version", help="release tag matching doctor.go, e.g. v2.1.0")
     parser.add_argument("output", type=Path, help="new or empty output directory")
     args = parser.parse_args()
     source = (ROOT / "doctor.go").read_text(encoding="utf-8")

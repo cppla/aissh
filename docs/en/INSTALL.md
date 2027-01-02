@@ -52,7 +52,7 @@ GOBIN="$HOME/.local/bin" go install github.com/cppla/aissh/v2@latest &&
   "$HOME/.local/bin/aissh" version
 ```
 
-To pin a release, replace `@latest` with a specific version such as `@v2.0.1`.
+To pin a release, replace `@latest` with a specific version such as `@v2.1.0`.
 
 ## Check inspection support before signing in
 
@@ -62,9 +62,9 @@ Skip this step if you only manage tasks. This command prints local help without 
 "$HOME/.local/bin/aissh" inspect -h
 ```
 
-The v2.0.1 release lacks `inspect`. If the CLI reports an unknown command, keep the token read-only and use remote MCP or the HTTP API. An older `doctor` may also report incomplete server information when it receives a read-only inspection token.
+The CLI includes `inspect` starting with v2.1.0. If the command is unknown, upgrade the CLI using the steps above. The v2.0.1 client can also report incomplete server information for a valid read-only token. Keep the token read-only. You can also inspect hosts through remote MCP or the HTTP API.
 
-To build a CLI with inspection support, use Go 1.26 or later in the AiSSH source directory containing `inspection_client.go`. This replaces the installed executable.
+To build from source, use Go 1.26 or later in the root directory of AiSSH v2.1.0 or newer. This replaces the installed executable.
 
 ```sh
 mkdir -p "$HOME/.local/bin" &&
@@ -93,7 +93,7 @@ These checks do not run SSH commands.
 
 ## Inspect Linux hosts
 
-Check that the output of `doctor` confirms support for `inspect`. If the confirmation is missing, check both the CLI and server versions. Replace the examples with 1 to 10 distinct IDs from `hosts`.
+Check that the output of `doctor` confirms support for `inspect`. If the confirmation is missing, check both the CLI and server versions. Replace the examples with 1 to 10 distinct Linux SSH host IDs from `hosts`. Match them to the target IDs shown in the expanded token details in the web app.
 
 ```sh
 "$HOME/.local/bin/aissh" inspect ID1 ID2

@@ -55,7 +55,7 @@
 
 核对版本号是否与下载页一致。下文使用绝对路径，无需修改 `PATH`。
 
-如果已安装 Go 1.26 或更高版本，也可跳过下载包，直接安装最新的 v2 版。请保留 `/v2`，省略它会安装旧版。需要指定版本时可把 `@latest` 换成 `@v2.0.1`。
+如果已安装 Go 1.26 或更高版本，也可跳过下载包，直接安装最新的 v2 版。请保留 `/v2`，省略它会安装旧版。需要指定版本时可把 `@latest` 换成 `@v2.1.0`。
 
 ```sh
 GOBIN="$HOME/.local/bin" go install github.com/cppla/aissh/v2@latest &&
@@ -70,9 +70,9 @@ GOBIN="$HOME/.local/bin" go install github.com/cppla/aissh/v2@latest &&
 "$HOME/.local/bin/aissh" inspect -h
 ```
 
-v2.0.1 安装包没有 `inspect`。如果提示「未知命令」，可保留只读权限，使用[远程 MCP](ACCESS.md) 或 [HTTP API](API.md#批量巡检)。旧版 `doctor` 遇到只读巡检令牌时也可能提示「服务端自检信息不完整」。
+v2.1.0 起的安装包包含 `inspect`。如果提示「未知命令」，请按上面的步骤更新 CLI。v2.0.1 使用只读令牌时，`doctor` 还可能误报「服务端自检信息不完整」。可继续使用只读权限，通过[远程 MCP](ACCESS.md) 或 [HTTP API](API.md#批量巡检) 巡检。
 
-如需使用 CLI，在含有 `inspection_client.go` 的 AiSSH 源码根目录用 Go 1.26 或更高版本构建。下方命令会替换已安装的客户端。
+如需从源码构建，请在 AiSSH v2.1.0 或更新版本的源码根目录使用 Go 1.26 或更高版本。下方命令会替换已安装的客户端。
 
 ```sh
 mkdir -p "$HOME/.local/bin" &&

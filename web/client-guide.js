@@ -74,7 +74,7 @@ function cliGuide(origin) {
         command: install, label: '复制安装命令',
         check: {
           title: '需要巡检？登录前先检查客户端',
-          hint: '下方命令只显示本机帮助。v2.0.1 安装包没有 inspect。若提示「未知命令」，请保留只读权限，使用远程 MCP 或 API。',
+          hint: '下方命令只显示本机帮助。若提示「未知命令」，请升级到 v2.1.0 或更新版本。保留只读权限，也可使用远程 MCP 或 API。',
           command: check, label: '复制巡检检查命令',
         },
       },
@@ -90,7 +90,7 @@ function cliGuide(origin) {
       },
     ],
     prompt: `请通过本机 AiSSH CLI 连接 ${origin}。${privacy}\n${setup}` +
-      `如需巡检，登录前先用 ${check} 查看本机帮助。v2.0.1 安装包不支持 inspect。若提示未知命令，请停止并提醒我可用远程 MCP 或 API，不要扩大权限。\n` +
+      `如需巡检，登录前先用 ${check} 查看本机帮助。若提示未知命令，请停止并提醒我升级到 v2.1.0 或更新版本，也可使用远程 MCP 或 API，不要扩大权限。\n` +
       `登录由我完成，请勿查看配置文件。先运行 ${binary} doctor 核对地址与授权，再用 ${binary} hosts 查目标 ID。${approval}${inspect(binary + ' inspect ID1 ID2')}`,
   }
 }

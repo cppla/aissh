@@ -146,9 +146,9 @@ GOBIN="$HOME/.local/bin" go install github.com/cppla/aissh/v2@latest &&
   "$HOME/.local/bin/aissh" version
 ```
 
-如需固定版本，把 `@latest` 换成 `@v2.0.1`。需要构建当前检出的版本时，在仓库根目录执行 `go build -trimpath -o "$HOME/.local/bin/aissh" .`。
+如需固定版本，把 `@latest` 换成 `@v2.1.0`。需要构建当前检出的版本时，在仓库根目录执行 `go build -trimpath -o "$HOME/.local/bin/aissh" .`。
 
-**巡检前先检查客户端。** 运行 `"$HOME/.local/bin/aissh" inspect -h` 查看本机帮助，无需令牌。v2.0.1 安装包没有 `inspect`，使用只读巡检令牌时，旧版 `doctor` 还可能提示「服务端自检信息不完整」。可保留只读权限，使用远程 MCP 或 HTTP API，或按[安装指南](INSTALL.md#巡检前检查客户端)从源码构建。
+**巡检前先检查客户端。** 运行 `"$HOME/.local/bin/aissh" inspect -h` 查看本机帮助，无需令牌。若提示「未知命令」，请按[安装指南](INSTALL.md#巡检前检查客户端)升级到 v2.1.0 或更新版本。保留只读权限，也可使用远程 MCP 或 HTTP API。
 
 首次登录使用工作台根地址，省略 `/mcp` 和 `/api`。单独执行下方命令，在隐藏提示处输入 CLI 专用令牌。已有有效配置可跳过登录。
 
@@ -165,15 +165,13 @@ GOBIN="$HOME/.local/bin" go install github.com/cppla/aissh/v2@latest &&
 
 **本地文件含明文令牌。** `login` 验证成功后把地址和令牌写入 `~/.config/aissh/profile.json`。新建目录权限为 `0700`，文件为 `0600`，对组或其他用户开放的配置文件会被拒绝。不要同步、提交或分享文件。同一系统账号运行的其他程序仍可能读取它。使用 `AISSH_PROFILE` 可指定独立文件。若不希望保存明文，可跳过 `login`，由密码管理器向进程同时提供 `AISSH_URL` 和 `AISSH_TOKEN`。这两个变量优先于文件，不能只设置其中一个。
 
-`doctor` 只读检查版本、授权目标数、审批方式和有效期，不连接 SSH 或提交命令。
+`doctor` 只读检查版本、授权目标数、审批方式和有效期，不连接 SSH 或提交命令。巡检前请确认自检结果显示「支持主机巡检」。
 
 **批量巡检**　从 `hosts` 返回值中复制真实 ID，替换示例的 `ID1`、`ID2`。`inspect` 输出 JSON，每个目标独立报告状态。逐条审批时建议加 `-key`，丢失回执后可原样重试。重试以外请换新标识。用 `aissh task 123` 查看已批准的原任务，将 `123` 换为收到的 `task_id`。
 
 ```sh
 "$HOME/.local/bin/aissh" inspect -key check-01 ID1 ID2
 ```
-
-若旧版 CLI 提示未知命令，请更新到包含 `inspect` 的版本，或按上面的源码构建说明安装。也可直接使用远程 MCP 或 HTTP API。
 
 从 v2.0.1 起，使用有命令权限的令牌、工作台支持共享备注且管理员已为主机开启共享时，`hosts` 会在授权范围内返回 `memo.note` 和 `memo.tags`。用 `-q '#生产'` 只匹配共享标签，保留引号，避免 shell 把 `#` 当成注释。关闭共享后，下次查询不再返回备注和标签。执行命令前仍需核对目标 ID。
 

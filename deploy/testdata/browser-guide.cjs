@@ -102,7 +102,7 @@ module.exports = ({ login, url }) => {
     assert.ok((await copy('复制登录命令')).includes(url))
     const cli = await copy('复制给 AI')
     assert.ok(cli.includes(downloads))
-    assert.match(cli, /inspect -h.*未知命令/)
+    assert.match(cli, /inspect -h.*未知命令.*升级到 v2\.1\.0/)
     assert.doesNotMatch(cli, /mcp add|AISSH_MCP_TOKEN/)
     await button('API').click()
     await checkMode('api', url + '/api/doctor')
