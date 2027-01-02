@@ -87,6 +87,9 @@ func (a *App) wrap(admin bool, fn endpoint) http.HandlerFunc {
 		if e == nil && admin && !u.Admin {
 			e = fail(403, "仅允许管理员网页登录")
 		}
+		if e == nil && u.Inspect && r.Pattern != "GET /api/hosts" && r.Pattern != "POST /api/inspect" {
+			e = fail(403, "只读巡检令牌仅可列出 SSH 主机和查询主机概览")
+		}
 		if e == nil {
 			e = fn(w, r, u)
 		}
@@ -126,6 +129,13 @@ func (a *App) router() http.Handler {
 		if e != nil {
 			return e
 		}
+		if u.Inspect {
+			names := make([]object, len(h))
+			for i, host := range h {
+				names[i] = object{"id": host.ID, "name": host.Name}
+			}
+			return reply(w, names)
+		}
 		return reply(w, h)
 	})
 	admin("POST /api/hosts", a.saveHost)
@@ -140,6 +150,7 @@ func (a *App) router() http.Handler {
 	admin("GET /api/terminal/{id}", a.terminal)
 	admin("POST /api/batches", a.submitBatch)
 	admin("GET /api/batches/{request}", a.batchStatus)
+	authenticated("POST /api/inspect", a.inspectHosts)
 	authenticated("POST /api/tasks", a.submit)
 	authenticated("POST /api/tasks/{id}/{action}", a.taskAction)
 	list := func(w http.ResponseWriter, r *http.Request, u Actor) error {

@@ -82,6 +82,61 @@ module.exports = ({ login, targetFixture, url }) => {
     assert.deepEqual(connections, ['cloud'])
   })
 
+  // ResizeObserver moves the session picker into the active tab. A generic
+  // :visible match can capture the desktop button just before it is hidden.
+  async function activeTabLabel(p, width, multiple) {
+    await p.setViewportSize({ width, height: 844 })
+    const control = multiple && width <= 665 ? '.tab-picker' : '[data-act=activate]'
+    const label = p.locator(`#tabs .active > ${control} > span`)
+    await label.waitFor()
+    return label
+  }
+
+  test('mobile terminal keeps short active names and SSH port differences readable', async (t) => {
+    const api = { name: 'api', user: 'ops', address: 'east.example', port: 22 }
+    const { p, connections } = await targetFixture(t, [
+      { ...api, id: 'primary' }, { ...api, id: 'alternate', port: 2222 },
+    ])
+    const check = async (name, multiple) => {
+      for (const width of [390, 320, 375, 381, 421, 461, 500]) {
+        const label = await activeTabLabel(p, width, multiple)
+        assert.equal(await label.textContent(), name)
+        assert.ok(await label.evaluate((el) => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth + 1),
+          `active tab must show ${name} at ${width}px`)
+        assert.ok(await p.locator('.tools [data-act=newtask]').isVisible())
+        assert.ok(await p.locator('.tools [data-act=batch]').isVisible())
+      }
+    }
+    await check('CloudShell', false)
+    await p.setViewportSize({ width: 1280, height: 820 })
+    await p.locator('#sidebar [data-act=connect][data-id=alternate]').click()
+    await p.locator('#statusbar .connection.open').waitFor()
+    await check('api:2222', true)
+    assert.deepEqual(connections, ['cloud', 'alternate'])
+  })
+
+  test('long matching SSH tab names leave the distinguishing port visible', async (t) => {
+    const base = { name: '同名节点 · East cluster primary read replica', user: 'ops', address: 'east.example' }
+    const { p, connections } = await targetFixture(t, [
+      { ...base, id: 'primary', port: 22 }, { ...base, id: 'alternate', port: 62222 },
+    ])
+    await p.locator('#sidebar [data-act=connect][data-id=alternate]').click()
+    await p.locator('#statusbar .connection.open').waitFor()
+    for (const width of [1280, 820, 390, 320]) {
+      const label = await activeTabLabel(p, width, true)
+      assert.equal(await label.textContent(), base.name + ':62222')
+      assert.ok(await label.evaluate((el) => {
+        const port = document.createRange()
+        port.setStart(el.lastChild, el.lastChild.length - ':62222'.length)
+        port.setEndAfter(el.lastChild)
+        const rect = port.getBoundingClientRect()
+        const box = el.getBoundingClientRect()
+        return rect.width > 0 && rect.left >= box.left - 1 && rect.right <= box.right + 1
+      }), `SSH port must remain visible at ${width}px`)
+    }
+    assert.deepEqual(connections, ['cloud', 'alternate'])
+  })
+
   test('sidebar and terminal labels distinguish SSH ports and identical entries', async (t) => {
     const host = { name: 'api', user: 'ops', address: 'east.example', port: 22 }
     const { p, connections } = await targetFixture(t, [

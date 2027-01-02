@@ -287,7 +287,7 @@ func (a *App) authenticate(r *http.Request) (Actor, error) {
 func (a *App) tokenActor(ctx context.Context, col, s string) (Actor, error) {
 	var u Actor
 	var hosts string
-	err := a.db.QueryRowContext(ctx, "SELECT id,name,hosts,auto,expires FROM tokens WHERE "+col+"=? AND expires>? AND revoked=0", s, now()).Scan(&u.ID, &u.Name, &hosts, &u.Auto, &u.Expires)
+	err := a.db.QueryRowContext(ctx, "SELECT id,name,hosts,auto,inspect,expires FROM tokens WHERE "+col+"=? AND expires>? AND revoked=0", s, now()).Scan(&u.ID, &u.Name, &hosts, &u.Auto, &u.Inspect, &u.Expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return u, fail(401, "令牌无效、已过期或已撤销")
 	}
@@ -303,6 +303,7 @@ type tokenInfo struct {
 	Name    string   `json:"name"`
 	Hosts   []string `json:"hosts"`
 	Auto    bool     `json:"auto"`
+	Inspect bool     `json:"inspect"`
 	Created int64    `json:"created"`
 	Expires int64    `json:"expires"`
 	Used    int64    `json:"used"`
@@ -327,6 +328,7 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 			Name      string   `json:"name"`
 			Hosts     []string `json:"hosts"`
 			Auto      bool     `json:"auto"`
+			Inspect   bool     `json:"inspect"`
 			Days      int      `json:"days"`
 		}
 		if e := decode(w, r, &in); e != nil {
@@ -342,6 +344,9 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 		if !validName(in.Name) || len(in.Hosts) == 0 || in.Days < 1 || in.Days > 365 {
 			return fail(400, "请填写名称、有效期并选择目标")
 		}
+		if in.Inspect && in.Auto {
+			return fail(400, "只读巡检与自动执行不能同时启用")
+		}
 		slices.Sort(in.Hosts)
 		in.Hosts = slices.Compact(in.Hosts)
 		unlock := lockUntilReply(&a.tasksMu)
@@ -351,7 +356,12 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 			// Target removal can shrink a grant. Match the original request
 			// before checking whether its targets are still available.
 			requestHash = digest(in.RequestID)
-			contentHash = digest(string(jsonBytes([]any{in.Name, in.Hosts, in.Auto, in.Days})))
+			// Preserve the hashes of pre-inspection requests across upgrades.
+			content := []any{in.Name, in.Hosts, in.Auto, in.Days}
+			if in.Inspect {
+				content = append(content, "inspect")
+			}
+			contentHash = digest(string(jsonBytes(content)))
 			var original, id string
 			var expires, revoked int64
 			err := a.db.QueryRowContext(r.Context(), `SELECT r.content_hash,t.id,t.expires,t.revoked
@@ -369,6 +379,9 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 			}
 		}
 		for _, id := range in.Hosts {
+			if in.Inspect && !isSSHHostID(id) {
+				return fail(400, "只读巡检仅支持 SSH 主机")
+			}
 			if _, err := a.host(id); err != nil {
 				return err
 			}
@@ -381,7 +394,7 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 			return e
 		}
 		defer tx.Rollback()
-		if _, e = tx.Exec("INSERT INTO tokens(id,name,hash,hosts,auto,created,expires) VALUES(?,?,?,?,?,?,?)", id, in.Name, digest(raw), string(jsonBytes(in.Hosts)), in.Auto, now(), expires); e != nil {
+		if _, e = tx.Exec("INSERT INTO tokens(id,name,hash,hosts,auto,inspect,created,expires) VALUES(?,?,?,?,?,?,?,?)", id, in.Name, digest(raw), string(jsonBytes(in.Hosts)), in.Auto, in.Inspect, now(), expires); e != nil {
 			return e
 		}
 		if requestHash != "" {
@@ -392,6 +405,8 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 		mode := "逐条审批"
 		if in.Auto {
 			mode = "自动执行"
+		} else if in.Inspect {
+			mode = "只读巡检"
 		}
 		if e = authEvent(tx, u, "access", "创建令牌 "+in.Name+" ["+id+"] · "+mode+" · "+strings.Join(in.Hosts, ", ")); e != nil {
 			return e
@@ -433,7 +448,7 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 		return reply(w, map[string]bool{"ok": true})
 	default:
 		list := []tokenInfo{}
-		rows, e := a.db.QueryContext(r.Context(), "SELECT id,name,hosts,auto,created,expires,used,revoked FROM tokens ORDER BY created DESC")
+		rows, e := a.db.QueryContext(r.Context(), "SELECT id,name,hosts,auto,inspect,created,expires,used,revoked FROM tokens ORDER BY created DESC")
 		if e != nil {
 			return e
 		}
@@ -441,7 +456,7 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request, u Actor) error {
 		for rows.Next() {
 			var v tokenInfo
 			var h string
-			if e = rows.Scan(&v.ID, &v.Name, &h, &v.Auto, &v.Created, &v.Expires, &v.Used, &v.Revoked); e != nil {
+			if e = rows.Scan(&v.ID, &v.Name, &h, &v.Auto, &v.Inspect, &v.Created, &v.Expires, &v.Used, &v.Revoked); e != nil {
 				return e
 			}
 			if e = json.Unmarshal([]byte(h), &v.Hosts); e != nil {

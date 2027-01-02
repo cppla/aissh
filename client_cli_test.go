@@ -50,6 +50,20 @@ func TestCLINoLocalMCP(t *testing.T) {
 	}
 }
 
+func TestCLIInspectionHelp(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestNativeCommandArgs$")
+	cmd.Env = []string{"GOMAXPROCS=2", "AISSH_TEST_NATIVE_CMD=inspect --help", "AISSH_PROFILE=" + t.TempDir()}
+	data, err := cmd.CombinedOutput()
+	must(t, err)
+	for _, part := range []string{"aissh hosts", "aissh inspect [-key KEY] ID [ID ...]", "state", "task_id", "host_key_mismatch"} {
+		if !strings.Contains(string(data), part) {
+			t.Errorf("inspection help missing %q", part)
+		}
+	}
+}
+
 func TestCLIRejectsInvalidArgumentsBeforeRequest(t *testing.T) {
 	var calls atomic.Int32
 	cliServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -60,6 +74,14 @@ func TestCLIRejectsInvalidArgumentsBeforeRequest(t *testing.T) {
 		{"task", "9223372036854775808"}, {"cancel", "9999999999999999999999"},
 		{"task", "-1"}, {"cancel", "0"}, {"task", "abc"},
 		{"hosts", "extra"}, {"tasks", "extra"},
+		{"inspect"}, {"inspect", ""}, {"inspect", " a"}, {"inspect", "a", "a"}, {"inspect", "cloud"},
+		{"inspect", "cs-0123456789abcdef01234567"}, {"inspect", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"},
+		{"inspect", "-key", strings.Repeat("k", 101), "a"}, {"inspect", "-key", " ", "a"},
+		{"inspect", "-key", "", "a"}, {"inspect", "--key=", "a"},
+		{"inspect", "-key", "first", "--key=other", "a"},
+		{"run", "-key", "", "cloud", "pwd"}, {"run", "--key=", "cloud", "pwd"},
+		{"run", "-key", " retry", "cloud", "pwd"}, {"run", "-key", "retry ", "cloud", "pwd"},
+		{"run", "-no-wait", "-key", "first", "-key", "other", "cloud", "pwd"},
 		{"task", "-tail", "0", "1"}, {"task", "-tail", "-1", "1"},
 		{"task", "-before", "3", "1"}, {"task", "-tail", "3", "-before", "-1", "1"},
 		{"task", "-tail", "3", "-before", "0", "1"},

@@ -1177,6 +1177,8 @@ summary small { flex: none; font-weight: 400; font-size: 11px; padding: 0 2px; m
   gap: 7px;
 }
 .tab span { max-width: 154px; }
+.tab .tab-endpoint { display: flex; }
+.tab-endpoint bdi { overflow: hidden; text-overflow: ellipsis; }
 #tabs.paged .tab span, .tab:only-child span { max-width: none; }
 .tab .ib { width: 26px; height: 26px; color: var(--dim); border-radius: 6px; }
 .tab .ib .icon { width: 14px; }
@@ -1404,14 +1406,18 @@ summary small { flex: none; font-weight: 400; font-size: 11px; padding: 0 2px; m
   #statusbar .path { font-size: 11px; }
   .tools .btn { padding-inline: 9px; }
 }
+/* Prioritize the active host and port as the terminal toolbar narrows. */
+@media (max-width: 500px) {
+  .tools .btn { padding: 0; width: 34px; justify-content: center; }
+  .tools .btn span { display: none; }
+}
 @media (max-width: 460px) {
   .tools > .ib:not(.focus-mode) { display: none; }
   #statusbar #to-bottom { width: 32px; background: var(--active); }
   #to-bottom span { display: none; }
 }
 @media (max-width: 420px) {
-  .tabbar:has(.tab-picker) .tools .btn { padding: 0; width: 34px; }
-  .tabbar:has(.tab-picker) .tools .btn span { display: none; }
+  .tab-picker { padding-inline: 5px 2px; gap: 3px; }
   /* A disconnected session needs room for both the address and the actions. */
   #statusbar:has([data-act='reconnect']) {
     display: grid;
@@ -1424,15 +1430,14 @@ summary small { flex: none; font-weight: 400; font-size: 11px; padding: 0 2px; m
   #statusbar [data-act='detail'] { justify-self: end; }
 }
 @media (max-width: 374px) {
-  .tools .btn { padding: 0; width: 34px; justify-content: center; }
-  .tools .btn span { display: none; }
   .tab > button:first-child .icon { display: none; }
 }
 @media (max-width: 359px) {
   .top { padding-inline: 8px; }
   .top nav button { font-size: 12px; padding-inline: 7px; }
-  .tab > button:first-child { gap: 5px; padding-inline: 7px; }
-  .tab-picker { font-size: 12px; gap: 4px; padding-inline: 7px 2px; }
+  .tab { padding-right: 0; }
+  .tab > button:first-child { gap: 4px; padding-inline: 5px; }
+  .tab-picker { font-size: 12px; padding-right: 0; }
   #statusbar { gap: 6px; padding-inline: 9px; }
   #statusbar:has(.connection.open) [data-act='detail'] .icon { display: none; }
 }

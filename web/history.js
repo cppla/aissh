@@ -61,9 +61,9 @@ export function historyEntry(v, previous) {
   const [label, icon] = initiators[by] || ['未知', 'CircleHelp']
   const actor = v.actor || label
   const source = [actor === label ? '' : label, v.source].filter(Boolean).join(' · ')
-  const command = v.kind === 'command' || v.kind === 'task'
+  const command = v.kind === 'command' || (v.kind === 'task' && !v.inspection)
   const type = kinds[v.kind] || '操作'
-  const detail = (v.detail || type).replace(/^(.{96}).+$/su, '$1…')
+  const detail = v.inspection ? '只读巡检 · 主机概览' : (v.detail || type).replace(/^(.{96}).+$/su, '$1…')
   return `<div class="history-entry">
     ${day ? `<h2>${dayFormat.format(v.at)} <span>${weekday.format(v.at)}</span></h2>` : ''}
     <button type="button" class="record" data-act="detail" data-id="${h(v.id)}">
@@ -71,7 +71,7 @@ export function historyEntry(v, previous) {
       <span class="history-meta">${detail === type ? '' : h(type)}<code>#${h(v.id)}</code><span class="history-hint">详情</span>${v.code == null ? '' : `<code>exit ${h(v.code)}</code>`}</span>
       <time title="${stamp}"><span class="history-hint">${stamp.slice(0, 10)} </span>${stamp.slice(11)}</time>
       ${status(v.state)}
-      <span class="history-node">${i(kindIcons[v.kind] || 'FileText', 16)}</span>
+      <span class="history-node">${i(kindIcons[v.inspection ? 'inspect' : v.kind] || 'FileText', 16)}</span>
       <span class="history-actor ${by}" title="${h(actor)}">${i(icon, 15)}<bdi>${h(actor)}</bdi>
         ${source ? `<span class="history-source">${h(source)}</span>` : ''}
       </span>

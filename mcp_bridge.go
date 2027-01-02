@@ -16,6 +16,7 @@ type mcpBridge struct {
 	api                       http.Handler
 	authorization, remoteAddr string
 	done                      <-chan struct{}
+	inspectOnly               bool
 }
 
 // This mark only travels within the server. External API clients cannot
@@ -33,20 +34,22 @@ func remoteMCPProfile(api http.Handler, r *http.Request, origin string) profile 
 		URL: strings.TrimRight(origin, "/"),
 		bridge: &mcpBridge{
 			api: api, authorization: r.Header.Get("Authorization"),
-			remoteAddr: addr, done: r.Context().Done(),
+			remoteAddr: addr, done: r.Context().Done(), inspectOnly: mcpInspectOnly(r),
 		},
 	}
 }
 
-// Only the five tool operations are available. Tool arguments go into JSON
+// Only the registered tool routes are available. Tool arguments go into JSON
 // or query parameters, never into arbitrary routes.
-var mcpAPIPath = regexp.MustCompile(`^(GET /api/(hosts|tasks(/[1-9][0-9]*)?)|POST /api/tasks(/[1-9][0-9]*/cancel)?)$`)
+var mcpTaskPath = regexp.MustCompile(`^(GET /api/tasks(/[1-9][0-9]*)?|POST /api/tasks(/[1-9][0-9]*/cancel)?)$`)
 
 func (b *mcpBridge) call(req *http.Request) (*http.Response, error) {
 	if err := req.Context().Err(); err != nil {
 		return nil, err
 	}
-	if b.api == nil || !mcpAPIPath.MatchString(req.Method+" "+req.URL.EscapedPath()) {
+	route := req.Method + " " + req.URL.EscapedPath()
+	common := route == "GET /api/hosts" || route == "POST /api/inspect"
+	if b.api == nil || !common && (b.inspectOnly || !mcpTaskPath.MatchString(route)) {
 		return nil, errors.New("MCP 接口不可用")
 	}
 	if !strings.HasPrefix(b.authorization, "Bearer ") {

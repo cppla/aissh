@@ -246,8 +246,8 @@ func TestMCPContract(t *testing.T) {
 
 func checkMCPToolSchemas(t *testing.T, tools []*mcp.Tool) {
 	t.Helper()
-	if len(tools) != 5 {
-		t.Fatalf("expected five tools, got %d", len(tools))
+	if len(tools) != 6 {
+		t.Fatalf("expected six tools, got %d", len(tools))
 	}
 	byName := map[string]*mcp.Tool{}
 	for _, tool := range tools {
@@ -255,15 +255,16 @@ func checkMCPToolSchemas(t *testing.T, tools []*mcp.Tool) {
 	}
 	for name, required := range map[string][]string{
 		"list_hosts": nil, "run_command": {"command", "target"}, "list_tasks": nil,
-		"get_task": {"id"}, "cancel_task": {"id"},
+		"get_task": {"id"}, "cancel_task": {"id"}, "get_host_info": {"targets"},
 	} {
 		tool := byName[name]
 		if tool == nil || tool.Description == "" || tool.OutputSchema == nil {
 			t.Fatalf("missing tool or metadata for %s", name)
 		}
 		readOnly := name == "list_tasks" || name == "list_hosts" || name == "get_task"
+		destructive := name == "run_command" || name == "cancel_task"
 		if tool.Annotations == nil || tool.Annotations.ReadOnlyHint != readOnly ||
-			!readOnly && (tool.Annotations.DestructiveHint == nil || !*tool.Annotations.DestructiveHint) {
+			!readOnly && (tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint != destructive) {
 			t.Fatalf("incorrect tool annotations for %s", name)
 		}
 		if !readOnly && tool.Annotations.IdempotentHint != (name == "cancel_task") {
@@ -272,7 +273,12 @@ func checkMCPToolSchemas(t *testing.T, tools []*mcp.Tool) {
 		var schema struct {
 			Type       string
 			Required   []string
-			Properties map[string]struct{ Type string }
+			Properties map[string]struct {
+				Type               string
+				MinItems, MaxItems int
+				UniqueItems        bool
+				Items              struct{ Type string }
+			}
 		}
 		must(t, json.Unmarshal(jsonBytes(tool.InputSchema), &schema))
 		slices.Sort(schema.Required)
@@ -281,6 +287,12 @@ func checkMCPToolSchemas(t *testing.T, tools []*mcp.Tool) {
 		}
 		fields := required
 		switch name {
+		case "get_host_info":
+			targets := schema.Properties["targets"]
+			if targets.Items.Type != "string" || targets.MinItems != 1 || targets.MaxItems != 10 || !targets.UniqueItems {
+				t.Fatal("invalid inspection batch limits")
+			}
+			fields = append(fields, "request_id")
 		case "run_command":
 			fields = append(fields, "timeout", "request_id", "no_wait")
 		case "list_tasks":
@@ -295,6 +307,8 @@ func checkMCPToolSchemas(t *testing.T, tools []*mcp.Tool) {
 			switch field {
 			case "id", "timeout", "offset", "before", "tail":
 				want = "integer"
+			case "targets":
+				want = "array"
 			case "no_wait":
 				want = "boolean"
 			}

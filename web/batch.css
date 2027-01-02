@@ -146,9 +146,10 @@ dialog.batch-dialog[open], #batch-work { display: flex; flex-direction: column; 
 }
 @media (max-width: 380px) {
   .batch-dialog footer .btn { padding-inline: 8px; font-size: 12px; }
+}
+@media (max-width: 400px) {
   .tools, .tabbar { gap: 1px; }
   .tabbar { padding-inline: 4px; }
-  .tab-picker { padding-inline: 5px 2px; gap: 3px; }
 }
 @media (max-width: 350px) {
   .tab-picker .icon { display: none; }

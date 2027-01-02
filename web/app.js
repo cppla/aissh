@@ -2,6 +2,7 @@ import { historyEntry, historyIdentity, historyPage } from './history.js'
 import { closeHostMenu, focusSidebar, hostMenu, hostNote, hostTitle, pinHost } from './host-tools.js'
 import { commandBrowser, favoriteButton, matchingFavorite, paintFavorite, reusable } from './commands.js'
 import { openBatch } from './batch.js'
+import { inspectionReceipt, openInspection } from './inspect.js'
 import { captureCodeView, showCode } from './highlight.js'
 import { outputMode } from './syntax.js'
 import { logo } from './brand.js'
@@ -144,13 +145,14 @@ const kinds = {
   command: '交互命令',
   terminal: '终端会话',
   ssh: 'SSH 登录',
+  inspect: '主机巡检',
   login: '网页登录',
   host: '主机管理',
   workspace: 'CloudShell 管理',
   access: '授权与审批',
 }
 const kindIcons = {
-  task: 'ListChecks', command: 'Terminal', terminal: 'SquareTerminal', ssh: 'Server',
+  task: 'ListChecks', command: 'Terminal', terminal: 'SquareTerminal', ssh: 'Server', inspect: 'Activity',
   login: 'User', host: 'HardDrive', workspace: 'Cloud', access: 'ShieldCheck',
 }
 const states = {
@@ -181,6 +183,7 @@ const dateTime = new Intl.DateTimeFormat('sv-SE', {
   year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
 })
 const date = (t) => (t ? dateTime.format(t) : '—')
+export const serverNow = () => Date.now() + serverOffset
 const compact = (t) => date(t).slice(5, 16)
 const seconds = (ms) =>
   ms < 1000
@@ -226,6 +229,13 @@ const sharedName = (host) => nameHints.has(host.id)
 export function tabName(host) {
   const hint = nameHints.get(host.id)
   return hint ? host.name + (hint.byPort ? ':' : ' · ') + hint.short : host.name
+}
+// Only shorten the shared name when the port distinguishes two SSH targets.
+export function tabCaption(host) {
+  const hint = nameHints.get(host.id)
+  return hint?.byPort
+    ? `<span class="tab-endpoint"><bdi>${h(host.name)}</bdi>:${h(hint.short)}</span>`
+    : `<span>${h(tabName(host))}</span>`
 }
 export function targetDetail(host) {
   if (host.workspace || host.id === 'cloud') return host.id
@@ -336,6 +346,8 @@ function bindForm(form, fn) {
       }
       form.removeAttribute('aria-busy')
       b.disabled = false
+      // A live form may have lost a required selection while it was locked.
+      if (form.isConnected) form.dispatchEvent(new Event('submitend'))
     }
   }
 }
@@ -346,6 +358,7 @@ function modal(title, html, cls = '', icon = '') {
   if (cls !== 'detail' && cls !== 'large') commandOrigin = null
   $('#batch-work')?.dispatchEvent(new Event('dispose'))
   $('#command-search')?.dispatchEvent(new Event('dispose'))
+  $('#inspection')?.dispatchEvent(new Event('dispose'))
   clearTimeout(modalTimer)
   dialogVersion++
   disposeReplay()
@@ -376,6 +389,7 @@ function dismiss() {
   commandOrigin = null
   $('#batch-work')?.dispatchEvent(new Event('dispose'))
   $('#command-search')?.dispatchEvent(new Event('dispose'))
+  $('#inspection')?.dispatchEvent(new Event('dispose'))
   clearTimeout(modalTimer)
   dialogVersion++
   disposeReplay()
@@ -1036,6 +1050,7 @@ function refreshTargets() {
   if (historyView) refreshHistoryIdentity()
   $('#jump-search')?.dispatchEvent(new Event('targetschange'))
   $('#command-search')?.dispatchEvent(new Event('targetschange'))
+  $('#inspection')?.dispatchEvent(new Event('targetschange'))
   $('.checks', dialog)?.dispatchEvent(new Event('targetschange'))
   if (page === 'tokens') refreshTokens()
   const filter = $('#target')
@@ -1121,12 +1136,12 @@ function connect(id, fresh = false, saved = '') {
 }
 // Search the same visible fields for both connection and authorization.
 // Workspace addresses double as opaque IDs. Only a complete ID can match.
-function hostMatches(value, preferPins = false) {
+function hostMatches(value, preferPins = false, candidates = hosts) {
   const query = value.toLowerCase()
   const exact = [], partial = [], pinned = []
   const tagSearch = query.startsWith('#')
   const matchesTag = (tag) => tag.toLowerCase().includes(query.slice(1))
-  for (const x of hosts) {
+  for (const x of candidates) {
     const name = x.name.toLowerCase()
     const ssh = !x.workspace && x.id !== 'cloud'
     if (name === query || x.id === value) exact.push(x)
@@ -1859,7 +1874,7 @@ function listPage(id, state, markup = '', restore) {
   loadingRows = false
   filterKey = ''
   $('#content').innerHTML = markup || `<section class="wrap">
- ${pageTitle(jobs ? '后台任务' : '操作审计', jobs ? '审批 AI 请求，查看独立于浏览器运行的任务。' : '查找登录、终端、命令和授权记录，查看会话回放。', ib('RefreshCw', '刷新', 'refresh') + (jobs ? btn('Plus', '新建任务', 'newtask', '', 'primary') : btn('Download', '导出记录', 'exportLogs')))}
+ ${pageTitle(jobs ? '后台任务' : '操作审计', jobs ? '审批 AI 请求，查看独立于浏览器运行的任务。' : '查找登录、终端、命令、巡检和授权记录，查看会话回放。', ib('RefreshCw', '刷新', 'refresh') + (jobs ? btn('Plus', '新建任务', 'newtask', '', 'primary') : btn('Download', '导出记录', 'exportLogs')))}
  <div class="filters"><div class="filter-search">
  ${search('query', jobs ? '任务、主机、发起方或 #编号' : '命令、主机、来源 IP 或 #编号')}
  ${ib('RotateCcw', '重置全部筛选', 'resetfilters')}</div>
@@ -2126,14 +2141,14 @@ function recordHTML(v) {
   const stamp = date(v.at)
   const duration = jobs && v.updated > v.at && !active(v) && v.state !== 'pending'
     ? ' · ' + seconds(v.updated - v.at) : ''
-  const detail = v.detail || kinds[v.kind]
+  const detail = v.inspection ? '只读巡检 · 主机概览' : v.detail || kinds[v.kind]
   const label = v.label || '工作台'
   const split = label.lastIndexOf(' · ')
   const target = split > 0 ? label.slice(0, split) : label
   const address = split > 0 ? label.slice(split + 3) : ''
   return `<button class="row record" data-act="detail" data-id="${v.id}">
       <div class="record-main">
-        ${jobs ? '' : `<span class="record-icon">${i(kindIcons[v.kind] || 'FileText', 17)}</span>`}
+        ${jobs ? '' : `<span class="record-icon">${i(kindIcons[v.inspection ? 'inspect' : v.kind] || 'FileText', 17)}</span>`}
         <div><span class="cmdline">${h(detail)}</span>
         <small class="record-meta"><code>#${v.id}</code>${jobs ? duration : ' · ' + h(kinds[v.kind])}${v.code != null ? ' · exit ' + v.code : ''}</small></div>
       </div>
@@ -2239,23 +2254,28 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
     term = v.kind === 'terminal'
   const pending = v.state === 'pending'
   const rejected = job && v.state === 'rejected'
+  const inspection = job && v.inspection
+  const probe = v.kind === 'inspect'
   const command = job || v.kind === 'command'
+  const reviewHint = inspection
+    ? '请核对目标。批准后，发起巡检的令牌可读取这台主机的系统指标。'
+    : '请核对目标和完整命令，批准后即提交执行。'
   const action = () => {
     if (incomplete) return ''
     if (v.state === 'pending')
-      return btn('X', '拒绝', 'reject', id, 'danger') + btn('Check', '批准并执行', 'approve', id, 'primary')
+      return btn('X', '拒绝', 'reject', id, 'danger') + btn('Check', inspection ? '批准巡检' : '批准并执行', 'approve', id, 'primary')
     if (job && (v.state === 'queued' || v.state === 'running')) return btn('CircleStop', '取消任务', 'cancel', id, 'danger')
     if (canRepeat(v))
       return btn('RotateCcw', job ? '重新填写' : '转为后台任务', 'repeat', id)
     return ''
   }
   modal(
-    kinds[v.kind] + '  #' + v.id,
+    (inspection ? '只读巡检' : kinds[v.kind]) + '  #' + v.id,
     `<div class="body">
  ${detailLine(v)}
  ${dl([['目标', v.label || v.target || '工作台', page !== 'history' && v.target], ['发起方', v.actor + ' · ' + v.source], ...(v.owner && v.owner !== 'admin' && v.owner !== 'system' ? [['令牌 ID', v.owner]] : []), ['来源 IP', v.ip || '—'], ...(v.timeout ? [['执行超时', v.timeout + ' 秒']] : []), ...(v.code != null ? [['退出码', v.code]] : [])])}
- ${pending ? info(decision ? '正在确认审批结果，请稍候。' : '请核对目标和完整命令，批准后即提交执行。', 'TriangleAlert') : ''}
- ${command ? `<div class="log-panel">
+ ${pending ? info(decision ? '正在确认审批结果，请稍候。' : reviewHint, 'TriangleAlert') : ''}
+ ${inspection ? `<section id="cmdview" class="inspect-content">${inspectionReceipt(v)}</section>` : command ? `<div class="log-panel">
    <div class="log-section">
      <div class="log-heading">${i('Terminal', 16)}${pending ? '待审批命令' : rejected ? '未执行的命令' : '执行命令'}<span class="copy-result" role="status"></span>${incomplete ? '' : favoriteButton(v)}${ib('Copy', '复制命令', 'copycode', 'cmdview')}</div>
      <pre id="cmdview" role="region" tabindex="0" aria-label="命令内容"></pre>
@@ -2264,13 +2284,13 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
      <div class="log-heading">${i('AlignLeft', 16)}执行输出<small id="output-gap" hidden title="日志仅保留开头和结尾各最多 512 KiB。复制时包含省略标记。">中段已省略</small><span class="copy-result" role="status"></span>${ib('Copy', '复制执行输出', 'copycode', 'output')}</div>
      <pre class="output" id="output" role="region" tabindex="0" aria-label="执行输出" data-empty="${incomplete ? '正在重新读取输出…' : active(v) ? '等待输出…' : '暂无输出'}"></pre>
    </div>` : ''}
- </div>` : term ? `<div class="record-summary" id="cmdview"></div>` :
+ </div>` : term || probe ? `<div class="record-summary" id="cmdview"></div>` :
  `<div class="snippet"><pre id="cmdview"></pre>${ib('Copy', '复制内容', 'copycode', 'cmdview')}</div>`}
  ${term ? '<div id="player"></div>' : ''}
  ${v.parent ? btn('ArrowUpRight', '关联记录 #' + v.parent, 'detail', v.parent) : ''}
  ${errorBox}</div><footer>${commandOrigin ? btn('ArrowLeft', commandOrigin.favorites ? '返回收藏' : '返回历史', 'close') : btn('', '关闭', 'close')}${action()}</footer>`,
     term ? 'large' : 'detail',
-    kindIcons[v.kind],
+    kindIcons[inspection ? 'inspect' : v.kind],
   )
   const cmd = $('#cmdview', dialog)
   if (command) {
@@ -2283,8 +2303,9 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
       .find((b) => b.dataset.act === focused.dataset.act && b.dataset.id === focused.dataset.id)
     next?.focus({ preventScroll: true })
   }
-  if (command) showCode(cmd, v.review || v.detail || '', 'command', commandView)
-  else cmd.textContent = v.detail
+  if (probe) cmd.textContent = v.parent ? '巡检由关联任务发起，结果请查看原任务。' : '此记录仅保留巡检状态，不保存主机指标。'
+  else if (!command) cmd.textContent = v.detail
+  else if (!inspection) showCode(cmd, v.review || v.detail || '', 'command', commandView)
   function showMessage({ state, message }) {
     if (!message) return
     // Only plain, successful exits are routine. Keep any additional reason,
@@ -2294,7 +2315,7 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
       return
     }
     const anchor = $('#player, [data-act=detail], .error', dialog)
-    anchor.insertAdjacentHTML('beforebegin', info(h(message), 'TriangleAlert'))
+    anchor.insertAdjacentHTML('beforebegin', info(h(message), v.kind === 'inspect' && state === 'success' ? 'Clock3' : 'TriangleAlert'))
   }
   showMessage(v)
   const output = $('#output', dialog)
@@ -2311,7 +2332,7 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
     renderOutput(v, outputView)
     dialog.scrollTop = dialogTop
   }
-  if ((term || v.kind === 'command') && active(v)) {
+  if ((term || probe || v.kind === 'command') && active(v)) {
     // Opening a related recording advances dialogVersion even on failure.
     // This record keeps its watcher until its actual view is replaced.
     cmd.dataset.watch = id
@@ -2373,7 +2394,7 @@ async function displayDetail(v, previousOutput, { incomplete, decision } = {}) {
       lockTaskActions()
       $('.detail-line .status', dialog).outerHTML = status(row.state)
       if (pending) {
-        showCode(cmd, v.detail)
+        if (!inspection) showCode(cmd, v.detail)
         $('.note.warning div', dialog).textContent = '任务状态已变化，正在重新读取详情。'
       }
       check()
@@ -2489,7 +2510,7 @@ async function taskAction(action, id) {
 }
 function refreshTokenExpiry() {
   if (page !== 'tokens') return
-  const now = Date.now() + serverOffset
+  const now = serverNow()
   for (const el of all('.token-mode [data-expires]')) {
     const expires = Number(el.dataset.expires)
     const expired = expires <= now
@@ -2498,8 +2519,21 @@ function refreshTokenExpiry() {
     el.textContent = expired ? '已过期' : date(expires).slice(0, 10) + ' 到期'
   }
 }
+const grantModes = {
+  review: { label: '逐条审批', icon: 'ShieldCheck', hint: '命令和 SSH 主机巡检都需你在任务页逐条批准。' },
+  inspect: {
+    label: '只读巡检', icon: 'Activity',
+    hint: '无需审批，仅可查看所选 SSH 主机的名称、ID、系统、运行时间、CPU、内存、磁盘、负载和延迟。不能执行命令或查看任务。',
+  },
+  auto: { label: '自动执行', icon: 'Zap', hint: '可直接巡检 SSH 主机，在授权目标上执行任意命令，无需审批。建议只授权独立低权限账号。' },
+}
+const grantMode = (t) => t.inspect ? 'inspect' : t.auto ? 'auto' : 'review'
+const grantLabel = (request) => grantModes[grantMode(request)].label
+const isSSHGrantTarget = (host) => host.id !== 'cloud' && !host.workspace
 function tokenRow(t, expanded) {
-  const expired = t.expires <= Date.now() + serverOffset
+  const mode = grantMode(t)
+  const { label, icon, hint } = grantModes[mode]
+  const expired = t.expires <= serverNow()
   const targets = t.hosts.map((id) => {
     const host = findHost(id)
     const name = host?.name || '已移除主机'
@@ -2510,7 +2544,7 @@ function tokenRow(t, expanded) {
     <div class="emptyicon">${i('KeyRound', 21)}</div>
     <div class="token-name"><strong>${h(t.name)}</strong><small>ID · <code>${h(t.id)}</code></small></div>
     <div class="token-mode">
-      <span class="permission${t.auto ? ' auto' : ''}">${i(t.auto ? 'Zap' : 'ShieldCheck', 15)}${t.auto ? '自动执行' : '逐条审批'}</span>
+      <span class="permission ${mode}" title="${h(hint)}">${i(icon, 15)}${label}</span>
       <small data-expires="${h(t.expires)}" class="${expired ? 'expired' : ''}" title="${date(t.expires)}">${expired ? '已过期' : date(t.expires).slice(0, 10) + ' 到期'}</small>
     </div>
     <div class="last-use">上次调用<small title="${date(t.used)}">${t.used ? compact(t.used) : '未使用'}</small></div>
@@ -2518,6 +2552,7 @@ function tokenRow(t, expanded) {
       aria-label="撤销令牌「${h(t.name)}」 ID ${h(t.id)}">撤销</button>
     <details class="grants" data-token="${h(t.id)}" ${expanded ? 'open' : ''}>
       <summary>${i('ChevronRight', 14)}${targets.length} 个目标<span>${h(targets.map((x) => x.name).join('、'))}</span></summary>
+      ${t.inspect ? `<p>${h(hint)}</p>` : ''}
       <ul>${targets.map((x) => `<li>${h(x.name)}<code>${h(x.detail)}</code></li>`).join('')}</ul>
     </details></div>`
 }
@@ -2525,7 +2560,7 @@ function tokenRow(t, expanded) {
 // Names alone cannot identify a grant, even after a successful list read.
 const pendingGrants = new Map()
 function grantKey(request) {
-  return JSON.stringify([request.name, request.days, request.auto, [...request.hosts].sort()])
+  return JSON.stringify([request.name, request.days, grantMode(request), [...request.hosts].sort()])
 }
 function tokenPage() {
   const guideLink = '<button type="button" class="btn" id="jump-guide" aria-controls="connection-guide" hidden>接入指南</button>'
@@ -2548,15 +2583,17 @@ async function refreshTokens(changed = false) {
   const initial = !$('.tokenlist')
   if (initial) tokenPage()
   const panel = $('.tokenlist')
-  const expanded = () => new Set(all('.grants[open]', panel).map((el) => el.dataset.token))
-  const preserved = changed ? expanded() : null
   if (initial || changed) {
     $('#pending-grants').innerHTML = [...pendingGrants.values()].map(({ request }) =>
       `<div class="note warning pending-grant">${i('TriangleAlert', 16)}
-       <span role="status">「${h(request.name)}」创建结果待确认</span>
+       <span role="status">「${h(request.name)}」${grantLabel(request)} · 创建结果待确认</span>
        ${btn('', '核对原请求', 'reviewgrant', request.request_id)}</div>`).join('')
-    panel.innerHTML = loading('正在读取令牌…')
+    // Collapsing a long list here would scroll readers to the guide. Keep
+    // it in place, but retire old revoke actions until the read completes.
+    if (initial) panel.innerHTML = loading('正在读取令牌…')
+    else for (const b of all('[data-act=revoke]', panel)) b.setAttribute('aria-disabled', 'true')
   }
+  panel.setAttribute('aria-busy', 'true')
   let list
   try {
     list = await api('tokens')
@@ -2565,9 +2602,18 @@ async function refreshTokens(changed = false) {
     if (seq !== tokenRequest || page !== 'tokens') return
     panel.innerHTML = empty('Unplug', '令牌列表状态未确认', e.message, btn('RefreshCw', '重新读取列表', 'refreshTokens'))
     return
+  } finally {
+    if (seq === tokenRequest) panel.removeAttribute('aria-busy')
   }
   if (seq !== tokenRequest || page !== 'tokens') return
-  const opened = preserved || expanded()
+  // Take the snapshot after the request. The user may have moved or opened
+  // another grant while waiting. Match only the original ID, never its name.
+  const focused = document.activeElement
+  const row = focused?.closest('.tokenrow')
+  const id = row && $('.grants', row).dataset.token
+  const guide = focused?.closest('#connection-guide')
+  const top = (row || guide) && focused.getBoundingClientRect().top
+  const opened = new Set(all('.grants[open]', panel).map((el) => el.dataset.token))
   const current = list.filter((x) => !x.revoked)
   $('#jump-guide').hidden = current.length < 3
   const rows = current.map((t) => tokenRow(t, opened.has(t.id))).join('')
@@ -2575,13 +2621,22 @@ async function refreshTokens(changed = false) {
     ? empty('Clock3', '列表中暂未查到令牌', '请先核对上方待确认的申请。')
     : `<div class="empty token-start"><div class="emptyicon">${i('KeyRound', 21)}</div>
        <div><h3>还没有访问令牌</h3><p>${hosts.length
-         ? '点「创建令牌」选择目标，建议保留逐条审批。妥善保存专用令牌，有效期内可重复使用。'
+         ? '仅需查看 SSH 主机状态时，可选「只读巡检」。需要执行命令时，建议保留「逐条审批」。'
          : '请先在「终端」添加主机或配置 CloudShell，再为工具创建令牌。'}</p></div></div>`)
+  const same = id && all('.grants', panel).find((el) => el.dataset.token === id)
+  let anchor = guide && focused
+  if (same) {
+    anchor = focused.matches('[data-act=revoke]') ? $('[data-act=revoke]', same.parentElement) : $('summary', same)
+    anchor.focus({ preventScroll: true })
+  }
+  if (anchor) {
+    $('#content').scrollTop += anchor.getBoundingClientRect().top - top
+  }
   return list
 }
 function reviewGrant(id) {
   const { request, targets } = pendingGrants.get(id)
-  const summary = [['令牌名称', request.name], ['执行权限', request.auto ? '自动执行' : '逐条审批'],
+  const summary = [['令牌名称', request.name], ['授权模式', grantLabel(request)],
     ['有效期', request.days + ' 天']]
   if (targets.length <= 3) summary.push(['授权目标', targets.join('、')])
   formModal(
@@ -2617,9 +2672,9 @@ async function submitToken(form, request, targets) {
   updates?.postMessage('tokens')
   refreshTokens(true)
   if (!form.isConnected) return
-  const identity = dl([['名称', request.name], ['令牌 ID', v.id]])
+  const identity = dl([['名称', request.name], ['令牌 ID', v.id], ['授权模式', grantLabel(request)]])
   if (v.replayed) {
-    const state = v.revoked ? '已撤销' : v.expires <= Date.now() + serverOffset ? '已过期' : ''
+    const state = v.revoked ? '已撤销' : v.expires <= serverNow() ? '已过期' : ''
     const message = state
       ? '这枚令牌已失效。如需继续授权，请在「AI 接入」创建新令牌。'
       : '本次重试未创建新令牌。密钥仅在首次创建时显示。若未保存，请先撤销此令牌，再到「AI 接入」重新创建。'
@@ -2652,31 +2707,33 @@ function newToken(selected = '') {
     `
  <div class="cols">${field('令牌名称', '<input name="name" required maxlength="64" placeholder="例如 Codex">')}
  ${field('有效期', `<select name="days">${options({ 1: '1 天', 7: '7 天', 30: '30 天', 90: '90 天', 365: '1 年' }, '30')}</select>`)}</div>
+ ${field('授权模式', `<select name="mode" aria-describedby="warning"><option value="review">逐条审批（推荐）</option><option value="inspect">只读巡检</option><option value="auto">自动执行</option></select>`)}
+ <div id="warning" role="status"></div>
  <div class="grant-heading"><span class="section-label" id="targets-label">授权目标</span><small role="status" id="targets-count"></small></div>
  <div class="grant-tools" hidden>
    ${search('grant-search', '搜索主机或 #标签')}
    <button type="button" class="btn" aria-pressed="false">只看已选</button>
  </div>
- <div class="checks" role="group" aria-labelledby="targets-label"></div>
- ${field('执行权限', `<select name="mode"><option value="review">逐条审批（推荐）</option><option value="auto">自动执行</option></select>`)}
- <div id="warning"></div>`,
+ <div class="checks" role="group" aria-labelledby="targets-label"></div>`,
     '创建令牌',
     async (data, form) => {
       // Keep submission and recovery independent of the current search order.
+      const inspect = data.mode === 'inspect'
       const selected = new Set(new FormData(form).getAll('targets'))
-      const ids = hosts.map((x) => x.id).filter((id) => selected.has(id))
+      const chosen = hosts.filter((x) => selected.has(x.id))
       if (!selected.size) throw Error('请选择至少一个授权目标')
-      if (ids.length !== selected.size || ids.some((id) => !ready(findHost(id)))) {
+      if (chosen.length !== selected.size || chosen.some((x) => !ready(x) || (inspect && !isSSHGrantTarget(x)))) {
         $('.checks', form).dispatchEvent(new Event('targetschange'))
         throw Error('部分已选目标已不可用，请重新核对授权范围。')
       }
-      const targets = ids.map((id) => targetLabel(findHost(id)))
+      const targets = chosen.map(targetLabel)
       const request = {
         request_id: requestId,
         name: data.name.trim(),
-        hosts: ids,
+        hosts: chosen.map((x) => x.id),
         days: Number(data.days),
         auto: data.mode === 'auto',
+        ...(inspect ? { inspect: true } : {}),
       }
       // Reopening the form must not turn an unresolved retry into a second grant.
       const key = grantKey(request)
@@ -2698,14 +2755,6 @@ function newToken(selected = '') {
       event.preventDefault()
   }
   grantTargets(selected)
-  const mode = $('[name=mode]')
-  const update = () =>
-    ($('#warning').innerHTML =
-      mode.value === 'auto'
-        ? info('该令牌将拥有所选账号的任意命令执行权限。建议只授权独立低权限账号。', 'TriangleAlert')
-        : info('AI 命令须由你在任务页逐条批准。'))
-  mode.onchange = update
-  update()
 }
 // A clock update alone can change a temporary target's label and availability.
 function refreshGrantTargets() {
@@ -2730,7 +2779,9 @@ function grantTargetDetail(host) {
 }
 function grantTargets(selected) {
   const checks = $('.checks', dialog)
-  let rows
+  const mode = $('[name=mode]', dialog)
+  const submit = $('[type=submit]', dialog)
+  let rows, candidates, inspect = false
   const toolbar = $('.grant-tools', dialog)
   const filter = $('input', toolbar)
   filter.title = '按名称、地址、分组、完整 ID 或 #标签搜索'
@@ -2738,10 +2789,14 @@ function grantTargets(selected) {
   const picked = $('button.btn', toolbar)
   const onlyPicked = () => picked.getAttribute('aria-pressed') === 'true'
   const checkedIds = () => new Set(all('input:checked', checks).map((input) => input.value))
+  const syncSubmit = () => {
+    submit.disabled = submit.form.hasAttribute('aria-busy') || !$('input:checked:enabled', checks)
+  }
+  submit.form.addEventListener('submitend', syncSubmit)
   let enterTarget
   function filterTargets(reset = false) {
     const value = filter.value.trim()
-    const { query, found, exact, ambiguous, tagSearch, matchesTag } = hostMatches(value)
+    const { query, found, exact, ambiguous, tagSearch, matchesTag } = hostMatches(value, false, candidates)
     const matches = new Set(found.map((x) => x.id))
     const priority = new Set(exact.map((x) => x.id))
     const only = onlyPicked()
@@ -2774,9 +2829,12 @@ function grantTargets(selected) {
     const match = ambiguous ? '多项匹配，请手选' : query && !hidden ? '匹配 ' + shown : ''
     info.textContent = match ? match + ' · ' + selection : selection
     info.classList.toggle('selected', count > 0)
+    syncSubmit()
     const empty = $('.grant-empty', checks)
     empty.hidden = shown > 0
-    if (!shown) empty.textContent = only ? '还没有选中目标' : '没有匹配的目标'
+    if (!shown) empty.textContent = inspect && !rows.length
+      ? '暂无 SSH 主机，请先在「终端」添加主机。'
+      : only ? '还没有选中目标' : '没有匹配的目标'
     if (reset) checks.scrollTop = 0
   }
   filter.oninput = () => {
@@ -2801,6 +2859,7 @@ function grantTargets(selected) {
     filterTargets(true)
   }
   checks.onchange = (event) => {
+    $('#warning strong', dialog)?.remove()
     const visible = onlyPicked() && rows.filter(({ label }) => !label.hidden)
     filterTargets()
     if (visible) {
@@ -2813,8 +2872,9 @@ function grantTargets(selected) {
   function showTargets(selectedIds) {
     const focused = $('input:focus', checks)?.value
     const top = checks.scrollTop
-    toolbar.hidden = hosts.length <= 6 && !filter.value && !onlyPicked()
-    checks.innerHTML = hosts.map((x) => {
+    candidates = inspect ? hosts.filter(isSSHGrantTarget) : hosts
+    toolbar.hidden = candidates.length <= 6 && !filter.value && !onlyPicked()
+    checks.innerHTML = candidates.map((x) => {
       const available = ready(x)
       const detail = grantTargetDetail(x)
       return `<label>
@@ -2823,7 +2883,7 @@ function grantTargets(selected) {
       </label>`
     }).join('') + '<p class="grant-empty" role="status" hidden></p>'
     rows = all('label', checks).map((label, j) => ({
-      label, host: hosts[j], input: $('input', label), hint: $('.grant-hint', label),
+      label, host: candidates[j], input: $('input', label), hint: $('.grant-hint', label),
     }))
     filterTargets()
     checks.scrollTop = top
@@ -2833,6 +2893,31 @@ function grantTargets(selected) {
       else if (!toolbar.hidden) filter.focus()
     }
   }
+  function describeMode(notice = '') {
+    const { hint, icon } = grantModes[mode.value]
+    submit.textContent = mode.value === 'auto' ? '创建自动执行令牌' : '创建令牌'
+    const warning = $('#warning', dialog)
+    warning.classList.toggle('inspect', inspect)
+    warning.innerHTML = info(hint + (notice ? `<strong>${notice}</strong>` : ''), mode.value === 'auto' ? 'TriangleAlert' : icon)
+    $('#targets-label').textContent = inspect ? '授权 SSH 主机' : '授权目标'
+  }
+  mode.onchange = () => {
+    let notice = ''
+    if (inspect !== (mode.value === 'inspect') || mode.value === 'auto') {
+      const ids = checkedIds()
+      inspect = mode.value === 'inspect'
+      filter.value = ''
+      picked.setAttribute('aria-pressed', 'false')
+      checks.scrollTop = 0
+      // Do not carry a selection (including filtered rows) across an
+      // increase in privileges. Switching to inspection only narrows it.
+      showTargets(inspect ? ids : new Set())
+      if (!inspect && ids.size) notice = '权限已扩大，请重新选择目标。'
+      if (inspect && checkedIds().size < ids.size) notice = '已取消勾选 CloudShell。'
+    }
+    describeMode(notice)
+  }
+  describeMode()
   showTargets(new Set([selected]))
   checks.addEventListener('targetschange', () => {
     const ids = checkedIds()
@@ -3063,6 +3148,7 @@ const actions = {
   full,
   addhost: () => hostForm(''),
   hostmenu: hostMenu,
+  inspect: openInspection,
   hostnote: hostNote,
   pinhost: pinHost,
   edithost: hostForm,

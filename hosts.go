@@ -190,8 +190,31 @@ func (a *App) hostSnapshot(id string) (hostRecord, []byte, error) {
 	e = json.Unmarshal(plain, &h.secret)
 	return h, sec, e
 }
+func isSSHHostID(id string) bool {
+	return id != "cloud" && !workspaceID.MatchString(id)
+}
+
 func (a *App) hosts(ctx context.Context, u Actor) ([]hostRecord, error) {
 	list := []hostRecord{}
+	if u.Inspect {
+		// Inspection never needs connection details or even explicitly shared notes.
+		rows, err := a.db.QueryContext(ctx, `SELECT id,name FROM hosts
+			WHERE id IN (SELECT value FROM json_each(?)) ORDER BY name`, string(jsonBytes(u.Hosts)))
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var h hostRecord
+			if err := rows.Scan(&h.ID, &h.Name); err != nil {
+				return nil, err
+			}
+			if isSSHHostID(h.ID) {
+				list = append(list, h)
+			}
+		}
+		return list, rows.Err()
+	}
 	if a.cloud != nil && u.allows("cloud") {
 		list = append(list, hostRecord{Host: *a.cloud})
 	}
@@ -212,7 +235,11 @@ func (a *App) hosts(ctx context.Context, u Actor) ([]hostRecord, error) {
 	return list, rows.Err()
 }
 
-var errFingerprint = errors.New("主机指纹不匹配")
+var (
+	errFingerprint    = fail(409, "主机指纹不匹配，已停止连接。请在服务器控制台核实")
+	errSSHUnreachable = fail(502, "SSH 连接失败，请检查地址、端口和网络")
+	errSSHLogin       = fail(502, "SSH 握手或身份验证失败，请核对账号和凭据")
+)
 
 // No user authentication is sent before a match. Enrollment stops in the
 // host-key callback, before the client offers any credential.
@@ -243,7 +270,7 @@ func connectSSH(ctx context.Context, h Host, enroll bool) (*ssh.Client, string, 
 	}
 	conn, e := dial.DialContext(ctx, network, address)
 	if e != nil {
-		return nil, "", fail(502, "SSH 连接失败，请检查地址、端口和网络")
+		return nil, "", errSSHUnreachable
 	}
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
@@ -255,12 +282,12 @@ func connectSSH(ctx context.Context, h Host, enroll bool) (*ssh.Client, string, 
 			return nil, pin, nil
 		}
 		if errors.Is(e, errFingerprint) {
-			return nil, "", fail(409, "主机指纹不匹配，已停止连接。请在服务器控制台核实")
+			return nil, "", errFingerprint
 		}
 		if enroll {
 			return nil, "", fail(502, "无法读取 SSH 主机指纹")
 		}
-		return nil, "", fail(502, "SSH 握手或身份验证失败，请核对账号和凭据")
+		return nil, "", errSSHLogin
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return ssh.NewClient(c, ch, req), "", nil

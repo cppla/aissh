@@ -226,8 +226,8 @@ def check_mcp(tmp, token, target):
     assert client(token, "version").strip() == "AiSSH " + init["serverInfo"]["version"]
     request("notifications/initialized", {})
     tools = request("tools/list", {})["tools"]
-    assert len(tools) == 5
-    assert {tool["name"] for tool in tools} == {"list_hosts", "run_command", "list_tasks", "get_task", "cancel_task"}
+    assert len(tools) == 6
+    assert {tool["name"] for tool in tools} == {"list_hosts", "get_host_info", "run_command", "list_tasks", "get_task", "cancel_task"}
     assert [h["id"] for h in call("list_hosts")["hosts"]] == [target]
     assert [h["id"] for h in call("list_hosts", query="DEV")["hosts"]] == [target]
     assert call("list_hosts", query="Temporary")["hosts"] == []

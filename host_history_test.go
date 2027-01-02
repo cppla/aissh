@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -210,6 +211,67 @@ func TestHostHistoryReadsPreIndexEvents(t *testing.T) {
 	}
 }
 
+func TestTokenHistoryAfterScopeShrinks(t *testing.T) {
+	s := testServer(t)
+	ctx := t.Context()
+	grant := Actor{ID: "demo", Name: "demo", Source: "MCP", Hosts: []string{"quiet"}}
+	other := Actor{ID: "other", Name: "demo", Source: "MCP", Hosts: []string{"quiet"}}
+	tx, err := s.db.Begin()
+	must(t, err)
+	defer tx.Rollback()
+	var want []int64
+	for i := range 750 {
+		h := Host{ID: "removed"}
+		if i%10 == 0 {
+			h.ID = "quiet"
+		}
+		id, err := insertEvent(tx, grant, "task", h, "uptime", "success", 0)
+		must(t, err)
+		if h.ID == "quiet" {
+			want = append(want, id)
+		}
+	}
+	_, err = insertEvent(tx, other, "task", Host{ID: "quiet"}, "uptime", "success", 0)
+	must(t, err)
+	must(t, tx.Commit())
+	slices.Reverse(want)
+	for _, tc := range []struct {
+		actor  Actor
+		filter eventFilter
+		byHost bool
+		count  int
+	}{
+		{grant, eventFilter{}, true, 75},
+		{grant, eventFilter{target: "quiet"}, true, 75},
+		{grant, eventFilter{target: "removed"}, false, 0},
+		{other, eventFilter{}, false, 1},
+	} {
+		query, _ := tc.filter.query(ctx, s.db.history, tc.actor, 0, fields)
+		if strings.Contains(query, "INDEXED BY by_target") != tc.byHost {
+			t.Errorf("unexpected plan for %s and target %q", tc.actor.ID, tc.filter.target)
+		}
+		var ids []int64
+		var cursor int64
+		for {
+			page, err := s.listEvents(ctx, tc.actor, tc.filter, cursor)
+			must(t, err)
+			for _, row := range page {
+				if row.Owner != tc.actor.ID || row.Target != "quiet" || cursor != 0 && row.ID >= cursor {
+					t.Fatal("owner, scope or order changed")
+				}
+				cursor = row.ID
+				ids = append(ids, row.ID)
+			}
+			if len(page) < 50 {
+				break
+			}
+		}
+		if len(ids) != tc.count || tc.byHost && !slices.Equal(ids, want) {
+			t.Fatalf("unexpected page contents for %s and target %q", tc.actor.ID, tc.filter.target)
+		}
+	}
+}
+
 func TestHostHistoryPlanPreservesRowsAsHostGrows(t *testing.T) {
 	s := testServer(t)
 	ctx := t.Context()
@@ -237,7 +299,7 @@ func TestHostHistoryPlanPreservesRowsAsHostGrows(t *testing.T) {
 		if !small {
 			must(t, s.record(u, "ssh", h, "demo", "success", 0))
 		}
-		if filter.preferTarget(ctx, s.db.history) != small {
+		if filter.preferTarget(ctx, s.db.history, u) != small {
 			t.Fatalf("unexpected target plan, small=%v", small)
 		}
 		rows, err := s.listEvents(ctx, u, filter, ids[49])

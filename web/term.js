@@ -1,6 +1,6 @@
 import { device } from './brand.js'
 import { TerminalHighlight } from './highlight.js'
-import { $, i, ib, h, hosts, page, api, currentHost, toast, standalone, sshLabel, tabName, targetDetail, ready } from './app.js'
+import { $, i, ib, h, hosts, page, api, currentHost, toast, standalone, sshLabel, tabName, tabCaption, targetDetail, ready } from './app.js'
 export const tabs = []
 let sequence = 0,
   chosen = '',
@@ -303,7 +303,7 @@ export function layout() {
   bar.innerHTML = tabs
     .map(
       (t, j) => `<div class="tab ${chosen === t.uid ? 'active' : ''}">
- <button data-act="activate" aria-pressed="${chosen === t.uid}" aria-label="${h(tabLabel(t, j))}" data-id="${t.uid}" title="${h(tabTitle(t.host))}">${i(t.host.id === 'cloud' || t.host.workspace ? 'Cloud' : 'SquareTerminal', 16)}<span>${h(tabName(t.host))}</span><b class="dot ${t.state}"></b></button>
+ <button data-act="activate" aria-pressed="${chosen === t.uid}" aria-label="${h(tabLabel(t, j))}" data-id="${t.uid}" title="${h(tabTitle(t.host))}">${i(t.host.id === 'cloud' || t.host.workspace ? 'Cloud' : 'SquareTerminal', 16)}${tabCaption(t.host)}<b class="dot ${t.state}"></b></button>
  ${ib('X', '关闭终端 ' + (j + 1) + ' · ' + tabName(t.host), 'closetab', t.uid)}</div>`,
     )
     .join('')
@@ -314,7 +314,7 @@ export function layout() {
     const picker = document.createElement('label')
     picker.className = 'tab-picker'
     picker.title = '切换终端'
-    picker.innerHTML = `<b class="dot ${tab.state}"></b><span>${h(tabName(tab.host))}</span>
+    picker.innerHTML = `<b class="dot ${tab.state}"></b>${tabCaption(tab.host)}
       <small>${tabs.indexOf(tab) + 1}/${tabs.length}</small>${i('ChevronDown', 13)}
       <select aria-label="切换终端"></select>`
     const select = $('select', picker)

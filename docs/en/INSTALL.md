@@ -56,7 +56,7 @@ To pin a release, replace `@latest` with a specific version such as `@v2.0.1`.
 
 ## Sign in and check access
 
-In the web app, open **AI Access**, create a dedicated token, select only the hosts you need and keep manual approval enabled. Replace the example with your server's HTTPS base URL, including any port. Leave off `/api` and `/mcp`.
+In the web app, open **AI Access**, create a dedicated token, select only the hosts you need and choose **Read-only inspection** for Linux metrics. Keep manual approval enabled if you need to run commands. Replace the example with your server's HTTPS base URL, including any port. Leave off `/api` and `/mcp`.
 
 Run this line on its own. Paste the token only at the hidden prompt.
 
@@ -71,6 +71,21 @@ These checks do not run SSH commands.
 ```sh
 "$HOME/.local/bin/aissh" doctor
 "$HOME/.local/bin/aissh" hosts
+```
+
+## Inspect Linux hosts
+
+Check that the output of `doctor` confirms support for `inspect`. If the confirmation is missing, check both the CLI and server versions. Replace the examples with 1 to 10 distinct IDs from `hosts`.
+
+```sh
+"$HOME/.local/bin/aissh" inspect ID1 ID2
+```
+
+Check the `state` of each entry in `results`. Missing metrics are unknown. For `host_key_mismatch`, stop and ask the administrator to verify the host fingerprint. With manual approval, use the returned `task_id` to retrieve the result after approval. Read-only inspection tokens expose only the selected hosts’ IDs, names and metrics.
+
+## Search shared tags with a command token
+
+```sh
 "$HOME/.local/bin/aissh" hosts -q '#production'
 ```
 

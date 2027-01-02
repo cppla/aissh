@@ -44,7 +44,9 @@ func buildVersion() string {
 
 // Compare features, not commit hashes. A newer server can support a
 // client built earlier, and Docker images may have no revision metadata.
-var agentFeatures = []string{"task_filters", "task_wait", "output_pages", "output_tail", "cancel_retry"}
+var taskFeatures = []string{"task_filters", "task_wait", "output_pages", "output_tail", "cancel_retry"}
+var inspectFeatures = []string{"inspect"}
+var agentFeatures = slices.Concat(taskFeatures, inspectFeatures)
 
 type agentStatus struct {
 	Version  string   `json:"version"`
@@ -66,16 +68,26 @@ func (a *App) doctorStatus(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	return reply(w, grantStatus(u, hosts))
+}
+
+func grantStatus(u Actor, hosts []hostRecord) agentStatus {
 	v := agentStatus{Version: appVersion, Features: agentFeatures, Approval: "manual", Expires: u.Expires, Targets: len(hosts)}
-	if u.Auto {
+	if u.Inspect {
+		v.Approval, v.Features = "inspect", inspectFeatures
+	} else if u.Auto {
 		v.Approval = "automatic"
 	}
 	for _, h := range hosts {
+		if u.Inspect && (h.ID == "cloud" || h.Workspace != nil) {
+			v.Targets--
+			continue
+		}
 		if h.Workspace != nil && h.Workspace.State != "running" {
 			v.Inactive++
 		}
 	}
-	return reply(w, v)
+	return v
 }
 
 func doctor(ctx context.Context, out io.Writer) error {
@@ -105,7 +117,7 @@ func (p profile) checkConnection(ctx context.Context, out io.Writer) error {
 		return connectionAdvice(err)
 	}
 	if !legacy && (len(status.Version) > 64 || !versionPattern.MatchString(status.Version) ||
-		status.Approval != "manual" && status.Approval != "automatic" || status.Expires <= 0 ||
+		status.Approval != "manual" && status.Approval != "automatic" && status.Approval != "inspect" || status.Expires <= 0 ||
 		status.Targets < 0 || status.Inactive < 0 || status.Inactive > status.Targets) {
 		return errors.New("服务端自检信息不完整，请检查工作台网址和服务端版本")
 	}
@@ -114,7 +126,9 @@ func (p profile) checkConnection(ctx context.Context, out io.Writer) error {
 		fmt.Fprintln(out, "服务端未提供自检信息，无法确认版本和审批方式。请更新服务端。")
 	} else {
 		mode := "逐条审批"
-		if status.Approval == "automatic" {
+		if status.Approval == "inspect" {
+			mode = "只读巡检"
+		} else if status.Approval == "automatic" {
 			mode = "自动执行"
 		}
 		fmt.Fprintf(out, "已连接 %s · 服务端 AiSSH %s\n", p.URL, status.Version)
@@ -124,6 +138,9 @@ func (p profile) checkConnection(ctx context.Context, out io.Writer) error {
 		}
 	}
 	if status.Targets == 0 {
+		if status.Approval == "inspect" {
+			return errors.New("当前没有授权的 SSH 主机，请在网页「AI 接入」中为巡检令牌选择 SSH 主机")
+		}
 		return errors.New("当前没有授权目标，请在网页「AI 接入」中为令牌选择主机或 CloudShell")
 	}
 	if status.Inactive == status.Targets {
@@ -132,12 +149,21 @@ func (p profile) checkConnection(ctx context.Context, out io.Writer) error {
 	if legacy {
 		return nil
 	}
-	for _, name := range agentFeatures {
+	// Older servers without inspection still support every task operation.
+	required := taskFeatures
+	if status.Approval == "inspect" {
+		required = inspectFeatures
+	}
+	for _, name := range required {
 		if !slices.Contains(status.Features, name) {
 			return errors.New("连接正常，但服务端缺少部分功能，请更新服务端")
 		}
 	}
-	fmt.Fprintln(out, "连接和授权正常，客户端与服务端功能匹配。")
+	if !slices.Contains(status.Features, "inspect") {
+		fmt.Fprintln(out, "连接和授权正常，任务功能可用。使用主机巡检请更新服务端。")
+		return nil
+	}
+	fmt.Fprintln(out, "连接和授权正常，客户端与服务端功能匹配，支持主机巡检（inspect）。")
 	return nil
 }
 

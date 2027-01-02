@@ -26,6 +26,8 @@ import (
 	"modernc.org/sqlite"
 )
 
+const tokenInspectColumn = "inspect INTEGER NOT NULL DEFAULT 0 CHECK (inspect=0 OR (inspect=1 AND auto=0))"
+
 const schema = `
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v BLOB NOT NULL);
@@ -39,7 +41,7 @@ CREATE TABLE IF NOT EXISTS host_preferences (
 CREATE TABLE IF NOT EXISTS tokens (
  id TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, hosts TEXT NOT NULL,
  auto INTEGER NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0,
- revoked INTEGER NOT NULL DEFAULT 0
+ revoked INTEGER NOT NULL DEFAULT 0, ` + tokenInspectColumn + `
 );
 CREATE TABLE IF NOT EXISTS token_requests (
  request_hash TEXT PRIMARY KEY NOT NULL, content_hash TEXT NOT NULL, token_id TEXT NOT NULL REFERENCES tokens(id)
@@ -133,10 +135,11 @@ type App struct {
 	sessions map[string]*session
 	failures map[string][]time.Time
 
-	tasksMu sync.Mutex
-	running map[int64]*taskWorker
-	workers chan struct{}
-	jobs    sync.WaitGroup
+	tasksMu     sync.Mutex
+	running     map[int64]*taskWorker
+	workers     chan struct{}
+	jobs        sync.WaitGroup
+	inspections inspectionPool
 
 	finishMu     sync.Mutex
 	pendingEnds  map[int64]eventEnd
@@ -332,6 +335,17 @@ func newAppWithAdmin(dir, origin string, preset *initialAdmin) (app *App, err er
 	if _, err = db.Exec(schema + auditSchema); err != nil {
 		return nil, fmt.Errorf("无法初始化 aissh.db，请检查数据目录权限、可用空间和备份完整性（%w）", err)
 	}
+	if !fresh {
+		var hasInspect bool
+		if err = db.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('tokens') WHERE name='inspect')").Scan(&hasInspect); err != nil {
+			return nil, err
+		}
+		if !hasInspect {
+			if _, err = db.Exec("ALTER TABLE tokens ADD COLUMN " + tokenInspectColumn); err != nil {
+				return nil, fmt.Errorf("无法升级令牌巡检模式（%w）", err)
+			}
+		}
+	}
 	if err = os.Chmod(file, 0600); err != nil {
 		return nil, err
 	}
@@ -358,7 +372,7 @@ func newAppWithAdmin(dir, origin string, preset *initialAdmin) (app *App, err er
 
 type Actor struct {
 	ID, Name, Source, IP string
-	Admin, Auto          bool
+	Admin, Auto, Inspect bool
 	Expires              int64
 	Hosts                []string
 	Session              *session
@@ -397,16 +411,20 @@ type Event struct {
 	// Only the administrator can see a star. The audit event stays unchanged.
 	Favorite bool `json:"favorite,omitempty"`
 	// Derived by the CLI/MCP client from its configured origin, never stored.
-	ReviewURL string `json:"review_url,omitempty"`
+	ReviewURL  string `json:"review_url,omitempty"`
+	Inspection bool   `json:"inspection,omitempty"`
 	// Only the admin detail endpoint explicitly includes this value.
 	review string
 }
 
-const fields = "id,at,updated,kind,actor,owner,source,ip,target,label,detail,state,parent,code,msg,timeout"
+// Inspection approvals use a reserved nonce longer than any public task
+// request ID. A user-supplied command or label cannot select this path.
+const inspectionTaskSQL = "(kind='task' AND nonce IS NOT NULL AND nonce GLOB 'inspect:*' AND length(nonce)>100)"
+const fields = "id,at,updated,kind,actor,owner,source,ip,target,label,detail,state,parent,code,msg,timeout," + inspectionTaskSQL
 
 // A queued task can be rejected after it was starred. Apply the same rule
 // to existing references, filtered exports, and newly added favorites.
-const favoriteState = "state NOT IN ('pending','rejected')"
+const favoriteState = "state NOT IN ('pending','rejected') AND NOT " + inspectionTaskSQL
 
 // Look up only the current page's stars. Exports and token clients don't
 // need to know which commands the web administrator uses frequently.
@@ -418,7 +436,7 @@ func favoriteColumn(u Actor) string {
 }
 
 func readEvent(r interface{ Scan(...any) error }, extra ...any) (v Event, err error) {
-	dst := []any{&v.ID, &v.At, &v.Updated, &v.Kind, &v.Actor, &v.Owner, &v.Source, &v.IP, &v.Target, &v.Label, &v.Detail, &v.State, &v.Parent, &v.Code, &v.Msg, &v.Timeout}
+	dst := []any{&v.ID, &v.At, &v.Updated, &v.Kind, &v.Actor, &v.Owner, &v.Source, &v.IP, &v.Target, &v.Label, &v.Detail, &v.State, &v.Parent, &v.Code, &v.Msg, &v.Timeout, &v.Inspection}
 	err = r.Scan(append(dst, extra...)...)
 	return
 }
@@ -668,17 +686,28 @@ type eventFilter struct {
 }
 
 // A global kind/state or owner/kind index can scan millions of unrelated
-// events to find a handful of matches on a quiet host. Probe only the target
-// index, stopping after 4097 keys. The answer affects the plan, never the
-// result. Leave active states, exact IDs and busy hosts to SQLite.
-func (f eventFilter) preferTarget(ctx context.Context, db *sql.DB) bool {
+// events to find a handful of matches on a quiet host. Bounded index probes
+// affect the plan only. Leave exact IDs and busy hosts to SQLite.
+func (f eventFilter) preferTarget(ctx context.Context, db *sql.DB, u Actor) bool {
 	if f.target == "" || f.kind == "" || strings.HasPrefix(strings.TrimSpace(f.text), "#") {
 		return false
+	}
+	var one int
+	if !u.Admin {
+		// A grant may have far more old tasks than its remaining host.
+		// Keep the owner plan for small grants and never probe outside scope.
+		if !u.allows(f.target) {
+			return false
+		}
+		err := db.QueryRowContext(ctx, "SELECT 1 FROM events WHERE target=? LIMIT 1 OFFSET 512", f.target).Scan(&one)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return false
+		}
+		return db.QueryRowContext(ctx, "SELECT 1 FROM events WHERE owner=? AND kind='task' LIMIT 1 OFFSET 512", u.ID).Scan(&one) == nil
 	}
 	if f.state != "success" && f.state != "failed" && !(f.state == "" && f.initiator == "human") {
 		return false
 	}
-	var one int
 	err := db.QueryRowContext(ctx, "SELECT 1 FROM events WHERE target=? LIMIT 1 OFFSET 4096", f.target).Scan(&one)
 	return errors.Is(err, sql.ErrNoRows)
 }
@@ -686,8 +715,14 @@ func (f eventFilter) preferTarget(ctx context.Context, db *sql.DB) bool {
 // Apply the same historical filters before pagination and export. Never
 // join current names or grants, which may have changed or been removed.
 func (f eventFilter) query(ctx context.Context, db *sql.DB, u Actor, before int64, columns string) (string, []any) {
+	if !u.Admin {
+		f.kind = "task"
+		if f.target == "" && len(u.Hosts) == 1 {
+			f.target = u.Hosts[0]
+		}
+	}
 	query := "SELECT " + columns + " FROM events"
-	if u.Admin && f.id == 0 && !f.favorites && f.preferTarget(ctx, db) {
+	if f.id == 0 && !f.favorites && f.preferTarget(ctx, db, u) {
 		query += " INDEXED BY by_target"
 	}
 	query += " WHERE 1=1"
@@ -697,7 +732,6 @@ func (f eventFilter) query(ctx context.Context, db *sql.DB, u Actor, before int6
 		add("id=?", f.id)
 	}
 	if !u.Admin {
-		f.kind = "task"
 		add("owner=?", u.ID)
 		// Removed workspaces must not consume slots in the 50-row page.
 		add("target IN (SELECT value FROM json_each(?))", string(jsonBytes(u.Hosts)))
@@ -705,7 +739,7 @@ func (f eventFilter) query(ctx context.Context, db *sql.DB, u Actor, before int6
 		query += " AND " + favoriteState + " AND id IN (SELECT event_id FROM command_favorites)"
 	}
 	if f.kind == "commands" {
-		query += " AND kind IN ('task','command')"
+		query += " AND kind IN ('task','command') AND NOT " + inspectionTaskSQL
 	} else if f.kind != "" {
 		add("kind=?", f.kind)
 	}

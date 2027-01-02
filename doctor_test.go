@@ -114,3 +114,33 @@ func TestDoctorCompatibility(t *testing.T) {
 		t.Fatal("missing timeout advice")
 	}
 }
+
+func TestDoctorInspectionCompatibility(t *testing.T) {
+	status := grantStatus(Actor{Inspect: true}, []hostRecord{
+		{Host: Host{ID: "cloud"}}, {Host: Host{ID: "space", Workspace: &workspace{State: "stopped"}}}, {Host: Host{ID: "ssh"}},
+	})
+	if status.Approval != "inspect" || !slices.Equal(status.Features, []string{"inspect"}) || status.Targets != 1 || status.Inactive != 0 {
+		t.Fatal("doctor must count only SSH hosts and expose only inspection capability")
+	}
+	for _, tc := range []struct {
+		mode     string
+		features []string
+		label    string
+	}{
+		{"inspect", []string{"inspect"}, "只读巡检"},
+		{"automatic", []string{"task_filters", "task_wait", "output_pages", "output_tail", "cancel_retry"}, "自动执行"},
+	} {
+		p := cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != "GET" || r.URL.Path != "/api/doctor" {
+				t.Error("unexpected request while checking capabilities")
+			}
+			_ = reply(w, agentStatus{Version: "2.0.1", Features: tc.features, Approval: tc.mode, Expires: now() + 60000, Targets: 1})
+		})
+		var out bytes.Buffer
+		must(t, p.checkConnection(t.Context(), &out))
+		if !strings.Contains(out.String(), tc.label) || tc.mode == "automatic" && !strings.Contains(out.String(), "使用主机巡检请更新服务端") ||
+			strings.Contains(out.String(), "支持主机巡检（inspect）") != slices.Contains(tc.features, "inspect") {
+			t.Fatalf("wrong grant description: %s", out.String())
+		}
+	}
+}

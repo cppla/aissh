@@ -79,7 +79,7 @@ func TestTaskDecisionRollback(t *testing.T) {
 		checkPending()
 		if action == "approve" {
 			// An unreadable grant is not proof that the reviewer should reject it.
-			_, err := s.db.Exec("CREATE TEMP VIEW tokens AS SELECT id,name,'unreadable' AS hosts,auto,expires,revoked FROM main.tokens")
+			_, err := s.db.Exec("CREATE TEMP VIEW tokens AS SELECT id,name,'unreadable' AS hosts,auto,inspect,expires,revoked FROM main.tokens")
 			must(t, err)
 			s.call("POST", path, object{}, "", 500)
 			_, err = s.db.Exec("DROP VIEW temp.tokens")

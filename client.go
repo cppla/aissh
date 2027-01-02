@@ -39,6 +39,8 @@ func usage() {
   aissh setup-code                         查看一次性初始化码
   aissh login https://ssh.example.com      通过安全提示保存用户令牌
   aissh hosts [-q 关键词] [-group 分组]     查找授权目标，用 -q '#生产' 查共享标签
+  aissh inspect [-key KEY] ID [ID ...]     巡检 1 至 10 台 SSH 主机，按输入顺序返回结果
+                                           返回 task_id 时，用 aissh task ID 查看详情
   aissh run [-no-wait] [-timeout 900] [-key KEY] <目标 ID 或名称> '命令'
                                            自动执行最多等 3 秒，-no-wait 立即返回
   aissh tasks [-target 目标] [-state 状态] [-q 关键词] [-before ID]
@@ -123,11 +125,14 @@ func (p profile) hosts(ctx context.Context) ([]Host, error) {
 		return nil, err
 	}
 	seen := make(map[string]bool, len(v))
-	for _, h := range v {
+	for i, h := range v {
 		if h.ID == "" || h.Name == "" || seen[h.ID] {
 			return nil, errors.New("AiSSH 返回的目标列表不完整或编号重复")
 		}
 		seen[h.ID] = true
+		if p.bridge != nil && p.bridge.inspectOnly {
+			v[i] = Host{ID: h.ID, Name: h.Name}
+		}
 	}
 	return v, nil
 }
@@ -166,26 +171,36 @@ func (p profile) run(ctx context.Context, input TaskSpec) (taskPage, error) {
 	}
 	// The server may already have executed the command. Never replay it
 	// automatically or echo an arbitrary caller-provided key.
-	list, key := "aissh tasks", "-key"
+	list := "aissh tasks"
 	if p.bridge != nil {
-		list, key = "list_tasks", "request_id"
+		list = "list_tasks"
+	}
+	return taskPage{}, fmt.Errorf("无法确认任务是否已提交（%w）。请先用 %s 核对，重试同一任务时沿用 %s", err, list, p.retryKey(input.RequestID, generated))
+}
+
+func (p profile) retryKey(id string, generated bool) string {
+	if p.bridge != nil {
+		if generated {
+			return "request_id=" + strconv.Quote(id)
+		}
+		return "request_id"
 	}
 	if generated {
-		if p.bridge != nil {
-			key += "=" + strconv.Quote(input.RequestID)
-		} else {
-			key += " " + input.RequestID
-		}
+		return "-key " + id
 	}
-	return taskPage{}, fmt.Errorf("无法确认任务是否已提交（%w）。请先用 %s 核对，重试同一任务时沿用 %s", err, list, key)
+	return "-key"
 }
 
 // Never forward a link supplied by a server or taken from command output.
 func (p profile) reviewLink(v *Event) {
 	v.ReviewURL = ""
 	if v.State == "pending" {
-		v.ReviewURL = p.URL + "/#tasks/" + strconv.FormatInt(v.ID, 10)
+		v.ReviewURL = p.reviewURL(v.ID)
 	}
+}
+
+func (p profile) reviewURL(id int64) string {
+	return p.URL + "/#tasks/" + strconv.FormatInt(id, 10)
 }
 
 func (p profile) requestTask(ctx context.Context, id int64, suffix string, in any) (taskPage, error) {
@@ -321,6 +336,28 @@ func decimalFlag[T int | int64](dst *T) func(string) error {
 	}
 }
 
+// Omitting -key requests a new ID. An empty shell variable or a second
+// flag must not turn a retry into a new submission. Validate after Parse
+// so the flag package doesn't print a caller's key in its error output.
+func parseSubmissionFlags(flags *flag.FlagSet, argv []string, key *string) error {
+	count := 0
+	flags.Func("key", "同一请求重试时沿用的标识", func(value string) error {
+		count++
+		*key = value
+		return nil
+	})
+	if err := flags.Parse(argv); err != nil {
+		return err
+	}
+	if count > 1 {
+		return errors.New("请只指定一次 -key，重试时沿用原请求标识")
+	}
+	if count == 1 && (*key == "" || strings.TrimSpace(*key) != *key) {
+		return errors.New("-key 不能为空或含首尾空白，重试时请沿用原请求标识")
+	}
+	return nil
+}
+
 func command(args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		usage()
@@ -331,6 +368,7 @@ func command(args []string) error {
 	var tasks taskQuery
 	var output outputQuery
 	var spec TaskSpec
+	var inspection InspectionRequest
 	switch args[0] {
 	case "version", "--version":
 		if len(args) != 1 {
@@ -400,17 +438,53 @@ func command(args []string) error {
 		if err != nil || taskID <= 0 {
 			return errors.New("任务编号须为正整数")
 		}
+	case "inspect":
+		flags := flag.NewFlagSet("inspect", flag.ContinueOnError)
+		flags.Usage = func() {
+			fmt.Fprintf(flags.Output(), `用法  aissh inspect [-key KEY] ID [ID ...]
+
+先用 aissh hosts 核对授权目标，再传入 1 至 %d 个不同的 Linux SSH 主机 ID。
+按输入顺序查看 results 中每台主机的 state。缺失的指标表示未知。
+逐条审批时按 task_id 查看结果，例如 aissh task 123。重试同一批时沿用原 -key 和目标顺序。
+遇到 host_key_mismatch 时请停止重试，先核实主机指纹。
+`, maxInspectionTargets)
+		}
+		argv := args[1:]
+		// A base64url ID starting with '-' may be the first positional
+		// argument. Skip option values, which may also begin with '-'.
+		for i := 0; i < len(argv); i++ {
+			if argv[i] == "-key" || argv[i] == "--key" {
+				i++
+				continue
+			}
+			if strings.HasPrefix(argv[i], "-key=") || strings.HasPrefix(argv[i], "--key=") {
+				continue
+			}
+			if dashHostID.MatchString(argv[i]) {
+				argv = slices.Insert(slices.Clone(argv), i, "--")
+			}
+			break
+		}
+		if err := parseSubmissionFlags(flags, argv, &inspection.RequestID); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		inspection.Targets = flags.Args()
+		if err := checkInspectionInput(inspection); err != nil {
+			return err
+		}
 	case "run":
 		flags := flag.NewFlagSet("run", flag.ContinueOnError)
 		flags.BoolVar(&spec.NoWait, "no-wait", false, "立即返回任务编号，不等待执行结果")
 		spec.Timeout = 900
 		flags.Func("timeout", "执行超时秒数，1 至 86400，默认 900", decimalFlag(&spec.Timeout))
-		flags.StringVar(&spec.RequestID, "key", "", "幂等标识")
 		argv := args[1:]
 		if n := len(argv); n >= 2 && dashHostID.MatchString(argv[n-2]) && (n == 2 || argv[n-3] != "--") {
 			argv = slices.Insert(slices.Clone(argv), n-2, "--")
 		}
-		if err := flags.Parse(argv); err != nil {
+		if err := parseSubmissionFlags(flags, argv, &spec.RequestID); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				return nil
 			}
@@ -437,7 +511,17 @@ func command(args []string) error {
 	var out any
 	switch args[0] {
 	case "hosts":
-		out, e = p.findHosts(ctx, hosts)
+		list, err := p.findHosts(ctx, hosts)
+		if err != nil {
+			return err
+		}
+		out = list
+		// Preserve the API's ID/name-only projection for inspection grants.
+		if !slices.ContainsFunc(list, func(h Host) bool { return h != (Host{ID: h.ID, Name: h.Name}) }) {
+			out = inspectionHostRefs(list)
+		}
+	case "inspect":
+		out, e = p.inspect(ctx, inspection)
 	case "run":
 		spec.Target, e = p.resolveTarget(ctx, spec.Target)
 		if e != nil {

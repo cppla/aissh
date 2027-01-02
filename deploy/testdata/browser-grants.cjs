@@ -189,6 +189,38 @@ module.exports = ({ login }) => {
       assert.equal(await p.getByRole('button', { name: new RegExp('撤销.*' + row.name + '.*' + row.id) }).count(), 1)
   })
 
+  test('grant updates keep the same target list in view and never focus a different revoke button', async (t) => {
+    const p = await login(t, { direct: false, viewport: { width: 390, height: 844 } })
+    const grant = { name: '巡检', hosts: ['cloud'], expires: Date.now() + 86400000 }
+    const rows = Array.from({ length: 18 }, (_, k) => ({ ...grant, id: 'grant-' + k }))
+    await p.route('**/api/tokens', (r) => r.fulfill({ json: rows }))
+    const update = async (name) => {
+      rows.unshift({ ...grant, id: 'new-' + name, name })
+      await p.evaluate(() => {
+        const c = new BroadcastChannel('aissh-updates')
+        c.postMessage('tokens')
+        c.close()
+      })
+      await p.getByText(name, { exact: true }).waitFor({ state: 'attached' })
+    }
+    await p.locator('nav [data-id=tokens]').click()
+    const target = p.locator('[data-token=grant-14] summary')
+    await target.click()
+    await target.focus()
+    const y = await target.evaluate((el) => {
+      el.scrollIntoView({ block: 'center' })
+      return el.getBoundingClientRect().top
+    })
+    await update('added')
+    assert.ok(await target.evaluate((el) => el === document.activeElement && el.parentElement.open))
+    assert.ok(Math.abs((await target.boundingBox()).y - y) < 3)
+    await p.locator('[data-act=revoke][data-id=grant-14]').focus()
+    rows.find((v) => v.id === 'grant-14').revoked = Date.now()
+    await update('removed')
+    assert.equal(await p.locator('[data-act=revoke]:focus').count(), 0)
+    assert.equal(await target.count(), 0)
+  })
+
   test('the open token list marks expiry in place even without workspace management', async (t) => {
     const now = Date.now()
     let reads = 0
