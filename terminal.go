@@ -506,6 +506,13 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 	}
 	state, msg = "success", "终端已关闭"
 	latency := make(chan latencySample, 1)
+	var statsRequests chan statsRequest
+	var statsResults chan terminalStats
+	if remote {
+		statsRequests = make(chan statsRequest, 1)
+		statsResults = make(chan terminalStats, 1)
+		go watchTerminalStats(ctx, c, statsRequests, statsResults)
+	}
 	exited := make(chan error, 1)
 	go func() { exited <- session.Wait(); wr.Close() }()
 	go func() {
@@ -530,6 +537,7 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 			var control struct {
 				Cols, Rows int
 				Latency    bool
+				Stats      bool
 				Probe      uint64
 				Batch      *terminalSend
 			}
@@ -545,9 +553,15 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 				}
 				continue
 			}
-			if control.Latency {
-				if remote {
+			if control.Latency || control.Stats {
+				if remote && control.Latency {
 					probe.start(ctx, c, control.Probe, latency)
+				}
+				if remote && control.Stats {
+					select {
+					case statsRequests <- statsRequest{control.Probe, time.Now()}:
+					default:
+					}
 				}
 				continue
 			}
@@ -602,6 +616,11 @@ func (a *App) terminal(w http.ResponseWriter, r *http.Request, u Actor) error {
 			return nil
 		case sample := <-latency:
 			_ = write(websocket.MessageText, jsonBytes(object{"state": "latency", "probe": sample.probe, "ms": sample.ms}))
+		case v := <-statsResults:
+			_ = write(websocket.MessageText, jsonBytes(object{
+				"state": "stats", "probe": v.probe, "cpu": v.cpu,
+				"total_kib": v.totalKiB, "available_kib": v.availableKiB,
+			}))
 		case <-tick.C:
 			if e = audit.flush(); e != nil {
 				state, msg = "failed", "审计存储失败，已断开"

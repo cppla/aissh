@@ -614,7 +614,7 @@ async function targetFixture(t, hosts, onProbe) {
           if (Buffer.isBuffer(data)) received([target, data.toString()])
           else if (onProbe) {
             const message = JSON.parse(data)
-            if (message.latency) onProbe(target, ws, message.probe)
+            if (message.latency) onProbe(target, ws, message.probe, message)
           }
         })
         ws.send(JSON.stringify({ state: 'open', message: String(connections.length) }))
@@ -675,6 +675,106 @@ test('SSH heartbeat samples stay in the active terminal status bar and reset on 
   await connect('east')
   assert.match(await latency.getAttribute('aria-label'), /等待/)
 })
+
+test('SSH resources use the current visible tab and expire independently of latency', async (t) => {
+  const hosts = ['east', 'west'].map((id) => ({ id, name: id, user: 'ops', address: id + '.example', port: 22 }))
+  const probes = []
+  const send = ({ ws, probe }, cpu, available = 3103785) =>
+    ws.send(JSON.stringify({ state: 'stats', probe, cpu, total_kib: 8388608, available_kib: available }))
+  const { p, firstKey } = await targetFixture(t, hosts, (id, ws, probe, message) => {
+    const current = { id, ws, probe, stats: message.stats }
+    probes.push(current)
+    // A previous response arriving first must not consume this round.
+    if (probes.length > 1) send(probes.at(-2), 13)
+    if (probes.length === 1) send(current, 98)
+    ws.send(JSON.stringify({ state: 'latency', probe, ms: probes.length + 20 }))
+    if (probes.length === 2) send(current, 99, 0)
+    if (id === 'west') send(current, 0, 8388608)
+  })
+  const connect = (id) => p.locator('#sidebar [data-act=connect][data-id=' + id + ']').click()
+  const bar = p.locator('#statusbar .ssh-metrics')
+  const cpu = bar.locator('.cpu-usage'), memory = bar.locator('.memory-usage')
+  const latency = (n) => bar.locator('.latency').filter({ hasText: n + ' ms' }).waitFor()
+  assert.equal(await bar.count(), 0)
+  await connect('east')
+  await latency(21)
+  assert.deepEqual(await bar.locator(':scope > span').allInnerTexts().then(a => a.map(x => x.replace(/\s/g, ''))),
+    ['延迟21ms', 'CPU98%', '内存63%'])
+  assert.match(await memory.getAttribute('title'), /5\.04 GiB \/ 8 GiB/)
+  assert.equal(await cpu.getAttribute('data-level'), '')
+  await p.clock.fastForward(5000)
+  await cpu.filter({ hasText: '99%' }).waitFor()
+  assert.equal(await cpu.getAttribute('data-level'), 'high')
+  assert.equal(await memory.textContent(), '100%')
+  assert.equal(await memory.getAttribute('data-level'), '')
+  await p.clock.fastForward(5000)
+  await latency(23)
+  await p.clock.fastForward(5000)
+  await latency(24)
+  assert.equal(await cpu.textContent(), '—')
+  assert.equal(await memory.textContent(), '—')
+  assert.match(await cpu.getAttribute('aria-label'), /暂时无法读取/)
+  send(probes.at(-1), null)
+  await memory.filter({ hasText: '63%' }).waitFor()
+  assert.equal(await cpu.textContent(), '—')
+
+  const hide = (hidden) => p.evaluate((hidden) => {
+    if (hidden) Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+    else delete document.hidden
+    document.dispatchEvent(new Event('visibilitychange'))
+  }, hidden)
+  await hide(true)
+  await p.clock.fastForward(16000)
+  assert.equal(await memory.textContent(), '—')
+  await hide(false)
+  await latency(25)
+  await connect('west')
+  await cpu.filter({ hasText: /^0%$/ }).waitFor()
+  assert.equal(await memory.textContent(), '0%')
+  // The last east request is still pending. Its reply cannot repaint west.
+  send(probes.at(-2), 91)
+  await p.clock.fastForward(5000)
+  await latency(27)
+  assert.equal(await cpu.textContent(), '0%')
+  await p.keyboard.press('x')
+  assert.deepEqual(await firstKey, ['west', 'x'])
+  await p.locator('nav [data-id=tasks]').click()
+  await p.clock.fastForward(16000)
+  await p.locator('nav [data-id=terminal]').click()
+  await latency(28)
+  assert.deepEqual(probes.map(x => x.id), ['east', 'east', 'east', 'east', 'east', 'west', 'west', 'west'])
+  assert.ok(probes.every(x => x.stats === true))
+  await probes.at(-1).ws.close()
+  await p.locator('#statusbar [data-act=reconnect]').waitFor()
+  assert.equal(await bar.count(), 0)
+})
+
+test('SSH status keeps the destination and controls visible on narrow terminals', async (t) => {
+  const host = { id: 'long', name: 'long', user: 'operator', address: 'gateway.eu-west-1.subdomain.example.com', port: 2222 }
+  const { p } = await targetFixture(t, [host], (id, ws, probe) => {
+    ws.send(JSON.stringify({ state: 'latency', probe, ms: 1999 }))
+    ws.send(JSON.stringify({ state: 'stats', probe, cpu: 100, total_kib: 1024, available_kib: 0 }))
+  })
+  await p.locator('#sidebar [data-act=connect][data-id=long]').click()
+  await p.locator('.memory-usage').filter({ hasText: '100%' }).waitFor()
+  for (const width of [320, 390, 550, 551, 666, 820, 821, 900, 1161, 1440]) {
+    await p.setViewportSize({ width, height: 460 })
+    const fits = await p.locator('#statusbar').evaluate((bar) => {
+      // Check the widest state even if the PTY has no scrollback yet.
+      const down = bar.querySelector('#to-bottom'), record = bar.querySelector('[data-act=detail]')
+      down.hidden = false
+      record.lastChild.textContent = '记录 #123456789'
+      const bounds = bar.getBoundingClientRect()
+      const rects = [...bar.querySelectorAll('.path, .ssh-metrics > span, button')].map(el => el.getBoundingClientRect())
+      return rects.length === 6 && rects[0].width > 60 && rects.every((a, i) =>
+        a.width && a.height && a.left >= bounds.left && a.right <= bounds.right &&
+        a.top >= bounds.top && a.bottom <= bounds.bottom && rects.slice(i + 1).every(b =>
+          a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top))
+    })
+    assert.ok(fits, 'overlapping or clipped footer content at width ' + width)
+  }
+})
+
 
 test('quick connect prefers the full name and never matches a hidden ID fragment', async (t) => {
   const ssh = { group: '演示', user: 'ops', port: 22 }

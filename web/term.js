@@ -1,4 +1,5 @@
 import { device } from './brand.js'
+import { hostUsage, metricsBar, renderMetrics } from './metrics.js'
 import { TerminalHighlight } from './highlight.js'
 import { $, i, ib, h, hosts, page, api, currentHost, toast, standalone, sshLabel, tabName, tabCaption, targetDetail, ready } from './app.js'
 export const tabs = []
@@ -133,48 +134,39 @@ export function sendTerminalLine({ tab, socket, prompt, binding }, command) {
 }
 
 const probeInterval = 5000
-let latencyTimer, probeSequence = 0
-function showLatency(t) {
-  const el = $('#statusbar .latency')
-  if (!el || t !== current()) return
-  const ms = t.latency
-  el.textContent = ms == null ? '—' : (ms === 0 ? '<1' : ms) + ' ms'
-  el.dataset.level = ms == null ? '' : ms >= 250 ? 'high' : ms >= 100 ? 'medium' : 'low'
-  const detail = ms === undefined ? '正在等待首次测量'
-    : ms === null ? '暂时无法测量，不代表连接已断开'
-    : ms === 0 ? '小于 1 毫秒' : ms + ' 毫秒'
-  el.title = 'AiSSH 服务端到当前主机的 SSH 心跳往返时间，' + detail
-  el.setAttribute('aria-label', el.title)
+let metricsTimer, probeSequence = 0
+function showMetrics(t) {
+  const bar = $('#statusbar .ssh-metrics')
+  if (bar && t === current()) renderMetrics(bar, t.latency, t.stats)
 }
-// Invalidate the sample and its in-flight reply, but keep the socket's rate limit.
-function clearLatency(t) {
-  t.latency = undefined
-  t.pendingProbe = 0
+// Keep the per-socket rate limit, but invalidate both replies on a tab change.
+function clearMetrics(t) {
+  t.latency = t.stats = undefined
+  t.pendingProbe = t.pendingStats = 0
   if (t === current()) {
-    clearTimeout(latencyTimer)
-    showLatency(t)
+    clearTimeout(metricsTimer)
+    showMetrics(t)
   }
 }
-function refreshLatency() {
-  clearTimeout(latencyTimer)
+function refreshMetrics() {
+  clearTimeout(metricsTimer)
   const t = current()
   if (!remoteOpen(t)) return
-  if (document.hidden || page !== 'terminal' || t.socket?.readyState !== 1) return clearLatency(t)
+  if (document.hidden || page !== 'terminal' || t.socket?.readyState !== 1) return clearMetrics(t)
   const now = Date.now()
   if (!t.nextProbe || now >= t.nextProbe) {
-    // A suspended browser may have missed an entire round without hiding the tab.
-    if (t.pendingProbe || (t.latency != null && now - t.nextProbe >= probeInterval)) {
-      t.latency = null
-      showLatency(t)
-    }
-    // A delayed WebSocket frame must not consume the next round's reply.
-    t.pendingProbe = ++probeSequence
-    t.socket.send(JSON.stringify({ latency: true, probe: t.pendingProbe }))
+    // A suspended browser can miss a whole interval without a visibility event.
+    const stale = t.nextProbe && now - t.nextProbe >= probeInterval
+    if (t.pendingProbe || (t.latency != null && stale)) t.latency = null
+    if (t.pendingStats || (t.stats && stale)) t.stats = null
+    showMetrics(t)
+    t.pendingStats = t.pendingProbe = ++probeSequence
+    t.socket.send(JSON.stringify({ latency: true, stats: true, probe: t.pendingProbe }))
     t.nextProbe = now + probeInterval
   }
-  latencyTimer = setTimeout(refreshLatency, t.nextProbe - now)
+  metricsTimer = setTimeout(refreshMetrics, t.nextProbe - now)
 }
-document.addEventListener('visibilitychange', refreshLatency)
+document.addEventListener('visibilitychange', refreshMetrics)
 
 // Queue RIS (ESC c) with the output bytes so pending writes and partial UTF-8 end before reset.
 const resetSequence = new Uint8Array([0x1b, 0x63])
@@ -214,13 +206,13 @@ function status() {
   const destination = terminalPath(t.host)
   bar.innerHTML = `<span class="connection ${t.state}"><b></b>${online ? '已连接' : lost ? '已断开' : '连接中'}</span>
  <span class="path" title="${h(destination)}">${h(destination)}</span>
- ${remoteOpen(t) ? '<span class="latency" role="status" aria-live="off"></span>' : ''}
+ ${remoteOpen(t) ? metricsBar : ''}
  ${lost && ready(t.host) ? `<button data-act="reconnect" data-id="${t.uid}" aria-description="${h(t.reason)}">${i('RefreshCw', 13)}重新连接</button>` : ''}
  <span class="spacer"></span>
  ${online ? `<button id="to-bottom" data-act="bottom" data-id="${t.uid}" title="回到底部" aria-label="回到底部" hidden>${i('ChevronsDown', 16)}<span>回到底部</span></button>` : ''}
  ${t.record ? `<span class="audit-type" title="${t.tracked ? 'Bash 命令与终端输出' : '当前仅记录终端输出，后台任务始终逐条记录'}">${t.tracked ? 'Bash 命令' : '仅输出'} · ${t.limited ? '回放已满' : '回放'}</span>` : ''}${t.record ? `<button data-act="detail" title="查看终端记录" data-id="${h(t.record)}">${i('FileClock', 14)} 记录 #${h(t.record)}</button>` : ''}
  <span class="size">${t.term.cols} × ${t.term.rows}</span><span class="encoding">UTF-8</span>`
-  if (remoteOpen(t)) showLatency(t)
+  if (remoteOpen(t)) showMetrics(t)
   if (online) {
     // Keep existing terminal focus on mouse clicks, without focusing a
     // passive tab or opening the on-screen keyboard on touch devices.
@@ -284,7 +276,7 @@ function connectionChanged(t) {
   const marker = $('.tab-picker .dot')
   if (marker) marker.className = 'dot ' + t.state
   status()
-  refreshLatency()
+  refreshMetrics()
 }
 export function layout() {
   const bar = $('#tabs'),
@@ -347,7 +339,7 @@ export function layout() {
   }
   currentHost(current()?.host.id || '')
   status()
-  refreshLatency()
+  refreshMetrics()
   batchChanged()
 }
 // A landscape keyboard can leave less room than the PTY's minimum three rows.
@@ -404,7 +396,7 @@ export function pauseInput() {
 export function leaveTerminal() {
   pauseInput()
   const t = current()
-  if (remoteOpen(t)) clearLatency(t)
+  if (remoteOpen(t)) clearMetrics(t)
 }
 function clearInputNotice() {
   if (!inputNotice) return
@@ -500,12 +492,15 @@ function attach(t) {
       batchChanged()
     } else if (msg.state === 'batch') {
       if (t.batchWait?.prompt === msg.prompt) t.batchWait?.finish(msg)
-    } else if (msg.state === 'latency') {
-      if (!t.pendingProbe || msg.probe !== t.pendingProbe || Date.now() >= t.nextProbe ||
+    } else if (msg.state === 'latency' || msg.state === 'stats') {
+      // Each part can arrive first, time out, or be unavailable independently.
+      const pending = msg.state === 'latency' ? 'pendingProbe' : 'pendingStats'
+      if (!t[pending] || msg.probe !== t[pending] || Date.now() >= t.nextProbe ||
           t !== current() || !remoteOpen(t) || document.hidden || page !== 'terminal') return
-      t.pendingProbe = 0
-      t.latency = Number.isInteger(msg.ms) && msg.ms >= 0 ? msg.ms : null
-      showLatency(t)
+      t[pending] = 0
+      if (msg.state === 'latency') t.latency = Number.isInteger(msg.ms) && msg.ms >= 0 ? msg.ms : null
+      else t.stats = hostUsage(msg, t.stats)
+      showMetrics(t)
     } else if (msg.state === 'audit' || msg.state === 'limit') {
       if (msg.state === 'audit') t.tracked = true
       else {
@@ -546,7 +541,7 @@ export function reconnect(uid) {
   t.term.write(resetSequence)
   t.state = 'connecting'
   t.reason = ''
-  clearLatency(t)
+  clearMetrics(t)
   t.nextProbe = 0
   t.record = null
   t.connection = null
@@ -644,7 +639,7 @@ export function closeTab(uid, byUser = false) {
 }
 export function disposeAll() {
   focusRequest = null
-  clearTimeout(latencyTimer)
+  clearTimeout(metricsTimer)
   observer?.disconnect()
   observer = null
   disposeReplay()

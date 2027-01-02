@@ -1510,16 +1510,59 @@ summary small { flex: none; font-weight: 400; font-size: 11px; padding: 0 2px; m
   }
 }
 
-/* SSH round-trip time in the terminal status bar. */
-.latency {
+/* Reserve room for changing numbers so the labels stay still while typing. */
+.console:has(.ssh-metrics) { container: ssh-bar / inline-size; }
+.ssh-metrics, .ssh-metrics > span {
+  display: inline-flex;
+  align-items: baseline;
   flex: none;
   white-space: nowrap;
-  font: 11.5px var(--mono);
-  color: var(--muted);
 }
-.latency[data-level='low'] { color: var(--success, var(--mint)); }
-.latency[data-level='medium'] { color: var(--warn, #ffca7c); }
-.latency[data-level='high'] { color: var(--danger, var(--red)); }
-@media (max-width: 600px) {
-  .latency { font-size: 11px; }
+.ssh-metrics {
+  padding-left: 15px;
+  border-left: 1px solid var(--stroke);
+  gap: 14px;
+  font-size: 11.5px;
+  line-height: 1.25;
+}
+.ssh-metrics > span { gap: 5px; }
+.ssh-metrics [role='status'] {
+  min-width: 4ch;
+  font: 11.5px var(--mono);
+  color: var(--text);
+}
+.ssh-metrics .latency { min-width: 7ch; }
+.ssh-metrics [data-level='medium'] { color: var(--accent); }
+.ssh-metrics [data-level='high'] { color: var(--danger); }
+.latency[data-level='low'] { color: var(--success); }
+.latency[data-level='medium'] { color: var(--warn); }
+@container ssh-bar (max-width: 945px) {
+  .audit-type { display: none; }
+}
+@container ssh-bar (max-width: 770px) {
+  .encoding, .size { display: none; }
+  .ssh-metrics { padding-left: 10px; gap: 8px; }
+}
+@container ssh-bar (max-width: 675px) {
+  #statusbar { column-gap: 8px; padding-inline: 10px; font-size: 11px; }
+  #statusbar #to-bottom { width: 32px; }
+  #to-bottom span, #statusbar .spacer { display: none; }
+  #statusbar .path { flex: 1; }
+  .ssh-metrics, .ssh-metrics [role='status'] { font-size: 11px; }
+}
+@container ssh-bar (max-width: 550px) {
+  #statusbar {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    row-gap: 0;
+    padding-top: 2px;
+  }
+  #statusbar #to-bottom { grid-area: 1 / 3; }
+  #statusbar [data-act='detail'] { grid-area: 1 / 4; }
+  .ssh-metrics {
+    grid-area: 2 / 1 / 3 / -1;
+    justify-content: space-between;
+    padding: 0 0 7px;
+    border-left: none;
+  }
 }
