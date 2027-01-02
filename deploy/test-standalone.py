@@ -177,15 +177,6 @@ def rejected(options, reason):
     assert p.returncode != 0 and reason in p.stdout, reason
 
 
-def client(token, *args):
-    # The test credentials exist only inside this isolated fixture. Keep
-    # them off docker's command line, logs and the project filesystem.
-    cmd = ["docker", "exec", "-i", "--user", "10001:10001",
-           "-e", "AISSH_URL=" + ORIGIN, "-e", "SSL_CERT_FILE=/ssl/server.pem", NAME,
-           "sh", "-ec", 'read -r AISSH_TOKEN; export AISSH_TOKEN; exec aissh "$@"', "client", *args]
-    return subprocess.check_output(cmd, input=token + "\n", text=True, timeout=20)
-
-
 def check_mcp(tmp, token, target):
     # Reuse the fixture certificate and port mapping without the admin cookie jar.
     opener = https_client(tmp, "8443")
@@ -223,11 +214,11 @@ def check_mcp(tmp, token, target):
                                      clientInfo=dict(name="smoke", version="1")))
     assert init["protocolVersion"] == protocol and init["serverInfo"]["name"] == "aissh"
     headers["MCP-Protocol-Version"] = init["protocolVersion"]
-    assert client(token, "version").strip() == "AiSSH " + init["serverInfo"]["version"]
+    assert docker("exec", NAME, "aissh", "version") == "AiSSH " + init["serverInfo"]["version"]
     request("notifications/initialized", {})
     tools = request("tools/list", {})["tools"]
-    assert len(tools) == 6
-    assert {tool["name"] for tool in tools} == {"list_hosts", "get_host_info", "run_command", "list_tasks", "get_task", "cancel_task"}
+    expected = {"list_hosts", "run_command", "list_tasks", "get_task", "cancel_task"}
+    assert len(tools) == len(expected) and {tool["name"] for tool in tools} == expected
     assert [h["id"] for h in call("list_hosts")["hosts"]] == [target]
     assert [h["id"] for h in call("list_hosts", query="DEV")["hosts"]] == [target]
     assert call("list_hosts", query="Temporary")["hosts"] == []
@@ -370,23 +361,22 @@ done; echo isolated""") == "isolated"
         else:
             assert command(a, "cat ~/proof") == "dev"
     print("Persistent and temporary accounts, network policy and lifecycle passed.", flush=True)
-    token = api("tokens", dict(name="CLI", hosts=[a], auto=True, days=1))["token"]
+    token = api("tokens", dict(name="API", hosts=[a], auto=True, days=1))["token"]
     limited = api("tokens", dict(name="Temp", hosts=[b], days=1))["token"]
-    for grant, mode in ((token, "自动执行"), (limited, "逐条审批")):
-        report = client(grant, "doctor")
-        assert "功能匹配" in report and mode in report and grant not in report
-    assert [x["id"] for x in json.loads(client(token, "hosts", "-q", "dev"))] == [a]
-    print("Read-only connection checks and scoped host filters passed.", flush=True)
-    assert [x["id"] for x in json.loads(client(token, "hosts"))] == [a]
-    ran = json.loads(client(token, "run", a, "printf cli-ok"))
-    assert ran["source"] == "CLI"
+    for grant, mode, target in ((token, "automatic", a), (limited, "manual", b)):
+        report = api("doctor", token=grant)
+        assert report["approval"] == mode and report["targets"] == 1 and grant not in json.dumps(report)
+        assert [x["id"] for x in api("hosts", token=grant)] == [target]
+    print("Read-only connection checks and scoped host lists passed.", flush=True)
+    ran = api("tasks?wait=true", {"target": a, "command": "printf api-ok"}, token=token)
+    assert ran["source"] == "API"
     canceled = check_mcp(tmp, token, a)
     api("workspaces", token=token, expected=403)
     api("tasks", {"target": remote, "command": "pwd"}, token=token, expected=403)
     pending = api("tasks", {"target": b, "command": "pwd"}, token=limited)
     marker = secrets.token_hex(16)
     assert command(remote, "TOKEN=" + marker + " echo redacted") == "redacted"
-    print("Scoped CLI and MCP access passed. Removing and recreating the container…", flush=True)
+    print("Scoped API and MCP access passed. Removing and recreating the container…", flush=True)
     stop()
     start(base, tmp)
     hosts = {h["id"]: h for h in api("hosts")}
@@ -394,12 +384,12 @@ done; echo isolated""") == "isolated"
         assert h["fingerprint"] == hosts[h["id"]]["fingerprint"]
     assert command("cloud", "cat ~/proof") == "default"
     assert command(a, "cat ~/proof", token=token) == "dev"
-    retry = json.loads(client(token, "cancel", str(canceled)))
+    retry = api(f"tasks/{canceled}/cancel", {}, token=token)
     assert retry["id"] == canceled and retry["state"] == "canceled"
-    found = json.loads(client(token, "tasks", "-target", "Dev", "-state", "已取消", "-q", "#" + str(canceled)))
+    found = api(f"tasks?target={a}&state=canceled&q=%23{canceled}", token=token)
     assert [v["id"] for v in found] == [canceled]
     assert command(remote, "echo ssh-after-recreate") == "ssh-after-recreate"
-    assert api("tasks/" + str(ran["id"]), token=token)["output"] == "cli-ok"
+    assert api("tasks/" + str(ran["id"]), token=token)["output"] == "api-ok"
     query = "?q=%23" + str(ran["id"])
     for endpoint in ("tasks", "events"):
         assert [event["id"] for event in api(endpoint + query)] == [ran["id"]]
@@ -435,7 +425,7 @@ done; echo isolated""") == "isolated"
     assert any(v["kind"] == "ssh" and v.get("target") == remote for v in lines)
     assert any(v.get("command") == "echo ssh-persist" and v["host"] == "SSH fixture · shell@target:2222"
                and v.get("exit_code") == 0 for v in lines)
-    for source in ("CLI", "MCP"):
+    for source in ("API", "MCP"):
         # The submitter and the SSH login must stay linked even after the
         # container and the web session used to read the records are gone.
         task, = [v for v in lines if v.get("command") == "printf " + source.lower() + "-ok"

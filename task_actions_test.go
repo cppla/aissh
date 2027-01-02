@@ -17,7 +17,7 @@ func TestAutomaticTaskSSHLoginKeepsSourceIP(t *testing.T) {
 	s.cloud = &h
 	g := s.grant(h.ID, true)
 	// Only the internal MCP bridge can mark new events as MCP.
-	for _, tc := range []struct{ header, source string }{{"CLI", "CLI"}, {"MCP", "API"}} {
+	for _, tc := range []struct{ header, source string }{{"CLI", "API"}, {"MCP", "API"}} {
 		r := httptest.NewRequest(http.MethodPost, "http://localhost/api/tasks", bytes.NewReader(jsonBytes(TaskSpec{Target: h.ID, Command: "fixture"})))
 		r.Header.Set("Content-Type", "application/json")
 		r.RemoteAddr = "192.0.2.30:4321"
@@ -79,7 +79,7 @@ func TestTaskDecisionRollback(t *testing.T) {
 		checkPending()
 		if action == "approve" {
 			// An unreadable grant is not proof that the reviewer should reject it.
-			_, err := s.db.Exec("CREATE TEMP VIEW tokens AS SELECT id,name,'unreadable' AS hosts,auto,inspect,expires,revoked FROM main.tokens")
+			_, err := s.db.Exec("CREATE TEMP VIEW tokens AS SELECT id,name,'unreadable' AS hosts,auto,expires,revoked FROM main.tokens")
 			must(t, err)
 			s.call("POST", path, object{}, "", 500)
 			_, err = s.db.Exec("DROP VIEW temp.tokens")

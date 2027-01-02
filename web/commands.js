@@ -4,7 +4,7 @@ import { showCode } from './highlight.js'
 import { openBatch } from './batch.js'
 
 export function reusable(v) {
-  return !v.inspection && (v.kind === 'command' || v.kind === 'task') && v.state !== 'pending' && v.state !== 'rejected' &&
+  return (v.kind === 'command' || v.kind === 'task') && v.state !== 'pending' && v.state !== 'rejected' &&
     !!v.detail?.trim() && !v.detail.includes('••••••')
 }
 

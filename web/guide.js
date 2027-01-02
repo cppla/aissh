@@ -1,7 +1,7 @@
 import { h, i, toast } from './app.js'
-import { clientGuide, downloads, instructions } from './client-guide.js'
+import { clientGuide } from './client-guide.js'
 
-const modes = { remote: '远程 MCP', cli: 'CLI', api: 'API' }
+const modes = { remote: '远程 MCP', api: 'API' }
 const tools = { codex: 'Codex', claude: 'Claude Code', manual: '手动配置' }
 
 function choices(options) {
@@ -38,7 +38,7 @@ export function mountGuide(container) {
   container.innerHTML = `
     <div class="guide-head">
       <h3>${i('Cable', 19)}连接工具</h3>
-      <span class="guide-summary"></span>
+      <span class="guide-summary">无需安装 AiSSH</span>
       <button type="button" class="btn guide-ai" title="复制当前配置说明，不含令牌">${i('Copy', 16)}复制给 AI</button>
     </div>
     <div class="guide-choices">
@@ -102,33 +102,23 @@ export function mountGuide(container) {
       const key = button.dataset.id
       button.setAttribute('aria-pressed', key === mode || (mode === 'remote' && key === tool))
     }
-    find('.guide-summary').textContent = mode === 'remote' ? '无需安装 aissh' : ''
     const ai = find('.guide-ai')
     ai.hidden = !endpoint
     ai.onclick = () => copy(ai, prompt)
-    const address = mode === 'remote' ? 'MCP 地址' : mode === 'api' ? 'API 地址' : '服务地址'
-    const links = mode === 'cli' ? `<div class="guide-links">
-        <a class="btn" href="${downloads}" rel="noopener noreferrer" target="_blank">${i('Download', 15)}下载 AiSSH · macOS / Linux</a>
-        <a href="${instructions}" rel="noopener noreferrer" target="_blank">校验与安装指南${i('ExternalLink', 13)}</a>
-      </div>` : ''
+    const address = mode === 'remote' ? 'MCP 地址' : 'API 地址'
     content.innerHTML = (endpoint ? `
       <div class="guide-address">${i('Globe', 15)}<span>${address}</span><code>${h(endpoint)}</code>
         ${copyButton(address)}</div>` : '') +
-      '<ol>' + steps.map((step, index) => {
-        const { title, hint, command, check } = step
+      '<ol>' + steps.map((step) => {
+        const { title, hint, command } = step
         return `<li><div class="guide-step"><strong>${h(title)}</strong><span>${h(hint)}</span></div>
-          ${index === 0 && command ? links : ''}
-          ${command ? commandBlock(step) : ''}
-          ${check ? `<details class="guide-check"><summary>${i('ChevronRight', 14)}${h(check.title)}</summary>
-            <p>${h(check.hint)}</p>${commandBlock(check)}</details>` : ''}</li>`
+          ${command ? commandBlock(step) : ''}</li>`
       }).join('') + '</ol>'
     const endpointButton = find('.guide-address button')
     if (endpointButton) endpointButton.onclick = () => copy(endpointButton, endpoint)
     content.querySelectorAll('li').forEach((row, index) => {
       const button = row.querySelector(':scope > .guide-command button')
       if (button) button.onclick = () => copy(button, steps[index].command)
-      const check = row.querySelector('.guide-check button')
-      if (check) check.onclick = () => copy(check, steps[index].check.command)
     })
   }
 

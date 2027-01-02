@@ -27,8 +27,6 @@ import (
 	"modernc.org/sqlite"
 )
 
-const tokenInspectColumn = "inspect INTEGER NOT NULL DEFAULT 0 CHECK (inspect=0 OR (inspect=1 AND auto=0))"
-
 const schema = `
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v BLOB NOT NULL);
@@ -42,7 +40,7 @@ CREATE TABLE IF NOT EXISTS host_preferences (
 CREATE TABLE IF NOT EXISTS tokens (
  id TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, hosts TEXT NOT NULL,
  auto INTEGER NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0,
- revoked INTEGER NOT NULL DEFAULT 0, ` + tokenInspectColumn + `
+ revoked INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS token_requests (
  request_hash TEXT PRIMARY KEY NOT NULL, content_hash TEXT NOT NULL, token_id TEXT NOT NULL REFERENCES tokens(id)
@@ -138,11 +136,10 @@ type App struct {
 	sessions map[string]*session
 	failures map[string][]time.Time
 
-	tasksMu     sync.Mutex
-	running     map[int64]*taskWorker
-	workers     chan struct{}
-	jobs        sync.WaitGroup
-	inspections inspectionPool
+	tasksMu sync.Mutex
+	running map[int64]*taskWorker
+	workers chan struct{}
+	jobs    sync.WaitGroup
 
 	historyWake chan struct{}
 	lastCleanup atomic.Pointer[historyCleanup]
@@ -288,6 +285,39 @@ func (a *App) checkExistingStore(file string) (checked bool, err error) {
 	return checked, nil
 }
 
+// Drop the retired permission only after revoking its grants. Otherwise
+// those tokens would silently become manual command grants. Retain the
+// corresponding history as non-executable audit records, never as commands.
+func retireInspection(db *sql.DB) error {
+	var present bool
+	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('tokens') WHERE name='inspect')").Scan(&present); err != nil || !present {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	at := now()
+	if _, err = tx.Exec("UPDATE tokens SET revoked=? WHERE revoked=0 AND inspect IS NOT 0", at); err != nil {
+		return err
+	}
+	// Only internal requests could use a nonce longer than 100 bytes.
+	// Keep completed results, timestamps and audit IDs intact.
+	if _, err = tx.Exec(`UPDATE events SET kind='inspect',secret=NULL
+		WHERE kind='task' AND nonce GLOB 'inspect:*' AND length(nonce)>100`); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`UPDATE events SET state='rejected',updated=?,msg='功能已移除，未执行'
+		WHERE kind='inspect' AND state IN ('pending','queued')`, at); err != nil {
+		return err
+	}
+	if _, err = tx.Exec("ALTER TABLE tokens DROP COLUMN inspect"); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func newApp(dir, origin string) (app *App, err error) {
 	return newAppWithAdmin(dir, origin, nil)
 }
@@ -345,14 +375,8 @@ func newAppWithAdmin(dir, origin string, preset *initialAdmin) (app *App, err er
 		return nil, fmt.Errorf("无法初始化 aissh.db，请检查数据目录权限、可用空间和备份完整性（%w）", err)
 	}
 	if !fresh {
-		var hasInspect bool
-		if err = db.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('tokens') WHERE name='inspect')").Scan(&hasInspect); err != nil {
-			return nil, err
-		}
-		if !hasInspect {
-			if _, err = db.Exec("ALTER TABLE tokens ADD COLUMN " + tokenInspectColumn); err != nil {
-				return nil, fmt.Errorf("无法升级令牌巡检模式（%w）", err)
-			}
+		if err = retireInspection(db.DB); err != nil {
+			return nil, fmt.Errorf("无法停用旧巡检授权（%w）", err)
 		}
 	}
 	if err = os.Chmod(file, 0600); err != nil {
@@ -382,7 +406,7 @@ func newAppWithAdmin(dir, origin string, preset *initialAdmin) (app *App, err er
 
 type Actor struct {
 	ID, Name, Source, IP string
-	Admin, Auto, Inspect bool
+	Admin, Auto          bool
 	Expires              int64
 	Hosts                []string
 	Session              *session
@@ -420,21 +444,17 @@ type Event struct {
 	Output  string `json:"output,omitempty"`
 	// Only the administrator can see a star. The audit event stays unchanged.
 	Favorite bool `json:"favorite,omitempty"`
-	// Derived by the CLI/MCP client from its configured origin, never stored.
-	ReviewURL  string `json:"review_url,omitempty"`
-	Inspection bool   `json:"inspection,omitempty"`
+	// Derived by the MCP bridge from its configured origin, never stored.
+	ReviewURL string `json:"review_url,omitempty"`
 	// Only the admin detail endpoint explicitly includes this value.
 	review string
 }
 
-// Inspection approvals use a reserved nonce longer than any public task
-// request ID. A user-supplied command or label cannot select this path.
-const inspectionTaskSQL = "(kind='task' AND nonce IS NOT NULL AND nonce GLOB 'inspect:*' AND length(nonce)>100)"
-const fields = "id,at,updated,kind,actor,owner,source,ip,target,label,detail,state,parent,code,msg,timeout," + inspectionTaskSQL
+const fields = "id,at,updated,kind,actor,owner,source,ip,target,label,detail,state,parent,code,msg,timeout"
 
 // A queued task can be rejected after it was starred. Apply the same rule
 // to existing references, filtered exports, and newly added favorites.
-const favoriteState = "state NOT IN ('pending','rejected') AND NOT " + inspectionTaskSQL
+const favoriteState = "state NOT IN ('pending','rejected')"
 
 // Look up only the current page's stars. Exports and token clients don't
 // need to know which commands the web administrator uses frequently.
@@ -446,7 +466,7 @@ func favoriteColumn(u Actor) string {
 }
 
 func readEvent(r interface{ Scan(...any) error }, extra ...any) (v Event, err error) {
-	dst := []any{&v.ID, &v.At, &v.Updated, &v.Kind, &v.Actor, &v.Owner, &v.Source, &v.IP, &v.Target, &v.Label, &v.Detail, &v.State, &v.Parent, &v.Code, &v.Msg, &v.Timeout, &v.Inspection}
+	dst := []any{&v.ID, &v.At, &v.Updated, &v.Kind, &v.Actor, &v.Owner, &v.Source, &v.IP, &v.Target, &v.Label, &v.Detail, &v.State, &v.Parent, &v.Code, &v.Msg, &v.Timeout}
 	err = r.Scan(append(dst, extra...)...)
 	return
 }
@@ -749,7 +769,7 @@ func (f eventFilter) query(ctx context.Context, db *sql.DB, u Actor, before int6
 		query += " AND " + favoriteState + " AND id IN (SELECT event_id FROM command_favorites)"
 	}
 	if f.kind == "commands" {
-		query += " AND kind IN ('task','command') AND NOT " + inspectionTaskSQL
+		query += " AND kind IN ('task','command')"
 	} else if f.kind == "cleanup" {
 		query += " AND " + cleanupEventSQL
 	} else if f.kind != "" {

@@ -170,20 +170,20 @@ module.exports = ({ login }) => {
     assert.equal(deletes, 2)
   })
 
-  test('grant list refresh keeps CLI focus and distinguishes revoke buttons', async (t) => {
+  test('grant list refresh keeps API focus and distinguishes revoke buttons', async (t) => {
     const p = await login(t, { direct: false })
     const rows = ['first', 'second'].map((id) => ({ id, name: 'Review', hosts: ['cloud'], expires: Date.now() + 86400000 }))
     await p.route('**/api/tokens', (r) => r.fulfill({ json: rows }))
     await p.locator('nav [data-id=tokens]').click()
-    const cli = p.getByRole('button', { name: 'CLI', exact: true })
+    const apiTab = p.getByRole('button', { name: 'API', exact: true })
     await p.locator('.grants summary').first().click()
-    await cli.focus()
+    await apiTab.focus()
     await p.keyboard.press('Enter')
     rows[0].name = 'Updated'
     await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
     await p.getByText('Updated', { exact: true }).waitFor()
-    assert.equal(await cli.evaluate((el) => el === document.activeElement), true)
-    assert.equal(await cli.getAttribute('aria-pressed'), 'true')
+    assert.equal(await apiTab.evaluate((el) => el === document.activeElement), true)
+    assert.equal(await apiTab.getAttribute('aria-pressed'), 'true')
     assert.equal(await p.locator('.grants[open]').count(), 1)
     for (const row of rows)
       assert.equal(await p.getByRole('button', { name: new RegExp('撤销.*' + row.name + '.*' + row.id) }).count(), 1)
@@ -191,7 +191,7 @@ module.exports = ({ login }) => {
 
   test('grant updates keep the same target list in view and never focus a different revoke button', async (t) => {
     const p = await login(t, { direct: false, viewport: { width: 390, height: 844 } })
-    const grant = { name: '巡检', hosts: ['cloud'], expires: Date.now() + 86400000 }
+    const grant = { name: '维护', hosts: ['cloud'], expires: Date.now() + 86400000 }
     const rows = Array.from({ length: 18 }, (_, k) => ({ ...grant, id: 'grant-' + k }))
     await p.route('**/api/tokens', (r) => r.fulfill({ json: rows }))
     const update = async (name) => {

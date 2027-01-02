@@ -14,11 +14,11 @@ func TestConcurrentTaskRetriesByToken(t *testing.T) {
 
 	// Even agents with identical names, commands and request IDs are independent.
 	commands := []string{"pwd", "date", "pwd"}
-	agents := make([]profile, len(commands))
+	agents := make([]*mcpBridge, len(commands))
 	tokens := make([]string, len(agents))
 	for i := range agents {
 		tokens[i] = s.grant("cloud", true).Token
-		agents[i] = testMCPProfile(s.handler, tokens[i])
+		agents[i] = testMCPBridge(s.handler, tokens[i])
 	}
 	specFor := func(i int) TaskSpec {
 		return TaskSpec{Target: "cloud", Command: commands[i], RequestID: "step-1"}

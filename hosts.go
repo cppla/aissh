@@ -35,7 +35,7 @@ type Host struct {
 	socket      string
 }
 
-// Keep web edit metadata out of the Host schema used by CLI and MCP.
+// Keep web edit metadata out of the Host schema used by MCP and the API.
 type hostRecord struct {
 	Host
 	Revision     string `json:"revision,omitempty"`
@@ -190,31 +190,8 @@ func (a *App) hostSnapshot(id string) (hostRecord, []byte, error) {
 	e = json.Unmarshal(plain, &h.secret)
 	return h, sec, e
 }
-func isSSHHostID(id string) bool {
-	return id != "cloud" && !workspaceID.MatchString(id)
-}
-
 func (a *App) hosts(ctx context.Context, u Actor) ([]hostRecord, error) {
 	list := []hostRecord{}
-	if u.Inspect {
-		// Inspection never needs connection details or even explicitly shared notes.
-		rows, err := a.db.QueryContext(ctx, `SELECT id,name FROM hosts
-			WHERE id IN (SELECT value FROM json_each(?)) ORDER BY name`, string(jsonBytes(u.Hosts)))
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var h hostRecord
-			if err := rows.Scan(&h.ID, &h.Name); err != nil {
-				return nil, err
-			}
-			if isSSHHostID(h.ID) {
-				list = append(list, h)
-			}
-		}
-		return list, rows.Err()
-	}
 	if a.cloud != nil && u.allows("cloud") {
 		list = append(list, hostRecord{Host: *a.cloud})
 	}

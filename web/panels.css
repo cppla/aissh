@@ -408,8 +408,6 @@ dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .token-form .checks { overscroll-behavior-y: auto; }
 .token-form #warning { margin-top: -7px; }
 .token-form #warning strong { display: block; margin-top: 4px; }
-.token-form #warning.inspect .note { color: var(--info); background: var(--info-bg); }
-.token-form #warning.inspect .note .icon, .permission.inspect .icon { color: var(--info); }
 .grant-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; }
 .checks {
   display: grid;

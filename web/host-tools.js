@@ -22,7 +22,6 @@ export function hostMenu(id, trigger) {
   menu.setAttribute('aria-label', x.name + ' 的操作')
   menu.innerHTML = btn('NotebookPen', '主机备注', 'hostnote', id) +
     btn(x.pinned ? 'PinOff' : 'Pin', x.pinned ? '取消置顶' : '置顶主机', 'pinhost', id) +
-    btn('Activity', '主机概览', 'inspect', id) +
     btn('Pencil', '编辑主机', 'edithost', id)
   $('#app').append(menu)
   function anchor(button) {
@@ -148,7 +147,7 @@ export function hostNote(id) {
        <small id="memo-tag-error" role="status"></small>
        <div id="memo-suggestions"></div>
      </div>
-     <label class="memo-share">${i('Bot', 18)}<span>允许已授权的 AI 读取<small>仅向获准在此主机提交命令的令牌共享。只读巡检令牌不可见。</small></span>
+     <label class="memo-share">${i('Bot', 18)}<span>允许已授权的 AI 读取<small>仅向已获此主机访问权限的令牌共享备注和标签。</small></span>
        <input type="checkbox" name="shareNote" ${x.shareNote ? 'checked' : ''}></label>`,
     '保存',
     async (data, form) => {

@@ -57,13 +57,13 @@ func TestConcurrentCancelRetries(t *testing.T) {
 	var v Event
 	must(t, json.Unmarshal(s.call("POST", "tasks", TaskSpec{Target: "cloud", Command: "pwd"}, g.Token, 200), &v))
 	path := fmt.Sprintf("tasks/%d/cancel", v.ID)
-	p := testMCPProfile(s.handler, g.Token)
+	p := testMCPBridge(s.handler, g.Token)
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	for range 8 {
 		wg.Go(func() {
 			<-start
-			got, err := p.task(t.Context(), v.ID, true)
+			got, err := p.cancelTask(t.Context(), v.ID)
 			if err != nil || got.State != "canceled" || got.ID != v.ID {
 				t.Errorf("concurrent cancel returned %q with %v", got.State, err)
 			}
@@ -104,11 +104,11 @@ func TestDuplicateCancelWhileStopping(t *testing.T) {
 	delete(s.running, id)
 }
 
-func TestCLICancelChecksOutcome(t *testing.T) {
-	p := cliServer(t, func(w http.ResponseWriter, _ *http.Request) {
+func TestMCPCancelChecksOutcome(t *testing.T) {
+	p := stubMCPHandler(func(w http.ResponseWriter, _ *http.Request) {
 		_ = reply(w, Event{ID: 13, Kind: "task", Target: "cloud", State: "running"})
 	})
-	if _, err := p.task(t.Context(), 13, true); err == nil || !strings.Contains(err.Error(), "aissh task 13") {
+	if _, err := p.cancelTask(t.Context(), 13); err == nil || !strings.Contains(err.Error(), `get_task({"id":13})`) {
 		t.Fatalf("incorrect cancel response should not be accepted: %v", err)
 	}
 }

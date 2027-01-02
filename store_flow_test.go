@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -407,5 +409,76 @@ func TestStoreRejectsIncompleteHistoryBeforeMigration(t *testing.T) {
 				t.Fatal("modified incomplete backup before rejecting it")
 			}
 		})
+	}
+}
+
+// A removed grant must never acquire command access, even after a failed
+// upgrade. A former inspection request is history, not an executable task.
+func TestRetireInspection(t *testing.T) {
+	password := randomID(18)
+	s := testAdminServer(t, t.TempDir(), &initialAdmin{Username: "demo", Hash: newPassword(password)})
+	login := func(s *testApp) {
+		s.cloud = &Host{ID: "cloud", Name: "CloudShell"}
+		s.call("POST", "login", object{"username": "demo", "password": password}, "", 200)
+	}
+	login(s)
+	review, automatic, retired := s.grant("cloud", false), s.grant("cloud", true), s.grant("cloud", false)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		_, err := s.db.Exec(query, args...)
+		must(t, err)
+	}
+	// A real user request may legally start with the same prefix.
+	submit := func(key string) int64 {
+		var job Event
+		must(t, json.Unmarshal(s.call("POST", "tasks", TaskSpec{Target: "cloud", Command: "true", RequestID: key}, review.Token, 200), &job))
+		return job.ID
+	}
+	ordinary, old := submit("inspect:short"), submit("generated")
+	exec("ALTER TABLE tokens ADD COLUMN inspect INTEGER NOT NULL DEFAULT 0 CHECK (inspect=0 OR (inspect=1 AND auto=0))")
+	exec("UPDATE tokens SET inspect=1 WHERE id=?", retired.ID)
+	exec("UPDATE events SET nonce=? WHERE id=?", "inspect:"+strings.Repeat("a", 120), old)
+	exec(`CREATE TRIGGER block_retirement BEFORE UPDATE OF kind ON events
+		BEGIN SELECT RAISE(ABORT,'blocked'); END`)
+	if err := retireInspection(s.db.DB); err == nil {
+		t.Fatal("partial retirement succeeded")
+	}
+	var original bool
+	must(t, s.db.QueryRow("SELECT revoked=0 AND inspect=1 FROM tokens WHERE id=?", retired.ID).Scan(&original))
+	if !original {
+		t.Fatal("failed retirement did not roll back")
+	}
+	exec("DROP TRIGGER block_retirement")
+	must(t, s.db.Close())
+	s = testAdminServer(t, s.dir, nil)
+	login(s)
+	s.call("GET", "hosts", nil, retired.Token, 401)
+	s.call("POST", "tasks", TaskSpec{Target: "cloud", Command: "true"}, retired.Token, 401)
+	req := httptest.NewRequest("POST", "http://127.0.0.1:8022/mcp", nil)
+	req.Header.Set("Authorization", "Bearer "+retired.Token)
+	w := httptest.NewRecorder()
+	s.handler.ServeHTTP(w, req)
+	if w.Code != 401 {
+		t.Fatalf("retired grant at /mcp: %d", w.Code)
+	}
+	for token, mode := range map[string]string{review.Token: "manual", automatic.Token: "automatic"} {
+		var status agentStatus
+		must(t, json.Unmarshal(s.call("GET", "doctor", nil, token, 200), &status))
+		if status.Approval != mode {
+			t.Fatal("unrelated grant changed")
+		}
+	}
+	var safe bool
+	must(t, s.db.QueryRow(`SELECT kind='inspect' AND state='rejected' AND secret IS NULL
+		FROM events WHERE id=?`, old).Scan(&safe))
+	if !safe {
+		t.Fatal("retired request not archived safely")
+	}
+	s.call("POST", fmt.Sprintf("tasks/%d/approve", old), object{}, "", 404)
+	s.call("POST", fmt.Sprintf("tasks/%d/reject", ordinary), object{}, "", 200)
+	s.call("POST", "tokens", object{"name": "old", "hosts": []string{"cloud"}, "days": 1, "inspect": true}, "", 400)
+	s.call("POST", "inspect", object{}, review.Token, 405)
+	if _, err := s.db.Exec("SELECT inspect FROM tokens"); err == nil {
+		t.Fatal("obsolete permission still present")
 	}
 }

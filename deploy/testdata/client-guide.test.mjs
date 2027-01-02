@@ -8,11 +8,11 @@ import { existsSync, readFileSync } from 'node:fs'
 const file = new URL('../../web/client-guide.js', import.meta.url)
 const { clientGuide } = await import('data:text/javascript;base64,' + readFileSync(file).toString('base64'))
 const site = 'https://ssh.example.com:8444'
-const downloads = 'https://github.com/cppla/aissh/releases/latest'
-const retiredMCP = /本地\s*MCP|\bstdio\b|aissh-local|AISSH_PROFILE|\.config\/aissh\/(codex|claude)\.json|\baissh["']?\s+mcp\b/
+const retiredAccess = /巡检|get_host_info|\/api\/inspect|\bCLI\b|本地\s*MCP|\bstdio\b|aissh-local|AISSH_PROFILE|\.config\/aissh\/(codex|claude)\.json|\baissh["']?\s+mcp\b/
 
 test('unsupported modes do not generate connection instructions', () => {
   assert.throws(() => clientGuide(site, 'unsupported'), RangeError)
+  assert.throws(() => clientGuide(site, 'cli'), RangeError)
 })
 
 test('the default is remote Codex, with a public endpoint and no local installation', () => {
@@ -36,26 +36,22 @@ test('a manual connection needs only a compatible client and a dedicated Bearer 
 })
 
 test('all guides expose separate copy actions and stop at missing authorization or confirmation', () => {
-  for (const mode of ['remote', 'cli', 'api']) {
+  for (const mode of ['remote', 'api']) {
     for (const tool of mode === 'remote' ? ['codex', 'claude', 'manual'] : ['codex', 'claude']) {
       const g = clientGuide(site + '/?ignored=private#tasks/1', mode, tool)
       assert.doesNotMatch(JSON.stringify(g), /private|#tasks\/1/)
       assert.match(g.prompt, /未授权/)
       assert.match(g.prompt, /确认目标 ID/)
-      assert.match(g.prompt, /只读巡检/)
-      assert.match(g.prompt, mode === 'cli' ? /"\$HOME\/\.local\/bin\/aissh" inspect ID1 ID2/ : mode === 'api' ? /POST \/api\/inspect/ : /get_host_info/)
-      assert.match(g.prompt, /不要改用命令/)
-      assert.match(g.prompt, /host_key_mismatch/)
+      assert.match(g.prompt, /待审批.*不重复提交/)
       assert.doesNotMatch(g.prompt, /read -rs|aissh" login/)
-      assert.doesNotMatch(g.prompt, retiredMCP)
-      assert.equal(g.prompt.includes(downloads), mode === 'cli')
-      if (mode !== 'cli') assert.doesNotMatch(JSON.stringify(g), /go install|\.local\/bin|releases\/latest/)
+      assert.doesNotMatch(g.prompt, retiredAccess)
+      assert.doesNotMatch(JSON.stringify(g), /go install|\.local\/bin|releases\/latest/)
       const register = mode === 'remote' && tool !== 'manual' ? [g.steps[0].command] : []
       assert.deepEqual(g.steps.map(s => s.command).filter(cmd => cmd?.includes('mcp add')), register)
       assert.deepEqual(g.prompt.split('\n').filter(line => line.includes('mcp add')), register)
       for (const s of g.steps) {
         assert.ok(s.title && s.hint)
-        assert.doesNotMatch([s.title, s.hint, s.command].join('\n'), retiredMCP)
+        assert.doesNotMatch([s.title, s.hint, s.command].join('\n'), retiredAccess)
         if (s.command) {
           assert.ok(s.label)
           assert.doesNotMatch(s.command, /[\r\n]/)
@@ -65,16 +61,11 @@ test('all guides expose separate copy actions and stop at missing authorization 
   }
 })
 
-test('CLI installs the binary, logs in and verifies with doctor', () => {
-  const { steps, prompt } = clientGuide(site, 'cli')
-  assert.ok(steps[0].command.includes('install -m 755 ./aissh "$HOME/.local/bin/aissh"'))
-  const check = steps[0].check
-  assert.equal(check.command, '"$HOME/.local/bin/aissh" inspect -h')
-  assert.match(check.hint, /未知命令.*升级到 v2\.1\.0.*保留只读权限.*远程 MCP 或 API/)
-  assert.ok(prompt.includes(check.command) && prompt.indexOf(check.command) < prompt.indexOf(' doctor'))
-  assert.match(prompt, /未知命令.*升级到 v2\.1\.0.*不要扩大权限/)
-  assert.equal(steps[1].command, `"$HOME/.local/bin/aissh" login '${site}'`)
-  assert.equal(steps[2].command, '"$HOME/.local/bin/aissh" doctor')
+test('the API guide verifies the token before any task submission', () => {
+  const { steps, prompt } = clientGuide(site, 'api')
+  assert.match(steps[1].command, /curl -q -fsS -H @- .*\/api\/doctor/)
+  assert.match(steps[2].hint, /manual.*逐条审批.*automatic.*自动执行/)
+  assert.match(prompt, /GET .*\/api\/doctor.*GET \/api\/hosts.*POST \/api\/tasks/)
 })
 
 for (const sh of ['/bin/bash', '/bin/zsh']) {

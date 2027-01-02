@@ -40,11 +40,6 @@
 .guide-address span { flex: none; }
 .guide-address code, .guide-command code { color: var(--ink); min-width: 0; user-select: all; }
 .guide-address .ib { margin-left: auto; margin-right: 6px; }
-.guide-links { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 16px; padding: 6px 0 8px; }
-.guide-links a { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; }
-.guide-links .btn { height: auto; max-width: 100%; padding: 5px 11px; white-space: normal; text-decoration: none; }
-.guide-links a:not(.btn) { color: var(--accent); text-underline-offset: 3px; border-radius: 4px; }
-.guide-links a:focus-visible { outline: 2px solid var(--bright); outline-offset: 2px; }
 .guide-content ol { list-style: none; counter-reset: step; padding: 0; margin: 14px 0 0; }
 .guide-content li { position: relative; padding-left: 32px; counter-increment: step; overflow-wrap: anywhere; }
 .guide-content li::before {
@@ -63,10 +58,6 @@
 }
 .guide-command code { line-height: 1.65; overflow-wrap: anywhere; }
 .guide-command code span { display: inline-block; vertical-align: top; max-width: 100%; }
-.guide-check { margin-top: 7px; color: var(--muted); }
-.guide-check summary { color: var(--accent); padding: 6px 0; width: fit-content; height: auto; min-height: 34px; border-radius: 4px; }
-.guide-check summary:focus-visible { outline: 2px solid var(--bright); outline-offset: 2px; }
-.guide-check p { margin: 0 0 6px; line-height: 1.6; }
 .connection-guide .guide-privacy {
   color: var(--muted); margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line);
   font-size: 12px; gap: 7px;
@@ -82,7 +73,7 @@
 @container (max-width: 550px) {
   .connection-guide .guide-choices { flex-direction: column; align-items: stretch; border-bottom: 0; gap: 12px; }
   .guide-choices .clients {
-    display: grid; grid-template-columns: minmax(max-content, 1.25fr) 1fr 1fr; gap: 0;
+    display: grid; grid-template-columns: minmax(max-content, 1fr) 1fr; gap: 0;
     border-bottom: 1px solid var(--line);
   }
   .guide-choices .clients button { height: 44px; font-size: 13px; }
@@ -112,9 +103,6 @@
   .guide-content li:has(.guide-command) strong { padding-right: 38px; }
   .connection-guide .guide-command { margin-left: -28px; padding: 9px; }
   .guide-command .ib { position: absolute; right: 0; top: 0; }
-  .guide-check { margin-left: -28px; }
-  .guide-check .guide-command { margin-left: 0; padding: 5px 5px 5px 9px; }
-  .guide-check .guide-command .ib { position: static; }
   .connection-guide .guide-privacy { align-items: start; }
   .guide-privacy .icon { margin-top: 2px; }
 }
@@ -122,6 +110,5 @@
   .guide-tools button { font-size: 12px; padding-inline: 3px; }
   .connection-guide .guide-head { display: grid; grid-template-columns: 1fr auto; gap: 1px 4px; }
   .guide-head .guide-summary { grid-column: 1; padding-left: 28px; }
-  .guide-head .guide-summary:empty { display: none; }
   .guide-head .guide-ai { grid-area: 1 / 2 / span 2; }
 }

@@ -49,7 +49,7 @@ func (a *App) sameCommand(v Event, cmd string) (bool, error) {
 	return bytes.Equal(original, sum[:]), err
 }
 
-// Reject invalid commands before the CLI or MCP adapter attempts an HTTP
+// Reject invalid commands before the MCP adapter makes an API
 // submission. In particular JSON must not silently change invalid UTF-8.
 func (in *TaskSpec) validate() error {
 	if strings.TrimSpace(in.Target) == "" || !utf8.ValidString(in.Target) {
@@ -83,9 +83,6 @@ func (a *App) submit(w http.ResponseWriter, r *http.Request, u Actor) error {
 		grant, e := a.tokenActor(r.Context(), "id", u.ID)
 		if e != nil {
 			return e
-		}
-		if grant.Inspect {
-			return fail(403, "只读巡检令牌不能提交命令")
 		}
 		u.Hosts = grant.Hosts
 	}
@@ -225,7 +222,7 @@ func (a *App) waitForTask(w http.ResponseWriter, r *http.Request, v Event, worke
 	if errors.Is(err, context.DeadlineExceeded) {
 		return receipt()
 	}
-	if err != nil || u.Inspect || !u.allows(v.Target) {
+	if err != nil || !u.allows(v.Target) {
 		return fail(403, fmt.Sprintf("任务 #%d 已提交，当前无法读取结果，请在工作台核对", v.ID))
 	}
 	latest, err := a.getEvent(ctx, u, v.ID, true)
@@ -425,11 +422,7 @@ func (a *App) startLocked(v Event) {
 			a.finish(v.ID, "canceled", "已取消排队", nil, nil)
 			return
 		}
-		if v.Inspection {
-			a.runApprovedInspection(ctx, v)
-		} else {
-			a.run(ctx, v)
-		}
+		a.run(ctx, v)
 	}()
 }
 
@@ -443,7 +436,7 @@ func (a *App) checkTaskGrant(ctx context.Context, u Actor, target string) error 
 	}
 	grant, err := a.tokenActor(ctx, "id", u.ID)
 	var ae apiError
-	if (errors.As(err, &ae) && ae.status == http.StatusUnauthorized) || (err == nil && (grant.Inspect || !grant.allows(target))) {
+	if (errors.As(err, &ae) && ae.status == http.StatusUnauthorized) || (err == nil && !grant.allows(target)) {
 		return errTaskGrant
 	}
 	return err

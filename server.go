@@ -87,9 +87,6 @@ func (a *App) wrap(admin bool, fn endpoint) http.HandlerFunc {
 		if e == nil && admin && !u.Admin {
 			e = fail(403, "仅允许管理员网页登录")
 		}
-		if e == nil && u.Inspect && r.Pattern != "GET /api/hosts" && r.Pattern != "POST /api/inspect" {
-			e = fail(403, "只读巡检令牌仅可列出 SSH 主机和查询主机概览")
-		}
 		if e == nil {
 			e = fn(w, r, u)
 		}
@@ -131,13 +128,6 @@ func (a *App) router() http.Handler {
 		if e != nil {
 			return e
 		}
-		if u.Inspect {
-			names := make([]object, len(h))
-			for i, host := range h {
-				names[i] = object{"id": host.ID, "name": host.Name}
-			}
-			return reply(w, names)
-		}
 		return reply(w, h)
 	})
 	admin("POST /api/hosts", a.saveHost)
@@ -152,7 +142,6 @@ func (a *App) router() http.Handler {
 	admin("GET /api/terminal/{id}", a.terminal)
 	admin("POST /api/batches", a.submitBatch)
 	admin("GET /api/batches/{request}", a.batchStatus)
-	authenticated("POST /api/inspect", a.inspectHosts)
 	authenticated("POST /api/tasks", a.submit)
 	authenticated("POST /api/tasks/{id}/{action}", a.taskAction)
 	list := func(w http.ResponseWriter, r *http.Request, u Actor) error {
@@ -508,6 +497,20 @@ func serve(dir string) error {
 	a.jobs.Wait()
 	return e
 }
+
+func usage() {
+	fmt.Print(`AiSSH · 自托管 SSH 工作台
+
+  aissh serve             启动 Web 服务、远程 MCP 与 HTTP API
+  aissh setup-code        查看一次性初始化码
+  aissh version           查看服务版本
+  aissh standalone        启动 HTTPS 与 CloudShell（镜像默认入口）
+  aissh manager           启动工作空间管理服务（容器专用）
+  aissh manager-health    检查工作空间管理服务（容器专用）
+  aissh cloud             启动 CloudShell 环境（容器专用）
+`)
+}
+
 func main() {
 	var e error
 	dir := env("AISSH_DATA", "data")
@@ -517,6 +520,14 @@ func main() {
 		return
 	}
 	switch args[0] {
+	case "help", "-h", "--help":
+		usage()
+	case "version", "--version":
+		if len(args) != 1 {
+			e = errors.New("用法: aissh version")
+			break
+		}
+		fmt.Println("AiSSH", appVersion)
 	case "cloud":
 		// Replace the launcher so sshd receives container stop signals directly.
 		if len(args) != 1 || os.Geteuid() != 0 {
@@ -561,7 +572,7 @@ func main() {
 			}
 		}
 	default:
-		e = command(args)
+		e = errors.New("未知命令，请使用 aissh help 查看服务管理命令")
 	}
 	if e != nil {
 		fmt.Fprintln(os.Stderr, e)

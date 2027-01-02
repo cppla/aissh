@@ -24,12 +24,19 @@ func readHistorySettings(t *testing.T, s *testApp) historySchedule {
 	return v
 }
 
+func seedRetentionHost(t *testing.T, s *testApp) {
+	t.Helper()
+	h := Host{ID: "node-a", Name: "Alpha", Address: "example.invalid", User: "ops", Port: 22, Auth: "key", Fingerprint: "demo"}
+	_, err := s.db.Exec("INSERT INTO hosts(id,name,public,secret) VALUES(?,?,?,?)", h.ID, h.Name, jsonBytes(h), s.seal("host:"+h.ID, jsonBytes(credential{})))
+	must(t, err)
+}
+
 func TestHistorySettingsAdminOnly(t *testing.T) {
 	s := testServer(t)
 	s.call("GET", historyURL, nil, "", 401)
 	s.call("PUT", historyURL, object{}, "", 401)
 	s.setup()
-	inspectionTokenInventory(t, s)
+	seedRetentionHost(t, s)
 	original := readHistorySettings(t, s)
 	if original.Period != "5y" || original.Revision == "" {
 		t.Fatal("invalid initial policy")
@@ -39,9 +46,9 @@ func TestHistorySettingsAdminOnly(t *testing.T) {
 		t.Fatal("missing cutoff")
 	}
 	change := object{"period": short.Value, "revision": original.Revision, "confirm_before": short.Before}
-	for _, mode := range []string{"manual", "auto", "inspect"} {
+	for _, mode := range []string{"manual", "auto"} {
 		var g grant
-		must(t, json.Unmarshal(s.call("POST", "tokens", object{"name": mode, "days": 1, "hosts": []string{"node-a"}, "auto": mode == "auto", "inspect": mode == "inspect"}, "", 200), &g))
+		must(t, json.Unmarshal(s.call("POST", "tokens", object{"name": mode, "days": 1, "hosts": []string{"node-a"}, "auto": mode == "auto"}, "", 200), &g))
 		s.call("GET", historyURL, nil, g.Token, 403)
 		s.call("PUT", historyURL, change, g.Token, 403)
 		// A token must not borrow an administrator's ambient cookie.
@@ -154,10 +161,10 @@ func seedHistory(t *testing.T, s *testApp, kind, state string, at, updated int64
 func TestHistoryPrunesCompletedRecordsAndArchives(t *testing.T) {
 	s := testServer(t)
 	s.setup()
-	inspectionTokenInventory(t, s)
+	seedRetentionHost(t, s)
 	s.call("PUT", "hosts/node-a/pin", object{"pinned": true}, "", 200)
 	var g grant
-	must(t, json.Unmarshal(s.call("POST", "tokens", object{"name": "preserve", "days": 1, "hosts": []string{"node-a"}, "inspect": true}, "", 200), &g))
+	must(t, json.Unmarshal(s.call("POST", "tokens", object{"name": "preserve", "days": 1, "hosts": []string{"node-a"}}, "", 200), &g))
 	dir := t.TempDir()
 	now := time.Date(2026, 3, 4, 9, 0, 0, 0, time.Local)
 	cutoff := time.Date(2021, 3, 4, 0, 0, 0, 0, now.Location()).UnixMilli()

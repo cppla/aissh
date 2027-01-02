@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -22,9 +21,8 @@ func checkFilters(values ...string) error {
 	return nil
 }
 
-// The inventory contains at most 200 authorized targets. Filter it before
-// MCP pagination, including when connected to an older server.
-func (p profile) findHosts(ctx context.Context, in hostQuery) ([]Host, error) {
+// Filter at most 200 authorized targets before MCP pagination.
+func (p *mcpBridge) findHosts(ctx context.Context, in hostQuery) ([]Host, error) {
 	if err := checkFilters(in.Query, in.Group); err != nil {
 		return nil, err
 	}
@@ -69,29 +67,6 @@ func (p profile) findHosts(ctx context.Context, in hostQuery) ([]Host, error) {
 	return matches, nil
 }
 
-var errTargetNotFound = errors.New("目标不存在或未获授权")
-
-// Never turn a partial search match into a command target.
-func (p profile) resolveTarget(ctx context.Context, target string) (string, error) {
-	hosts, err := p.hosts(ctx)
-	if err != nil {
-		return "", err
-	}
-	id := ""
-	for _, h := range hosts {
-		if h.ID == target || h.Name == target {
-			if id != "" && id != h.ID {
-				return "", errors.New("目标不唯一，请使用 ID")
-			}
-			id = h.ID
-		}
-	}
-	if id == "" {
-		return "", errTargetNotFound
-	}
-	return id, nil
-}
-
 var taskStates = map[string]string{
 	"pending": "待审批", "queued": "排队中", "running": "运行中", "canceling": "取消中",
 	"canceled": "已取消", "rejected": "已拒绝", "interrupted": "已中断",
@@ -106,35 +81,14 @@ func (in taskQuery) matches(v Event) bool {
 	return (in.Target == "" || v.Target == in.Target) && (in.State == "" || v.State == in.State)
 }
 
-// Old servers treat "#42" as literal search text. Use the scoped task
-// endpoint, request a bounded page where supported, and return metadata only.
-func (p profile) exactTask(ctx context.Context, in taskQuery, id int64) ([]Event, error) {
-	if in.Before > 0 && id >= in.Before {
-		return []Event{}, nil
-	}
-	v, err := p.requestTask(ctx, id, "?offset=0", nil)
-	if err != nil {
-		var api apiError
-		if errors.As(err, &api) && api.status == http.StatusNotFound {
-			return []Event{}, nil
-		}
-		return nil, err
-	}
-	if !in.matches(v.Event) {
-		return []Event{}, nil
-	}
-	v.Output = ""
-	return []Event{v.Event}, nil
-}
-
-func (p profile) tasks(ctx context.Context, in taskQuery) ([]Event, error) {
+func (p *mcpBridge) tasks(ctx context.Context, in taskQuery) ([]Event, error) {
 	if in.Before < 0 {
 		return nil, errors.New("无效的分页位置")
 	}
 	if err := checkFilters(in.Query, in.Target, in.State); err != nil {
 		return nil, err
 	}
-	// Send filters to SQLite before its 50-row limit, not to the returned page.
+	// SQLite applies every filter, including an exact #ID, before its 50-row limit.
 	q := url.Values{}
 	if in.Before > 0 {
 		q.Set("before", strconv.FormatInt(in.Before, 10))
@@ -153,24 +107,9 @@ func (p profile) tasks(ctx context.Context, in taskQuery) ([]Event, error) {
 		q.Set("state", in.State)
 	}
 	if in.Target != "" {
-		if p.bridge == nil {
-			// Legacy host deletion can retain authorized history. If there is
-			// no live match, let the scoped task API match the exact ID only.
-			id, err := p.resolveTarget(ctx, in.Target)
-			if err == nil {
-				in.Target = id
-			} else if !errors.Is(err, errTargetNotFound) {
-				return nil, err
-			}
-		}
 		q.Set("target", in.Target)
 	}
 	if text := strings.TrimSpace(in.Query); text != "" {
-		if number, ok := strings.CutPrefix(text, "#"); ok {
-			if id, err := strconv.ParseInt(number, 10, 64); err == nil && id > 0 {
-				return p.exactTask(ctx, in, id)
-			}
-		}
 		q.Set("q", text)
 	}
 	path := "tasks"
@@ -186,7 +125,7 @@ func (p profile) tasks(ctx context.Context, in taskQuery) ([]Event, error) {
 			return nil, errors.New("AiSSH 返回的任务列表不完整或顺序错误")
 		}
 		if !in.matches(v) {
-			return nil, errors.New("服务端返回了不符合筛选条件的任务，请使用 aissh doctor 检查版本")
+			return nil, errors.New("服务端返回了不符合筛选条件的任务，请核对任务编号和筛选条件")
 		}
 		p.reviewLink(&list[i])
 		in.Before = v.ID

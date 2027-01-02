@@ -14,10 +14,10 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func testMCPProfile(api http.Handler, token string) profile {
+func testMCPBridge(api http.Handler, token string) *mcpBridge {
 	r := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", nil)
 	r.Header.Set("Authorization", "Bearer "+token)
-	return remoteMCPProfile(api, r, "http://localhost")
+	return newMCPBridge(api, r, "http://localhost")
 }
 
 func bridgeSession(t *testing.T, server *mcp.Server) *mcp.ClientSession {
@@ -52,12 +52,12 @@ func TestMCPBridgeTools(t *testing.T) {
 	})
 	// Reusing the outer request in this fixture must not change the first server.
 	t.Setenv("AISSH_TRUST_PROXY", "0")
-	first := remoteMCPProfile(api, outer, origin).mcpServer()
+	first := newMCPBridge(api, outer, origin).mcpServer()
 	t.Setenv("AISSH_TRUST_PROXY", "1")
 	outer.Header.Set("X-Real-IP", "2001:db8::11")
 	outer.Header.Set("Authorization", "Bearer "+b.Token)
 	outer.RemoteAddr = "192.0.2.11:1234"
-	second := remoteMCPProfile(api, outer, origin).mcpServer()
+	second := newMCPBridge(api, outer, origin).mcpServer()
 	outer.Header.Del("Authorization")
 	c, d := bridgeSession(t, first), bridgeSession(t, second)
 	tools, err := c.ListTools(t.Context(), nil)
@@ -127,14 +127,14 @@ func TestMCPBridgeContextAndRoutes(t *testing.T) {
 		}
 		cancel()
 	})}
-	p := profile{URL: "http://127.0.0.1:0", bridge: b}
-	if err := p.request(ctx, "doctor", nil, &object{}); err == nil || calls != 0 {
+	b.origin = "http://127.0.0.1:0"
+	if err := b.request(ctx, "doctor", nil, &object{}); err == nil || calls != 0 {
 		t.Fatal("unexpected API route")
 	}
-	if _, err := p.hosts(ctx); !errors.Is(err, context.Canceled) || calls != 1 {
+	if _, err := b.hosts(ctx); !errors.Is(err, context.Canceled) || calls != 1 {
 		t.Fatal("missing in-flight cancellation")
 	}
-	if _, err := p.hosts(ctx); !errors.Is(err, context.Canceled) || calls != 1 {
+	if _, err := b.hosts(ctx); !errors.Is(err, context.Canceled) || calls != 1 {
 		t.Fatal("canceled request reached handler")
 	}
 }
@@ -154,7 +154,7 @@ func TestMCPBridgeDisconnect(t *testing.T) {
 			t.Error("HTTP disconnect did not stop the API request")
 		}
 	})
-	client := bridgeSession(t, remoteMCPProfile(api, req, "http://localhost").mcpServer())
+	client := bridgeSession(t, newMCPBridge(api, req, "http://localhost").mcpServer())
 	for range 2 {
 		res, err := client.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_hosts", Arguments: object{}})
 		must(t, err)

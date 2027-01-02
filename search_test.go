@@ -21,7 +21,7 @@ func TestAgentHostSearchBeforePaging(t *testing.T) {
 		hosts = append(hosts, Host{ID: fmt.Sprintf("host-%03d", i), Name: fmt.Sprintf("新加坡-Web-%03d", i),
 			User: "Deployer", Group: group, Address: fmt.Sprintf("node-%03d.example", i), Fingerprint: "SHA256:" + strings.Repeat("x", 43)})
 	}
-	p := cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+	p := stubMCPHandler(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.URL.Path != "/api/hosts" {
 			t.Error("inventory search must not dispatch commands")
 		}
@@ -60,9 +60,6 @@ func TestAgentHostSearchBeforePaging(t *testing.T) {
 			t.Errorf("search %q returned %d hosts, want %d", q, len(list), count)
 		}
 	}
-	if _, err := p.resolveTarget(t.Context(), "新加坡-Web"); err == nil {
-		t.Fatal("partial search must not be used as an exact target")
-	}
 }
 
 func TestAgentSharedTagSearch(t *testing.T) {
@@ -72,7 +69,7 @@ func TestAgentSharedTagSearch(t *testing.T) {
 		{ID: "c", Name: "staging", Group: "#生产", Memo: &hostMemo{Note: "#生产", Tags: []string{"Test"}}},
 		{ID: "d", Name: "api", Group: "East", Memo: &hostMemo{Tags: []string{"生产"}}},
 	}
-	p := cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+	p := stubMCPHandler(func(w http.ResponseWriter, r *http.Request) {
 		_ = reply(w, hosts)
 	})
 	for _, q := range []hostQuery{{Query: "#生产", Group: "west"}, {Query: " #pOsT "}} {
@@ -88,9 +85,6 @@ func TestAgentSharedTagSearch(t *testing.T) {
 	if len(page.Hosts) != 1 || page.Hosts[0].ID != "d" || page.NextOffset != 0 {
 		t.Error("MCP must filter tags before applying the offset")
 	}
-	if _, err := p.resolveTarget(t.Context(), "#生产"); err == nil {
-		t.Error("a tag must not resolve to an execution target")
-	}
 }
 
 func TestSearchDisplayedSSHAddress(t *testing.T) {
@@ -99,7 +93,7 @@ func TestSearchDisplayedSSHAddress(t *testing.T) {
 		{ID: "ops", Name: "运维", Address: "app.example", User: "root", Port: 22},
 		{ID: "dns", Name: "解析", Address: "2001:db8::10", User: "deploy", Port: 2022},
 	}
-	p := cliServer(t, func(w http.ResponseWriter, r *http.Request) {
+	p := stubMCPHandler(func(w http.ResponseWriter, r *http.Request) {
 		_ = reply(w, hosts)
 	})
 	for q, id := range map[string]string{
@@ -118,9 +112,6 @@ func TestSearchDisplayedSSHAddress(t *testing.T) {
 	must(t, err)
 	if len(hits) != 0 {
 		t.Error("a plain numeric search should not include ports")
-	}
-	if _, err := p.resolveTarget(t.Context(), "root@app.example:22"); err == nil {
-		t.Error("an address is not a target ID or name")
 	}
 }
 
@@ -160,7 +151,7 @@ func TestAgentTaskSearchBeforePaging(t *testing.T) {
 		}
 		s.handler.ServeHTTP(w, r)
 	})
-	p := testMCPProfile(api, g.Token)
+	p := testMCPBridge(api, g.Token)
 	in := taskQuery{State: "failed", Target: a.ID, Query: "build + 7 & #5"}
 	page, err := p.mcpTasks(t.Context(), in)
 	must(t, err)
@@ -180,12 +171,10 @@ func TestAgentTaskSearchBeforePaging(t *testing.T) {
 	if list == nil || len(list) != 0 {
 		t.Fatal("before must exclude the specified ID")
 	}
-	cli := cliServer(t, api)
-	cli.Token = g.Token
-	list, err = cli.tasks(t.Context(), taskQuery{Target: a.Name, State: "FAILED"})
+	list, err = p.tasks(t.Context(), taskQuery{Target: a.Name, State: "FAILED"})
 	must(t, err)
-	if len(list) != 1 || list[0].ID != id {
-		t.Fatal("CLI failed to resolve workspace name")
+	if len(list) != 0 {
+		t.Fatal("a workspace name must never be resolved to a target ID")
 	}
 	var count int
 	in = taskQuery{Target: b.ID, State: "failed"}
@@ -217,16 +206,20 @@ func TestAgentFilterValidation(t *testing.T) {
 		calls.Add(1)
 		_ = reply(w, []Event{{ID: 1, Kind: "task", Target: "other", State: "success"}})
 	})
-	cliServer(t, api)
-	for _, args := range [][]string{{"tasks", "-state", "error"}, {"hosts", "-group", "  "}, {"tasks", "-q", strings.Repeat("大", 257)}, {"hosts", "-q", string([]byte{0xff})}, {"doctor", "extra"}, {"version", "extra"}} {
-		if err := command(args); err == nil {
-			t.Errorf("expected rejection for %s", args[0])
+	p := testMCPBridge(api, "ais_test")
+	for _, q := range []taskQuery{{State: "error"}, {Before: -1}, {Query: strings.Repeat("大", 257)}} {
+		if _, err := p.mcpTasks(t.Context(), q); err == nil {
+			t.Error("missing task query validation")
+		}
+	}
+	for _, q := range []hostQuery{{Group: "  "}, {Offset: -1}, {Query: string([]byte{0xff})}} {
+		if _, err := p.mcpHosts(t.Context(), q); err == nil {
+			t.Error("missing host query validation")
 		}
 	}
 	if calls.Load() != 0 {
 		t.Fatal("invalid search performed an HTTP request")
 	}
-	p := testMCPProfile(api, "ais_test")
 	for _, in := range []taskQuery{{State: "pending"}, {Target: "cloud"}} {
 		if _, err := p.mcpTasks(t.Context(), in); err == nil {
 			t.Fatal("ignored filter was reported as a correct result")
@@ -234,27 +227,32 @@ func TestAgentFilterValidation(t *testing.T) {
 	}
 }
 
-// Early servers interpreted "#123" as literal text in a command. They can
-// still return a single authorized task by ID.
 func TestExactTaskSearch(t *testing.T) {
-	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/tasks":
-			_ = reply(w, []Event{{ID: 56, Kind: "task", Target: "cloud", State: "success", Detail: "echo '#42'"}})
-		case "/api/tasks/42":
-			_ = reply(w, Event{ID: 42, Kind: "task", Target: "cloud", State: "success", Output: "not part of a list"})
-		default:
-			writeError(w, fail(404, "找不到任务"))
-		}
-	})
-	p := testMCPProfile(api, "ais_test")
-	result, err := p.mcpTasks(t.Context(), taskQuery{Query: "#42"})
+	s := testServer(t)
+	s.setup()
+	s.cloud = &Host{ID: "cloud", Name: "CloudShell"}
+	g := s.grant("cloud", false)
+	owner := Actor{ID: g.ID}
+	id, err := s.event(owner, "task", *s.cloud, "printf data", "running", 0)
 	must(t, err)
-	if len(result.Tasks) != 1 || result.Tasks[0].ID != 42 || result.Tasks[0].Output != "" {
+	must(t, s.finish(id, "success", "", nil, []byte("not part of a list")))
+	query := fmt.Sprintf("#%d", id)
+	_, err = s.event(owner, "task", *s.cloud, "echo "+query, "success", 0)
+	must(t, err)
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/tasks" || r.URL.Query().Get("q") == "" {
+			t.Error("exact search must use the scoped metadata list")
+		}
+		s.handler.ServeHTTP(w, r)
+	})
+	p := testMCPBridge(api, g.Token)
+	result, err := p.mcpTasks(t.Context(), taskQuery{Query: query})
+	must(t, err)
+	if len(result.Tasks) != 1 || result.Tasks[0].ID != id || result.Tasks[0].Output != "" {
 		t.Fatal("exact lookup included the wrong task or its output")
 	}
 	for _, in := range []taskQuery{
-		{Query: "#43"}, {Query: "#42", Before: 42}, {Query: "#42", Target: "other"}, {Query: "#42", State: "failed"},
+		{Query: "#999999"}, {Query: query, Before: id}, {Query: query, Target: "other"}, {Query: query, State: "failed"},
 	} {
 		result, err := p.mcpTasks(t.Context(), in)
 		must(t, err)
@@ -275,7 +273,7 @@ func TestHistorySearchWithinFields(t *testing.T) {
 	must(t, err)
 	second, err := s.event(actor, "task", h, "id root 100%_done Straße ẞ İST K 测试", "success", 0)
 	must(t, err)
-	p := testMCPProfile(s.handler, g.Token)
+	p := testMCPBridge(s.handler, g.Token)
 	both := []int64{second, first}
 	for _, tc := range []struct {
 		q    string
@@ -319,7 +317,7 @@ func TestHistorySearchWithinFields(t *testing.T) {
 	}
 }
 
-func TestCLIRetainedTaskHistory(t *testing.T) {
+func TestMCPRetainedTaskHistory(t *testing.T) {
 	s := testServer(t)
 	s.setup()
 	h := Host{ID: "oldTargetA", Name: "former"}
@@ -328,8 +326,7 @@ func TestCLIRetainedTaskHistory(t *testing.T) {
 	g := s.grant(h.ID, false)
 	id, err := s.event(Actor{ID: g.ID}, "task", h, "hostname", "failed", 0)
 	must(t, err)
-	p := cliServer(t, s.handler.ServeHTTP)
-	p.Token = g.Token
+	p := testMCPBridge(s.handler, g.Token)
 	// Earlier clients removed the host but retained access to task history.
 	s.call("DELETE", "hosts/"+h.ID, nil, "", 200)
 	for _, q := range []string{"hostname", fmt.Sprintf("#%d", id)} {
@@ -338,8 +335,5 @@ func TestCLIRetainedTaskHistory(t *testing.T) {
 		if len(rows) != 1 || rows[0].ID != id {
 			t.Fatal("missing retained task")
 		}
-	}
-	if _, err := p.resolveTarget(t.Context(), h.ID); err == nil {
-		t.Fatal("a removed host is not an execution target")
 	}
 }

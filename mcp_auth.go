@@ -1,20 +1,10 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"net/http"
 	"strings"
 )
-
-// Limit tool discovery for this request only. The API independently checks
-// the live grant on every tool call, including calls served from cache.
-type inspectionModeKey struct{}
-
-func mcpInspectOnly(r *http.Request) bool {
-	only, _ := r.Context().Value(inspectionModeKey{}).(bool)
-	return only
-}
 
 // authorizeMCP runs on every request, including discovery. A Web login is
 // never a substitute for the grant that will be used to dispatch MCP tools.
@@ -46,8 +36,7 @@ func (a *App) authorizeMCP(w http.ResponseWriter, r *http.Request, expected stri
 	if scheme != "Bearer" || value != token {
 		r.Header.Set("Authorization", "Bearer "+token)
 	}
-	actor, err := a.bearerActor(r)
-	if err != nil {
+	if _, err := a.bearerActor(r); err != nil {
 		var ae apiError
 		if errors.As(err, &ae) && ae.status == http.StatusUnauthorized {
 			w.Header().Set("WWW-Authenticate", challenge+`, error="invalid_token"`)
@@ -57,6 +46,5 @@ func (a *App) authorizeMCP(w http.ResponseWriter, r *http.Request, expected stri
 		}
 		return false
 	}
-	*r = *r.WithContext(context.WithValue(r.Context(), inspectionModeKey{}, actor.Inspect))
 	return true
 }

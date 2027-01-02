@@ -49,8 +49,6 @@ type auditLine struct {
 	State    string `json:"state"`
 	Parent   int64  `json:"parent,omitempty"`
 	Exit     *int   `json:"exit_code,omitempty"`
-
-	Inspection bool `json:"inspection,omitempty"`
 }
 
 func openLog(path string) (*os.File, error) {
@@ -125,7 +123,7 @@ func (a *App) auditBatch() ([]auditLine, error) {
 	// Keep missing sources visible. Skipping one would allow the range
 	// acknowledgement in flushAudit to delete it without writing a line.
 	rows, err := a.db.history.Query(`SELECT p.seq,p.ts,p.event_id,e.kind,e.actor,e.owner,e.source,e.ip,
- e.target,e.label,e.detail,p.state,e.parent,p.code,` + inspectionTaskSQL + `
+ e.target,e.label,e.detail,p.state,e.parent,p.code
  FROM audit_pending p LEFT JOIN events e ON e.id=p.event_id ORDER BY p.seq LIMIT 128`)
 	if err != nil {
 		return nil, err
@@ -137,7 +135,7 @@ func (a *App) auditBatch() ([]auditLine, error) {
 		var l auditLine
 		var ts int64
 		if err = rows.Scan(&l.Sequence, &ts, &l.EventID, &l.Kind, &l.Actor, &l.Owner, &l.Source,
-			&l.IP, &l.Target, &l.Host, &l.Detail, &l.State, &l.Parent, &l.Exit, &l.Inspection); err != nil {
+			&l.IP, &l.Target, &l.Host, &l.Detail, &l.State, &l.Parent, &l.Exit); err != nil {
 			return nil, fmt.Errorf("待写记录 #%d 无法读取来源事件 #%d，请检查数据库和备份（%w）", l.Sequence, l.EventID, err)
 		}
 		l.Time = time.UnixMilli(ts).Format(time.RFC3339Nano)
@@ -149,7 +147,7 @@ func (a *App) auditBatch() ([]auditLine, error) {
 		l.Detail = redact(l.Detail)
 		l.Actor = redact(l.Actor)
 		l.Host = redact(l.Host)
-		if l.Kind == "command" || (l.Kind == "task" && !l.Inspection) {
+		if l.Kind == "command" || l.Kind == "task" {
 			l.Command, l.Detail = l.Detail, ""
 		}
 		lines = append(lines, l)
