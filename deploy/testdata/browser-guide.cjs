@@ -4,6 +4,8 @@ const downloads = 'https://github.com/cppla/aissh/releases/latest'
 const retiredMCP = /本地\s*MCP|\bstdio\b|aissh-local|AISSH_PROFILE|\.config\/aissh\/(codex|claude)\.json|\baissh["']?\s+mcp\b/
 
 module.exports = ({ login, url }) => {
+  const codexRegister = `codex mcp add aissh-remote --bearer-token-env-var=AISSH_MCP_TOKEN --url '${url}/mcp'`
+
   async function open(t, { denied = false, rows = [], ...options } = {}) {
     const p = await login(t, {
       ...options, direct: false,
@@ -75,7 +77,8 @@ module.exports = ({ login, url }) => {
     for (const tool of ['Codex', 'Claude Code']) {
       await button(tool).click()
       const register = await copy('复制注册命令')
-      assert.match(register, tool === 'Codex' ? /^codex mcp add aissh-remote --url / : /^claude mcp add --transport http aissh-remote /)
+      if (tool === 'Codex') assert.equal(register, codexRegister)
+      else assert.match(register, /^claude mcp add --transport http aissh-remote /)
       assert.ok(register.includes(url + '/mcp') && register.includes('AISSH_MCP_TOKEN'))
       assert.equal(register, await g.locator('.guide-command code').first().textContent())
       assert.ok((await copy('复制给 AI')).includes(register))
@@ -133,9 +136,16 @@ module.exports = ({ login, url }) => {
     const g = p.locator('.connection-guide')
     const field = g.locator('textarea')
     const ai = g.locator('.guide-ai')
+    const register = g.locator('.guide-command').first()
+    assert.equal(await register.locator('code').textContent(), codexRegister)
+    await register.getByRole('button', { name: '复制注册命令' }).click()
+    await field.waitFor()
+    assert.equal(await field.inputValue(), codexRegister)
+    await field.press('Escape')
     await ai.click()
     await field.waitFor()
-    assert.match(await field.inputValue(), /codex mcp add/)
+    assert.ok((await field.inputValue()).split('\n').includes(codexRegister))
+    assert.ok(await g.evaluate(node => node.scrollWidth <= node.clientWidth + 1))
     assert.ok(await field.evaluate((el) => el.selectionStart === 0 && el.selectionEnd === el.value.length))
     await field.press('Escape')
     assert.ok(await ai.evaluate((el) => el === document.activeElement))

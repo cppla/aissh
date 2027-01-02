@@ -23,7 +23,7 @@ function commandText(command) {
     const text = h(word)
     if (/^['"]?https?:\/\//.test(word))
       return `<span>${text.replace(/(:\/\/[^/]+)\//, '$1<wbr>/')}</span>`
-    if (word.startsWith('--')) return `<span>${text}</span>`
+    if (word.startsWith('--')) return `<span>${text.replace('=', '=<wbr>')}</span>`
     return text.replace(/\.(?=\w)/g, '.<wbr>')
   }).join('')
 }

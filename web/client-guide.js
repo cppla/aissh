@@ -22,12 +22,12 @@ function mcpGuide(origin, claude) {
   // Single quotes keep the header reference literal until Claude Code connects.
   const register = claude
     ? `claude mcp add --transport http ${service} '${endpoint}' --header 'Authorization: Bearer \${AISSH_MCP_TOKEN}'`
-    : `codex mcp add ${service} --url '${endpoint}' --bearer-token-env-var AISSH_MCP_TOKEN`
+    : `codex mcp add ${service} --bearer-token-env-var=AISSH_MCP_TOKEN --url '${endpoint}'`
   const launch = claude ? 'claude' : `codex -c 'shell_environment_policy.filters.AISSH_MCP_TOKEN="exclude"'`
   const steps = [
     {
       title: `为 ${name} 注册远程 MCP`,
-      hint: (claude ? '在可信项目的终端运行一次。' : '在已安装 Codex CLI 的终端运行一次。') +
+      hint: (claude ? '在可信项目的终端运行一次。' : '在已安装 Codex CLI 的终端运行一次。保留变量名，下一步再输入令牌。') +
         '已有同名服务请先核对地址，避免覆盖。',
       command: register, label: '复制注册命令',
     },

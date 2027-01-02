@@ -19,7 +19,7 @@ test('the default is remote Codex, with a public endpoint and no local installat
   const g = clientGuide(site + '/')
   assert.deepEqual(g, clientGuide(site, 'remote', 'codex'))
   assert.equal(g.endpoint, site + '/mcp')
-  assert.match(g.steps[0].command, /codex mcp add aissh-remote --url .* --bearer-token-env-var AISSH_MCP_TOKEN$/)
+  assert.equal(g.steps[0].command, `codex mcp add aissh-remote --bearer-token-env-var=AISSH_MCP_TOKEN --url '${site}/mcp'`)
   assert.doesNotMatch(JSON.stringify(g), /go install|\.local\/bin|aissh login/)
   assert.match(g.prompt, /list_hosts/)
   assert.equal(clientGuide('http://[::1]:8022').endpoint, 'http://[::1]:8022/mcp')
@@ -97,7 +97,7 @@ for (const sh of ['/bin/bash', '/bin/zsh']) {
       const [add, launch] = clientGuide(site, 'remote', tool).steps
       assert.deepEqual(run(add.command), tool === 'claude'
         ? ['mcp', 'add', '--transport', 'http', 'aissh-remote', site + '/mcp', '--header', 'Authorization: Bearer ${AISSH_MCP_TOKEN}']
-        : ['mcp', 'add', 'aissh-remote', '--url', site + '/mcp', '--bearer-token-env-var', 'AISSH_MCP_TOKEN'])
+        : ['mcp', 'add', 'aissh-remote', '--bearer-token-env-var=AISSH_MCP_TOKEN', '--url', site + '/mcp'])
       const start = run(launch.command)
       assert.ok(start.at(-1).includes('connected'))
       if (tool === 'codex') assert.equal(start.at(-2), 'shell_environment_policy.filters.AISSH_MCP_TOKEN="exclude"')

@@ -18,10 +18,10 @@
 
 ## Codex
 
-在运行 Codex CLI 的设备上执行一次。`--bearer-token-env-var` 后面写变量**名称**，无需提前输入令牌。
+在运行 Codex CLI 的设备上执行一次。将 `--url` 后的地址换成你的工作台 MCP 地址，保留变量名 `AISSH_MCP_TOKEN`，等[启动客户端](#在终端启动客户端)时再输入令牌。
 
 ```sh
-codex mcp add aissh-remote --url https://ssh.example.com:8444/mcp --bearer-token-env-var AISSH_MCP_TOKEN
+codex mcp add aissh-remote --bearer-token-env-var=AISSH_MCP_TOKEN --url 'https://ssh.example.com:8444/mcp'
 ```
 
 也可直接在 `~/.codex/config.toml` 中配置同一个服务，二选一即可。
