@@ -237,7 +237,28 @@ SQLite 会复用删除记录腾出的空间，数据库文件不一定立即变�
 
 ### 在 CloudShell 使用 Debian
 
-默认空间和新建空间都使用 **Debian 13（trixie）和 Bash**。打开终端就能使用 Git、OpenSSH、SCP、rsync、curl、wget、Python 3、Nano、Vim Tiny、less、tree、tar、zip 和 unzip。交互式 Bash 支持 Tab 补全。可以先试试这些命令。
+默认空间和新建空间都使用 **Debian 13（trixie）和 Bash**，支持 Tab 补全。用本仓库的 Dockerfile 构建镜像后，打开终端即可使用以下工具。旧容器需用新镜像[重建](#单容器升级)才能获得新增工具。
+
+| 用途 | 预装工具 |
+| --- | --- |
+| 编辑与文件管理 | Vim 完整终端版（`vim`）、`nano`、`tree`、`file`、`less`、`rsync` |
+| 压缩与解压 | `zip`、`unzip`、`tar`、`xz`、`bzip2` |
+| 网络与远程连接 | `ping`、`dig`、`curl`、`wget`、`nc`、`ip`、`ssh`、`scp` |
+| 系统监控 | `top`、`free`、`ps`、`df` |
+| 开发与数据处理 | `git`、`python3`、`python3 -m venv`、`pip`、`jq`、ripgrep（`rg`）、`awk`、`sed` |
+| 安全工具 | `openssl` |
+
+工作空间以普通用户运行，系统目录只读，不提供 `sudo`。请把脚本、项目和 `~/.ssh/config` 放在自己的主目录。安装 Python 包前，先创建并激活虚拟环境。
+
+```bash
+python3 -m venv ~/.venv
+source ~/.venv/bin/activate
+python -m pip --version
+```
+
+激活后用 `python -m pip install 包名` 安装依赖，用 `deactivate` 退出。下次打开终端只需重新执行 `source ~/.venv/bin/activate`。创建虚拟环境无需联网，从软件源下载包需要允许联网。
+
+查看系统和当前空间的运行情况。
 
 ```bash
 cat /etc/os-release
@@ -249,9 +270,8 @@ top -bn1
 ```
 
 - 直接运行 `top` 会定时刷新，按 `q` 退出。AI 或脚本建议使用 `top -b -n 1`。单容器中，`top`、`ps`、`ps aux`、`ps -ef` 仅列出当前空间的进程和程序名，省略命令参数。CPU、内存、负载和任务总数等汇总反映共享系统，`nproc` 可查看当前可用的逻辑核数。
-- 默认空间可联网，新增空间默认断网。请在允许联网的空间试用 `ping -c 3 127.0.0.1`、`hostname -I`、`ifconfig`、`ip -br addr`、`ip -4 addr`、`ip -6 addr`、`ip route`、`dig +short`。`dig` 调用 `kdig`，支持常用查询。外部主机或网络可能禁止 ICMP。系统不需要额外授予原始套接字权限。
+- 默认空间可联网，新增空间默认断网。请在允许联网的空间试用 `ping -c 3 127.0.0.1`、`hostname -I`、`ifconfig`、`ip -br addr`、`ip -4 addr`、`ip -6 addr`、`ip route`、`dig +short example.com`。`dig` 调用 `kdig`，支持常用查询。`nc` 可用于检查出站连接，单容器工作空间禁止监听端口。外部主机或网络可能禁止 ICMP。系统不需要额外授予原始套接字权限。
 - 单容器通过只读查询提供常用的进程、磁盘和网络信息，只支持部分选项。`df -h .` 查看当前目录所在磁盘，`df -h "$TMPDIR"` 查看临时文件空间。进程目录、其他空间的连接详情、修改网络设置等操作仍受限制。需要完整的独立进程和网络视图时，可使用 [Compose 独立容器](deploy/COMPOSE.md)。
-- 系统目录只读。把脚本、`~/.ssh/config` 和项目放在自己的主目录。Python 项目可用 `python3 -m venv ~/.venv` 创建环境，再执行 `source ~/.venv/bin/activate` 使用其中的 pip。
 
 **从 Alpine 单容器版升级**　按[单容器升级](#单容器升级)操作。登录信息、保留期内的历史记录、空间 ID 和工作文件保留，原有 `~/.bashrc` 不会被覆盖。依赖 Alpine、musl 或特定 Python 版本的可执行文件和虚拟环境可能需要在 Debian 中重建。使用 Compose 的旧空间请看[升级说明](deploy/COMPOSE.md)。
 

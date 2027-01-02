@@ -27,16 +27,21 @@ RUN cc -Os -Wall -Wextra -Werror -fstack-protector-strong -Wl,-z,relro,-z,now \
 FROM debian-base
 LABEL io.aissh.runtime="1"
 LABEL io.aissh.standalone="1"
+# Debian bundles the SFTP tools with OpenSSH. Keep ssh and scp, which
+# uses the remote host's file-transfer subsystem over ssh.
 RUN --mount=type=bind,from=go-base,source=/etc/ssl/certs/ca-certificates.crt,target=/tmp/ca.crt \
     export DEBIAN_FRONTEND=noninteractive && \
     apt-get -o Acquire::Retries=3 -o Acquire::https::CaInfo=/tmp/ca.crt update && \
     apt-get -o Acquire::Retries=3 -o Acquire::https::CaInfo=/tmp/ca.crt install -y --no-install-recommends \
-        ca-certificates tzdata openssh-server openssh-client socat tini libseccomp2 \
-        bash bash-completion coreutils procps psmisc less nano vim-tiny file tree \
-        curl wget git rsync python3 python3-venv zip unzip xz-utils bzip2 \
-        iputils-ping iproute2 net-tools knot-dnsutils && \
+        ca-certificates tzdata openssl openssh-server openssh-client socat tini libseccomp2 \
+        bash bash-completion coreutils procps psmisc less nano vim file tree rsync \
+        zip unzip tar xz-utils bzip2 curl wget iputils-ping iproute2 net-tools \
+        knot-dnsutils netcat-openbsd git python3 python3-venv python3-pip \
+        jq ripgrep mawk sed && \
+    rm -f /usr/bin/sftp /usr/lib/openssh/sftp-server /usr/lib/sftp-server \
+        /usr/share/bash-completion/completions/sftp && \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /etc/ssh/ssh_host_* && \
-    ln -s vim.tiny /usr/bin/vim && ln -s /usr/bin/kdig /usr/local/bin/dig
+    ln -s /usr/bin/kdig /usr/local/bin/dig
 COPY --from=shell-build /workspace-shell /usr/local/libexec/workspace-shell
 RUN useradd --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin aissh && \
     mkdir -m 0700 /data && chown aissh /data && \

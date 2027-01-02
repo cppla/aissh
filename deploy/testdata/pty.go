@@ -123,15 +123,16 @@ func main() {
 		fmt.Println("Output-only terminal status and recording passed.")
 		return
 	}
-	// The API returns newest first. In particular, q must not become a command.
-	if !terminal || !slices.Equal(commands, []string{"exit", "top", probe}) {
+	// Keys sent to Vim and top must not turn into separate Bash commands.
+	if !terminal || !slices.Equal(commands, []string{"exit", "top", edit, probe}) {
 		log.Fatalf("unexpected audit for terminal %d (%d commands)", id, len(commands))
 	}
-	fmt.Println("WebSocket PTY, prompt boundary, interactive top, exit and Bash audit passed.")
+	fmt.Println("WebSocket PTY, prompt boundary, interactive Vim and top, exit and Bash audit passed.")
 }
 
 // The echoed command cannot contain the output marker. printf omits the LF.
 const probe = "declare -p BASH_COMPLETION_VERSINFO >/dev/null && stty size && printf %s%s pty -ok"
+const edit = `f=$(mktemp .vim.XXXXXX) && vim -c 'echo "vim" . "-ready"' "$f" && grep -qx edited "$f" && rm "$f"`
 
 func exercise(ctx context.Context, conn *websocket.Conn, outputOnly bool) int64 {
 	var pending []byte
@@ -187,6 +188,10 @@ func exercise(ctx context.Context, conn *websocket.Conn, outputOnly bool) int64 
 	}
 	send(probe + "\r")
 	expect("22 108\r\npty-ok\r\n")
+	expect("$ ")
+	send(edit + "\r")
+	expect("vim-ready")
+	send("iedited\x1b:wq\r")
 	expect("$ ")
 	send("top\r")
 	expect("COMMAND")

@@ -270,12 +270,8 @@ def check_mcp(tmp, token, target):
 
 
 def check_tools():
-    assert command("cloud", """. /etc/os-release
-test "$ID:$VERSION_ID" = debian:13 || exit 1
-for tool in bash ssh scp rsync curl wget git python3 tar unzip nano vim less grep ping top ps ip dig; do
-    command -v "$tool" >/dev/null || exit 1
-done
-test -n "$(head -c 1 /proc/cpuinfo)" && cat /proc/cpuinfo >/dev/null &&
+    t.check_tools()
+    assert command("cloud", """test -n "$(head -c 1 /proc/cpuinfo)" && cat /proc/cpuinfo >/dev/null &&
     free -m >/dev/null && uptime >/dev/null && lscpu >/dev/null && echo ok""") == "ok"
     # Use only loopback and the private test network.
     assert command("cloud", "ping -c1 -W2 127.0.0.1 >/dev/null && echo ok") == "ok"
@@ -286,6 +282,10 @@ test -n "$(head -c 1 /proc/cpuinfo)" && cat /proc/cpuinfo >/dev/null &&
     interface = command("cloud", "ifconfig lo")
     assert "127.0.0.1" in interface and "Permission denied" not in interface
     assert command("cloud", "dig +short target")
+    assert command("cloud", "nc -zw2 target 2222 >/dev/null 2>&1 && echo ok") == "ok"
+    # An outbound connection must not grant a shared-container listener.
+    assert command("cloud", """msg=$(LC_ALL=C timeout 2 nc -l 127.0.0.1 23456 2>&1)
+test "$?" = 1 && echo "$msg" | grep -q 'Operation not permitted' && echo blocked""") == "blocked"
     assert "/config" in command("cloud", "df -h")
     for invocation, mount in (("df -h .", "/config"), ('df -Th "$TMPDIR"', "/run"), ("df -i /tmp", "/tmp")):
         disk = command("cloud", invocation)

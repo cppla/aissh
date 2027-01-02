@@ -81,13 +81,56 @@ def remove(space):
     api("workspaces/" + space["id"], {"confirm": space["name"]}, method="DELETE")
 
 
+def check_tools():
+    # Run via SSH as the actual workspace user, including the single-container
+    # filesystem and syscall policies. A binary on PATH alone can be unusable.
+    assert command("cloud", r"""set -euo pipefail
+. /etc/os-release
+test "$ID:$VERSION_ID" = debian:13
+test "$(id -u)" -ne 0
+test ! -w /usr/bin
+test ! -S /var/run/docker.sock
+if command -v sudo >/dev/null || command -v sftp >/dev/null; then exit 1; fi
+test ! -e /usr/lib/openssh/sftp-server
+test ! -e /usr/lib/sftp-server
+for tool in bash vim nano tree file less rsync zip unzip tar xz bzip2 ping dig curl wget nc \
+    ssh scp top free ps df ip git python3 pip pip3 jq rg awk sed grep openssl; do
+    command -v "$tool" >/dev/null
+done
+work=$(mktemp -d "$HOME/tools.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+echo '{"state":"old"}' > test.json
+vim -Nu NONE -i NONE -n -es test.json -c 'syntax on' -c 'if !exists("g:syntax_on") | cquit | endif' \
+    -c '%s/old/ready/' -c 'wq'
+test "$(jq -r .state test.json)" = ready
+rg -q ready test.json
+tree -fi . | grep -Fx './test.json' >/dev/null
+test "$(less -FX test.json | sed -n 1p | awk -F '"' '{print $4}')" = ready
+file -b test.json >/dev/null
+rsync test.json copy.json
+zip -q test.zip copy.json
+unzip -p test.zip copy.json | cmp - test.json
+tar -cJf test.tar.xz test.json
+tar -xJOf test.tar.xz test.json | cmp - test.json
+bzip2 -c test.json | bzip2 -dc | cmp - test.json
+git init -q
+openssl version >/dev/null
+pip --version >/dev/null
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip --version | grep -Fq "$work/.venv/"
+echo ok""") == "ok"
+    print("CloudShell tools, Vim syntax and edits, archives and Python venv passed.", flush=True)
+
+
 def test():
     assert set(compose("config", "--images").splitlines()) == {PROJECT + "-aissh"}
     compose("up", "-d", "--wait", "--build")
     login(first=True)
     check_terminal(compose("port", "aissh", "8080"))
     assert command("cloud", "pwd && id -u") == "/home/shell\n1000"
-    assert command("cloud", '. /etc/os-release; echo "$ID:$VERSION_ID"') == "debian:13"
+    check_tools()
     assert command("cloud", "ping -c1 -W2 127.0.0.1 >/dev/null && echo ok") == "ok"
     image = docker("image", "inspect", "--format", "{{.Id}}", PROJECT + "-aissh")
     for service, role, user in (("aissh", "serve", "10001:10001"), ("cloud", "cloud", "0:0"),
